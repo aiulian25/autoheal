@@ -190,6 +190,8 @@ export interface ImageDetails {
   RepoTags?: string[] | null;
   RepoDigests?: string[] | null;
   Config?: Partial<ContainerConfig> | null;
+  // When it was built, as its configuration says: "2026-11-24T05:12:09Z".
+  Created?: string;
 }
 
 /** One network interface's counters in a `docker stats` sample. */

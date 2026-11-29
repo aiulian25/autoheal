@@ -363,9 +363,45 @@ describe("RegistryClient.labels", () => {
       configDigest: CONFIG,
     });
   });
+
+  it("takes when an image was built from its configuration where no label says it", async () => {
+    const answering = (created: string) =>
+      (async (url: string | URL | Request) =>
+        String(url).includes("/blobs/")
+          ? Response.json({ created, config: { Labels: {} } })
+          : Response.json({ config: { digest: CONFIG } })) as typeof fetch;
+    const builtAt = async (created: string) =>
+      (
+        await new RegistryClient(answering(created)).labels(
+          { registry: "registry.example.com", repository: "team/app", tag: "1" },
+          INDEX,
+        )
+      ).createdAt;
+    expect(await builtAt("2026-11-24T05:12:09.123456789Z")).toBe(Date.UTC(2026, 10, 24, 5, 12, 9, 123));
+    expect(await builtAt("1980-01-01T00:00:01Z")).toBeNull();
+  });
 });
 
 describe("imageLabelsOf", () => {
+  it("reads no build date from the placeholder a reproducible build writes, label or configuration", () => {
+    const configured = "2026-11-24T05:12:09Z";
+    // Nix, buildpacks, ko, and Go's zero time.
+    for (const placeholder of [
+      "1970-01-01T00:00:01Z",
+      "1980-01-01T00:00:01Z",
+      "1970-01-01T00:00:00Z",
+      "0001-01-01T00:00:00Z",
+    ]) {
+      expect(imageLabelsOf({}, placeholder).createdAt).toBeNull();
+      expect(imageLabelsOf({ "org.opencontainers.image.created": placeholder }, configured).createdAt).toBe(
+        Date.UTC(2026, 10, 24, 5, 12, 9),
+      );
+    }
+    expect(imageLabelsOf({ "org.opencontainers.image.created": "2026-10-23T21:04:00Z" }, configured).createdAt).toBe(
+      Date.UTC(2026, 9, 23, 21, 4),
+    );
+  });
+
   it("reads the Label Schema labels of an image without OCI ones, as Radicale's", () => {
     expect(
       imageLabelsOf({

@@ -132,6 +132,8 @@ interface RegistryDocument {
     Env?: unknown;
     User?: unknown;
   };
+  // An image configuration's own build date, which Docker shows as the image's Created.
+  created?: unknown;
 }
 
 type RequestMethod = "HEAD" | "GET";
@@ -175,20 +177,26 @@ function labelOf(labels: Record<string, unknown>, key: string): string | null {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 }
 
+// A date as milliseconds; none for no date, or the placeholder a reproducible build writes in its place.
+function timeOf(text: unknown): number | null {
+  const time = Date.parse(typeof text === "string" ? text : "");
+  return Number.isFinite(time) && time >= REGISTRY.earliestBuildTime ? time : null;
+}
+
 /**
  * What an image's labels say it is, a running image's or a newer one's alike: the OCI ones, else the Label
- * Schema ones images built before OCI's (and some since, such as Radicale's) still carry.
+ * Schema ones images built before OCI's (and some since, such as Radicale's) still carry. With no label for when it
+ * was built, its configuration's `created` says it.
  */
-export function imageLabelsOf(labels: Record<string, unknown>): ImageLabels {
+export function imageLabelsOf(labels: Record<string, unknown>, created: unknown = null): ImageLabels {
   const valueOf = (key: keyof typeof OCI_LABELS) =>
     labelOf(labels, OCI_LABELS[key]) ?? labelOf(labels, LABEL_SCHEMA_LABELS[key]);
   const textOf = (key: keyof typeof OCI_LABELS) => valueOf(key)?.slice(0, IMAGE_LABEL_CHARACTERS) ?? null;
-  const createdAt = Date.parse(valueOf("created") ?? "");
   return {
     version: textOf("version"),
     revision: textOf("revision"),
     source: webLinkOf(valueOf("source")),
-    createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : null,
+    createdAt: timeOf(valueOf("created")) ?? timeOf(created),
   };
 }
 
@@ -241,7 +249,10 @@ export class RegistryClient {
    */
   async labels(reference: ImageReference, digest: string): Promise<RemoteImage> {
     const configuration = await this.configuration(reference, digest);
-    return { ...imageLabelsOf(configuration.config?.Labels ?? {}), configDigest: configuration.digest };
+    return {
+      ...imageLabelsOf(configuration.config?.Labels ?? {}, configuration.created),
+      configDigest: configuration.digest,
+    };
   }
 
   /**

@@ -14,7 +14,13 @@ import { isVersionTag, newerTags } from "../shared/image-versions.js";
 import type { ImageLabels } from "../shared/protocol.js";
 import type { ContainerSummary, DockerClient } from "./docker-client.js";
 import { ruleForImage, type ImageProvenance, type ImageTrustPolicy } from "../shared/image-provenance.js";
-import { parseImageReference, type ImageReference, type RegistryClient, type RemoteImage } from "./registry-client.js";
+import {
+  imageLabelsOf,
+  parseImageReference,
+  type ImageReference,
+  type RegistryClient,
+  type RemoteImage,
+} from "./registry-client.js";
 
 /** What reads who published an image, and the policy that says where it matters. */
 export interface ProvenanceSource {
@@ -41,6 +47,8 @@ export interface UpdateCheck {
 interface LabelBudget {
   dockerHub: number;
   reads: Map<string, Promise<RemoteImage | null>>;
+  // Every image whose labels this check wanted, read now or known: kept for the next, as a digest's build never moves.
+  looked: Set<string>;
   ancestry: Map<string, Promise<boolean>>;
   // Each repository's tags, listed once a check, whichever containers run it.
   tagLists: Map<string, Promise<string[]>>;
@@ -51,6 +59,14 @@ interface ImageInUse {
   imageId: string;
   reference: ImageReference;
 }
+
+// What Docker knows of an image a container runs: the digests it was pulled by, and when it was built.
+interface RunningImage {
+  digests: string[];
+  builtAt: number | null;
+}
+
+const NOT_INSPECTED: RunningImage = { digests: [], builtAt: null };
 
 export interface UpdateSummary {
   images: number;
@@ -129,7 +145,7 @@ export class ImageUpdateChecker {
   private async checkEveryImage(): Promise<UpdateSummary> {
     const startedAt = this.clock();
     const images = await this.imagesInUse();
-    await this.checkEach([...images]);
+    const { looked } = await this.checkEach([...images]);
     // What no container runs any more goes, but not what a check of new images found since this one began.
     for (const [key, result] of this.results) {
       if (!images.has(key) && result.checkedAt <= startedAt) this.results.delete(key);
@@ -140,7 +156,7 @@ export class ImageUpdateChecker {
         return digest == null ? [] : [labelKey(reference, digest)];
       }),
     );
-    for (const key of this.labels.keys()) if (!awaited.has(key)) this.labels.delete(key);
+    for (const key of this.labels.keys()) if (!awaited.has(key) && !looked.has(key)) this.labels.delete(key);
     this.checkedOnce = true;
     const checked = [...this.results.values()];
     return {
@@ -162,27 +178,29 @@ export class ImageUpdateChecker {
     return images;
   }
 
-  private async checkEach(entries: readonly (readonly [string, ImageInUse])[]) {
+  private async checkEach(entries: readonly (readonly [string, ImageInUse])[]): Promise<LabelBudget> {
     const budget: LabelBudget = {
       dockerHub: REGISTRY.dockerHubLabelReads,
       reads: new Map(),
+      looked: new Set(),
       ancestry: new Map(),
       tagLists: new Map(),
     };
-    const local = new Map<string, Promise<string[]>>();
+    const local = new Map<string, Promise<RunningImage>>();
     for (let start = 0; start < entries.length; start += REGISTRY.concurrency) {
       await Promise.all(
         entries.slice(start, start + REGISTRY.concurrency).map(([key, { imageId, reference }]) => {
-          let digests = local.get(imageId);
-          if (digests === undefined) {
-            digests = this.localDigests(imageId).catch(() => []);
-            local.set(imageId, digests);
+          let running = local.get(imageId);
+          if (running === undefined) {
+            running = this.runningImage(imageId).catch(() => NOT_INSPECTED);
+            local.set(imageId, running);
           }
-          return this.checkOne(key, imageId, reference, budget, digests);
+          return this.checkOne(key, imageId, reference, budget, running);
         }),
       );
       if (start + REGISTRY.concurrency < entries.length) this.batchChecked();
     }
+    return budget;
   }
 
   // Docker lists a container by its image id once its tag points to a newer image; the name it
@@ -199,14 +217,15 @@ export class ImageUpdateChecker {
   // The digests the image was pulled or pushed by: none for one built here and never pushed. An
   // image whose tag moved on to a newer one lost its digests (or, rebuilt over, is gone) in the
   // containerd image store, but there an image's id is the digest it was pulled by.
-  private async localDigests(imageId: string): Promise<string[]> {
+  private async runningImage(imageId: string): Promise<RunningImage> {
     const image = await this.docker.inspectImage(imageId);
+    const builtAt = imageLabelsOf(image?.Config?.Labels ?? {}, image?.Created).createdAt;
     const recorded = (image?.RepoDigests ?? []).map(digestOf);
     if (recorded.length > 0) {
-      return recorded;
+      return { digests: recorded, builtAt };
     }
     const stillTagged = (image?.RepoTags ?? []).length > 0;
-    return stillTagged ? [] : [imageId];
+    return { digests: stillTagged ? [] : [imageId], builtAt };
   }
 
   private async statusOf(
@@ -241,6 +260,7 @@ export class ImageUpdateChecker {
    */
   private async remoteLabels(reference: ImageReference, digest: string, budget: LabelBudget) {
     const key = labelKey(reference, digest);
+    budget.looked.add(key);
     const known = this.labels.get(key);
     if (known !== undefined) return known;
     const reading = budget.reads.get(key);
@@ -260,10 +280,12 @@ export class ImageUpdateChecker {
   }
 
   /**
-   * The newest tag on this one's line that is a different image from the one running: a newer tag that points at
-   * the running image (a retag) brings nothing. A list that cannot be read says nothing, so it offers none.
+   * The newest tag on this one's line that is a different image from the one running. A newer tag that points at the
+   * running image says it is that version, so nothing below it is newer. One built long before the running image is
+   * of another line that only reads like this one (2026.04.20 beside 1.11.1, 20.04.1 beside 5.3.1): the next is
+   * looked at. A list, or a newer tag's image, that cannot be read offers none.
    */
-  private async newerTag(reference: ImageReference, local: readonly string[], budget: LabelBudget) {
+  private async newerTag(reference: ImageReference, running: RunningImage, budget: LabelBudget) {
     if (!isVersionTag(reference.tag)) return null;
     const repository = JSON.stringify([reference.registry, reference.repository]);
     let listing = budget.tagLists.get(repository);
@@ -271,10 +293,24 @@ export class ImageUpdateChecker {
       listing = this.registry.tags(reference).catch(() => []);
       budget.tagLists.set(repository, listing);
     }
-    const [newest] = newerTags(reference.tag, await listing);
-    if (newest === undefined) return null;
-    const digest = await this.registry.digest({ ...reference, tag: newest }).catch(() => null);
-    return digest === null || local.includes(digest) ? null : newest;
+    // ponytail: only the newest few are asked; more old builds than that above a real new version hide it.
+    const candidates = newerTags(reference.tag, await listing).slice(0, REGISTRY.newerTagCandidates);
+    for (const tag of candidates) {
+      const digest = await this.registry.digest({ ...reference, tag }).catch(() => null);
+      if (digest === null || running.digests.includes(digest)) return null;
+      if (!(await this.builtLongBefore(reference, digest, running, budget))) return tag;
+    }
+    return null;
+  }
+
+  /**
+   * Whether a newer tag's image was built so long before the running one that it is of another line. Only on what
+   * both images say: where either build date is unknown, or cannot be read in this check, the tag decides.
+   */
+  private async builtLongBefore(reference: ImageReference, digest: string, running: RunningImage, budget: LabelBudget) {
+    if (running.builtAt === null) return false;
+    const builtAt = (await this.remoteLabels(reference, digest, budget))?.createdAt ?? null;
+    return builtAt !== null && builtAt < running.builtAt - REGISTRY.newerTagBuildSlackMilliseconds;
   }
 
   /** Who published an image an update would bring, where a rule asks for proof; null where none does. */
@@ -289,10 +325,11 @@ export class ImageUpdateChecker {
     imageId: string,
     reference: ImageReference,
     budget: LabelBudget,
-    digests: Promise<string[]>,
+    image: Promise<RunningImage>,
   ) {
     // Docker not answering says nothing new: the last answer stays.
-    const local = await digests;
+    const running = await image;
+    const local = running.digests;
     if (local.length === 0) {
       return;
     }
@@ -307,7 +344,7 @@ export class ImageUpdateChecker {
       const { configDigest: _configDigest, ...remote } = remoteImage ?? {};
       const offered = !sameImage && status === UPDATE_STATUS.available;
       const provenance = offered ? await this.whoPublished(reference, remoteDigest) : null;
-      const newerTag = await this.newerTag(reference, local, budget);
+      const newerTag = await this.newerTag(reference, running, budget);
       this.results.set(key, {
         status: sameImage ? UPDATE_STATUS.current : status,
         checkedAt,

@@ -2760,6 +2760,16 @@ export const REGISTRY = {
   // A repository's tags, read page by page as its Link header leads, up to this many of them.
   tagsPageSize: 1000,
   tagsPages: 10,
+  // How many newer tags on a line, newest first, are asked when each was built, past those of another line.
+  newerTagCandidates: 5,
+  // A newer tag built more than this before the image a container runs is of another line that only reads like a
+  // later version: a date (2026.04.20 beside 1.11.1) or an old numbering, months or years older. Lines an image
+  // rebuilds together finish minutes apart in either order (on 18 November postgres 16-alpine finished 84 s after
+  // 18-alpine), and an old line's patch can follow the newer line's last release by weeks.
+  newerTagBuildSlackMilliseconds: 90 * 24 * 60 * 60 * 1000,
+  // Docker came out in 2013: a build date before then is a placeholder a reproducible build writes (1970 from Nix or
+  // ko, 1980 from buildpacks), which says nothing of when the image was built.
+  earliestBuildTime: Date.parse("2013-01-01T00:00:00Z"),
   linkHeader: "link",
   nextLinkPattern: /<([^>]+)>\s*;\s*rel="?next"?/i,
 } as const;

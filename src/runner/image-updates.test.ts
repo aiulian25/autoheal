@@ -359,7 +359,8 @@ describe("a tag whose digest moved with nothing new for this machine", () => {
 
 describe("a newer version than the tag a container runs", () => {
   const id = imageId("a");
-  const checkerWith = (listed: string[], pointsTo: Record<string, string> = {}) => {
+  // `pointsTo`: a tag's image, or null for one whose image cannot be read.
+  const checkerWith = (listed: string[], pointsTo: Record<string, string | null> = {}) => {
     const listings: string[] = [];
     const checker = new ImageUpdateChecker(
       {
@@ -376,7 +377,10 @@ describe("a newer version than the tag a container runs", () => {
           listings.push(reference.repository);
           return listed;
         },
-        digest: async ({ tag }) => pointsTo[tag] ?? (tag.startsWith("sha256:") ? tag : digest("1")),
+        digest: async ({ tag }) => {
+          if (pointsTo[tag] === null) throw new Error("the registry answered HTTP 404");
+          return pointsTo[tag] ?? (tag.startsWith("sha256:") ? tag : digest("1"));
+        },
         labels: async () => labelled("new"),
       },
     );
@@ -403,6 +407,90 @@ describe("a newer version than the tag a container runs", () => {
     await checker.checkAll();
 
     expect(checker.resultFor(id, "ghcr.io/example/app:1.2.0")?.newerTag).toBeUndefined();
+  });
+
+  it("is none when a newer tag is the very image it runs, whatever lower tags there are", async () => {
+    const { checker } = checkerWith(["1.2.0", "1.2.5", "1.3.0"], { "1.3.0": digest("1"), "1.2.5": digest("3") });
+
+    await checker.checkAll();
+
+    expect(checker.resultFor(id, "ghcr.io/example/app:1.2.0")?.newerTag).toBeUndefined();
+  });
+
+  it("is none while the newest tag's image cannot be read, rather than a lower tag", async () => {
+    const { checker } = checkerWith(["1.2.0", "1.2.5", "1.3.0"], { "1.3.0": null, "1.2.5": digest("3") });
+
+    await checker.checkAll();
+
+    expect(checker.resultFor(id, "ghcr.io/example/app:1.2.0")?.newerTag).toBeUndefined();
+  });
+
+  const slack = REGISTRY.newerTagBuildSlackMilliseconds;
+  const before = (date: string, milliseconds: number) => new Date(Date.parse(date) - milliseconds).toISOString();
+  const day = "2026-11-24T00:00:00Z";
+
+  // Each newer tag's build date, or null for one whose build date cannot be read in this check.
+  it.each<[string, string, Record<string, string | null>, string | undefined]>([
+    // A date-named tag reads as later than 1.11.1, but is a build from April.
+    ["1.11.1", "2026-11-26", { "1.11.0": "2026-11-01", "2026.04.20": "2026-04-20" }, undefined],
+    // Named after the Ubuntu beneath them, years-old builds read as later than 5.3.1.
+    ["5.3.1", "2026-11-24", { "20.04.1": "2021-11-29", "14.3.9": "2022-01-06" }, undefined],
+    ["5.3.1", "2026-11-24", { "20.04.1": "2021-11-29", "14.3.9": "2022-01-06", "5.3.2": "2026-12-01" }, "5.3.2"],
+    ["v3.41.3", "2026-11-24", { "v3.41.4": "2026-12-01", "3.41.5": "2026-12-02" }, "v3.41.4"],
+    [
+      "2.1.0-stable",
+      "2026-11-24",
+      { "2.1.1-stable": "2026-12-01", "2.1.1": "2026-12-01", "2.1.1-rootless": "2026-12-01" },
+      "2.1.1-stable",
+    ],
+    // Lines rebuilt together: the older line finished last, seconds after the newer ones.
+    [
+      "16-alpine",
+      "2026-11-18T21:32:50Z",
+      { "17-alpine": "2026-11-18T21:32:20Z", "18-alpine": "2026-11-18T21:31:26Z" },
+      "18-alpine",
+    ],
+    [
+      "v2.11.64",
+      "2026-11-23T19:37:10Z",
+      { "v3.7.20": "2026-11-23T19:37:07Z", "v3.8.0": "2026-11-23T19:37:01Z" },
+      "v3.8.0",
+    ],
+    // An old line's patch after the newer line's last release, by as much as the slack and by a moment more.
+    ["1.9.5", day, { "2.0.0": before(day, slack) }, "2.0.0"],
+    ["1.9.5", day, { "2.0.0": before(day, slack + 1) }, undefined],
+    // A build date that cannot be read leaves the tag to decide, never a lower tag.
+    ["5.3.1", "2026-11-24", { "20.04.1": null, "5.3.2": "2026-12-01" }, "20.04.1"],
+    // A running image that says nothing of its build: the tag decides.
+    ["5.3.1", "", { "20.04.1": "2021-11-29" }, "20.04.1"],
+  ])("from %s built %s, among %j, is %s", async (current, built, builds, expected) => {
+    const pointsTo = new Map(Object.keys(builds).map((tag, index) => [tag, digest(String(index + 2))]));
+    const builtOn = new Map(Object.entries(builds).map(([tag, date]) => [pointsTo.get(tag)!, date]));
+    const reference = `ghcr.io/example/app:${current}`;
+    const checker = new ImageUpdateChecker(
+      {
+        containerSummaries: async () => [summary("app", reference, id)],
+        inspect: async () => null,
+        inspectImage: async (image) => ({
+          Id: image,
+          RepoDigests: [`ghcr.io/example/app@${digest("1")}`],
+          Created: built,
+        }),
+      },
+      {
+        tags: async () => [current, ...pointsTo.keys()],
+        digest: async ({ tag }) => pointsTo.get(tag) ?? digest("1"),
+        labels: async (_reference, asked) => {
+          const date = builtOn.get(asked);
+          if (date === null) throw new Error("the registry answered HTTP 429");
+          return { ...labelled("new"), createdAt: date === undefined ? null : Date.parse(date) };
+        },
+      },
+    );
+
+    await checker.checkAll();
+
+    expect(checker.resultFor(id, reference)?.newerTag).toBe(expected);
   });
 });
 
