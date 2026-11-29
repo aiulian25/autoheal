@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
-import { REGISTRY_CREDENTIALS } from "../../../src/shared/constants.js";
+import { HOST_STATE, REGISTRY_CREDENTIALS } from "../../../src/shared/constants.js";
 import type { RegistryCredentialTestView, RegistryCredentialView } from "../../../src/shared/registry-credentials.js";
 import { api } from "../api-client.js";
 import { useAskInPlace } from "./ask-in-place.js";
@@ -94,6 +94,8 @@ export function RegistryCredentialsCard() {
   };
   const list = credentials.data ?? [];
   const fleet = (hosts.data ?? []).filter(({ label }) => label !== "");
+  // The ticks offer only hosts still enrolled; a credential's own line still names a revoked host it was given.
+  const enrolled = fleet.filter(({ state }) => state !== HOST_STATE.revoked);
   return (
     <SettingsFold title={text.title} state={countState(credentials.data, text.count)}>
       <p className="small muted">{text.explanation}</p>
@@ -193,11 +195,14 @@ export function RegistryCredentialsCard() {
         <fieldset>
           <legend>{text.hosts}</legend>
           <p className="small muted">{text.hostsNote}</p>
-          {fleet.map((host) => (
-            <label key={host.id}>
-              <input type="checkbox" name="hostIds" value={host.id} /> {host.label}
-            </label>
-          ))}
+          <div className="host-ticks">
+            {enrolled.map((host) => (
+              <label key={host.id} className="host-tick">
+                <input type="checkbox" name="hostIds" value={host.id} />
+                {host.label}
+              </label>
+            ))}
+          </div>
         </fieldset>
         <button type="submit" disabled={addCredential.isPending}>
           {text.add}

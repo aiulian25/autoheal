@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
+import { HOST_STATE } from "../../../src/shared/constants.js";
 import type { RegistryCredentialView } from "../../../src/shared/registry-credentials.js";
 import { TEXT } from "../constants.js";
 import { RegistryCredentialsCard } from "./registry-credentials.js";
@@ -24,10 +25,12 @@ const owner: RegistryCredentialView = {
 };
 
 let client: QueryClient;
+let hosts: HostView[];
 let credentials: RegistryCredentialView[];
 let sent: { url: string; method: string; body: Record<string, unknown> | null }[];
 
 beforeEach(() => {
+  hosts = HOSTS;
   credentials = [owner];
   sent = [];
   vi.stubGlobal(
@@ -38,7 +41,7 @@ beforeEach(() => {
         new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
       if (method === "GET") {
         if (url === API_ROUTES.registryCredentials) return answer(credentials);
-        return answer(HOSTS);
+        return answer(hosts);
       }
       sent.push({ url, method, body: options?.body === undefined ? null : JSON.parse(String(options.body)) });
       if (url.endsWith("/test"))
@@ -125,6 +128,22 @@ it("says what an asked-for try found, in the words the control plane sent", asyn
 
   expect(await screen.findByText(/refused the stored credential for owner/)).toBeTruthy();
   expect(sent[0]).toMatchObject({ url: apiPath(API_ROUTES.registryCredentialTest, { credentialId: "c1" }) });
+});
+
+it("offers only the hosts still enrolled, and still names a revoked host a credential was given", async () => {
+  const revoked = {
+    id: "6f1c9a1e-0000-4000-8000-000000000003",
+    label: "Cedar-revoked-1a2b3c4d",
+    state: HOST_STATE.revoked,
+  };
+  hosts = [...HOSTS, revoked as HostView];
+  credentials = [{ ...owner, hostIds: [HOSTS[0]!.id, revoked.id] }];
+  show();
+
+  expect(await screen.findByText(/Cedar-revoked-1a2b3c4d/)).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "Alder" })).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "Birch" })).toBeTruthy();
+  expect(screen.queryByRole("checkbox", { name: "Cedar-revoked-1a2b3c4d" })).toBeNull();
 });
 
 it("says plainly when none is set up, so public images are not thought to need one", async () => {
