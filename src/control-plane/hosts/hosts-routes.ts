@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   HOST_LABEL_PATTERN,
   HTTPS_PROTOCOL_PATTERN,
   JOIN_DIRECTORY,
@@ -13,7 +12,6 @@ import { actorOf } from "../http/request-context.js";
 import type { HostsService } from "./hosts-service.js";
 import type { LocalHostService } from "../local-host/local-host-service.js";
 
-const adminOnly = { config: { access: ACCESS_ADMIN } } as const;
 // Without an address, the one used last. A Synology, or any host whose own files the runner should not read: its
 // containers only, in the folder named.
 const joinCodeBody = z.object({
@@ -31,7 +29,7 @@ export function registerHostsRoutes(
   hostsService: HostsService,
   localHostService: Pick<LocalHostService, "inPlace" | "reenroll">,
 ) {
-  app.post(API_ROUTES.hosts, adminOnly, async (request) => {
+  app.post(API_ROUTES.hosts, async (request) => {
     const { label, address, nasFolder } = parseBody(enrollBody, request.body);
     return hostsService.enroll(
       actorOf(request),
@@ -41,7 +39,7 @@ export function registerHostsRoutes(
     );
   });
 
-  app.patch(API_ROUTES.host, adminOnly, async (request) =>
+  app.patch(API_ROUTES.host, async (request) =>
     hostsService.rename(
       actorOf(request),
       parseBody(hostParameters, request.params).hostId,
@@ -49,7 +47,7 @@ export function registerHostsRoutes(
     ),
   );
 
-  app.post(API_ROUTES.hostJoinCode, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostJoinCode, async (request) => {
     const { address, nasFolder } = parseBody(joinCodeBody, request.body ?? {});
     return hostsService.newJoinCode(
       actorOf(request),
@@ -60,18 +58,18 @@ export function registerHostsRoutes(
     );
   });
 
-  app.post(API_ROUTES.hostRevoke, adminOnly, async (request) =>
+  app.post(API_ROUTES.hostRevoke, async (request) =>
     hostsService.revoke(actorOf(request), parseBody(hostParameters, request.params).hostId),
   );
 
-  app.post(API_ROUTES.hostCancelEnrollment, adminOnly, async (request) =>
+  app.post(API_ROUTES.hostCancelEnrollment, async (request) =>
     hostsService.cancelEnrollment(actorOf(request), parseBody(hostParameters, request.params).hostId),
   );
 
   app.get(API_ROUTES.localHost, async () => hostsService.localHost(JOIN_DIRECTORY));
 
   // This machine's revoked host: looked after in place, or by its runner container.
-  app.post(API_ROUTES.localHostReenroll, adminOnly, async (request) =>
+  app.post(API_ROUTES.localHostReenroll, async (request) =>
     localHostService.inPlace()
       ? localHostService.reenroll(actorOf(request))
       : hostsService.reenrollLocalRunner(actorOf(request), JOIN_DIRECTORY),

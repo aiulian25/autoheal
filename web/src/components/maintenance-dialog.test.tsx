@@ -68,7 +68,7 @@ it("distinguishes a requested window from runner acknowledgement and scopes cont
   expect(await screen.findByText("Maintenance · runner confirmed")).toBeTruthy();
 });
 it("saves a bounded maintenance request with a reason and keeps confirmation visible", async () => {
-  const fetch = show(<MaintenanceDialog hostId="host" admin />, {
+  const fetch = show(<MaintenanceDialog hostId="host" />, {
     generation: 0,
     windows: [],
     acknowledged: { host: { generation: 0, at: NOW } },
@@ -95,7 +95,7 @@ it("saves a bounded maintenance request with a reason and keeps confirmation vis
   expect(fetch.mock.calls.some(([path]) => path === API_ROUTES.maintenance)).toBe(true);
 });
 it("does not offer creation on an unsupported runner or to a viewer", async () => {
-  show(<MaintenanceDialog hostId="host" admin />, {
+  show(<MaintenanceDialog hostId="host" />, {
     generation: 0,
     windows: [],
     acknowledged: { host: { generation: null, at: NOW } },

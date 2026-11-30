@@ -204,10 +204,13 @@ describe("container actions", () => {
           backup: {
             target: { container: "paperless", stack: null },
             directory: "/backups",
-            key: "k".repeat(40),
-            id: COPY,
+            copyDirectory: null,
+            include: [],
+            key: { recipient: "r".repeat(40), sealedKey: "k".repeat(40) },
+            restoreId: COPY,
+            hostId: null,
           },
-        } as never,
+        },
       );
       return job.id;
     };
@@ -263,6 +266,31 @@ describe("container actions", () => {
       });
       expect(answered.statusCode).toBe(400);
     });
+  });
+
+  it("fails only a job this version cannot read, and still delivers the ones beside it, once", async () => {
+    expect((await ask("paperless", { action: "restart" })).statusCode).toBe(200);
+    expect((await ask("whoami", { action: "restart" })).statusCode).toBe(200);
+    const { sqlite } = controlPlane.services.databaseHandle;
+    const unreadable = (
+      sqlite.prepare("SELECT id FROM jobs WHERE container_name = 'paperless'").get() as { id: string }
+    ).id;
+    // As a row saved by another version, or damaged, would read: its details no longer fit what this one sends.
+    sqlite.prepare("UPDATE jobs SET action = 'create_volume', volume_json = 'null' WHERE id = ?").run(unreadable);
+
+    const answer = await controlPlane.runnerApp.inject({
+      method: "GET",
+      url: RUNNER_ROUTES.work,
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(answer.statusCode).toBe(200);
+    expect(answer.json<WorkResponse>().jobs.map((job) => job.containerName)).toEqual(["whoami"]);
+    expect(sqlite.prepare("SELECT status, outcome FROM jobs WHERE id = ?").get(unreadable)).toEqual({
+      status: "failed",
+      outcome: JOB_OUTCOMES.unreadable,
+    });
+    expect((await takeWork()).jobs).toEqual([]);
   });
 
   it("keeps partial-stop recovery details in failed job history", async () => {

@@ -16,7 +16,7 @@ import { SESSION_QUERY_KEY } from "../constants.js";
 import { HostNetworks, LeftBehindOffer, NetworksChip, NetworksHeading } from "./host-networks.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -89,7 +89,7 @@ afterEach(() => {
 const headed = (
   <>
     <NetworksHeading host={host} />
-    <HostNetworks host={host} admin />
+    <HostNetworks host={host} />
   </>
 );
 
@@ -214,7 +214,7 @@ describe("a host's networks", () => {
     show(
       <>
         <NetworksHeading host={host} />
-        <HostNetworks host={{ ...host, dryRun: true }} admin />
+        <HostNetworks host={{ ...host, dryRun: true }} />
       </>,
     );
     await screen.findByText("This host only watches, so its networks can be seen but not changed.");
@@ -316,13 +316,13 @@ describe("the button beside the containers' filters", () => {
 
 describe("opened from the button", () => {
   it("goes straight to what was left behind when asked", async () => {
-    show(<HostNetworks host={host} admin leftAsked={1} />);
+    show(<HostNetworks host={host} leftAsked={1} />);
     const chosen = await screen.findByRole("button", { name: /^Not used/ });
     expect(chosen.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("shows only what Find holds, and says when that is nothing", async () => {
-    show(<HostNetworks host={host} admin find="no such network" />);
+    show(<HostNetworks host={host} find="no such network" />);
     expect(await screen.findByText(TEXT.hostNetworks.nothingFound)).toBeTruthy();
   });
 });

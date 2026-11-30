@@ -55,12 +55,11 @@ export const UpdateTile = ({ icon, tone }: { icon: IconName; tone?: "warning" | 
 );
 
 /**
- * One update's row: for an admin, its handle and its tick, the row itself dragged onto the Ollama agent with the
+ * One update's row: its handle and its tick, the row itself dragged onto the Ollama agent with the
  * other ticked rows; where its runner would refuse it, only the space they take, so the names line up.
  */
 export function HandableRow(props: {
   item: string;
-  admin: boolean;
   handable: boolean;
   disabled?: boolean;
   label: string;
@@ -68,26 +67,25 @@ export function HandableRow(props: {
   className: string;
   children: ReactNode;
 }) {
-  const { item, admin, handable, selection } = props;
+  const { item, handable, selection } = props;
   return (
     <li
       className={handable ? `${props.className} handable` : props.className}
       draggable={handable}
       onDragStart={handable ? (event) => startDrag(event, item, selection.selected) : undefined}
     >
-      {admin && (handable ? <Grip /> : <span className="grip-space" />)}
-      {admin &&
-        (handable ? (
-          <input
-            type="checkbox"
-            checked={selection.selected.has(item)}
-            disabled={props.disabled}
-            onChange={() => selection.toggle(item)}
-            aria-label={props.label}
-          />
-        ) : (
-          <span className="tick-space" />
-        ))}
+      {handable ? <Grip /> : <span className="grip-space" />}
+      {handable ? (
+        <input
+          type="checkbox"
+          checked={selection.selected.has(item)}
+          disabled={props.disabled}
+          onChange={() => selection.toggle(item)}
+          aria-label={props.label}
+        />
+      ) : (
+        <span className="tick-space" />
+      )}
       {props.children}
     </li>
   );
@@ -96,24 +94,22 @@ export function HandableRow(props: {
 export function PackageRows({
   view,
   host,
-  admin,
   selection,
 }: {
   view: HostPackagesView;
   host: HostView;
-  admin: boolean;
   selection: Selection;
 }) {
   const updates = useQuery(hostUpdatesQuery);
   const window = updates.data;
-  const handable = admin && packagesHandable(host, view);
+  const handable = packagesHandable(host, view);
   return view.packages.map((item) => {
     const automatic = view.automatic.includes(item.name);
     return (
       <HandableRow
         key={item.name}
         item={packageItem(host.id, item.name)}
-        admin={admin}
+
         handable={handable}
         label={TEXT.containerImages.selectOne(item.name)}
         selection={selection}
@@ -181,15 +177,7 @@ export function handableItems(group: UpdateGroupFacts): string[] {
 }
 
 /** A newer version of a pinned tag: handed to the agent as an update is, or ignored from its menu. */
-export function NewerRows({
-  group,
-  admin,
-  selection,
-}: {
-  group: UpdateGroupFacts;
-  admin: boolean;
-  selection: Selection;
-}) {
+export function NewerRows({ group, selection }: { group: UpdateGroupFacts; selection: Selection }) {
   const ignore = useIgnoreVersions(group.host.id);
   return (
     <>
@@ -197,8 +185,8 @@ export function NewerRows({
         <HandableRow
           key={tagItem(container)}
           item={tagItem(container)}
-          admin={admin}
-          handable={admin && tagHandable(group.host, container)}
+
+          handable={tagHandable(group.host, container)}
           label={TEXT.containerImages.tickOne(container.name)}
           selection={selection}
           className="update-row container-update newer-update"
@@ -211,13 +199,11 @@ export function NewerRows({
               <ReleaseNotesLink container={container} version={container.update.newerTag!} />
             </span>
           </span>
-          {admin && (
-            <IgnoreMenu
-              container={container}
-              disabled={ignore.isPending}
-              onIgnore={(version) => ignore.mutate([{ container: container.name, version }])}
-            />
-          )}
+          <IgnoreMenu
+            container={container}
+            disabled={ignore.isPending}
+            onIgnore={(version) => ignore.mutate([{ container: container.name, version }])}
+          />
           <Link className="small update-review" to={hostSectionLink(group.host.id, HOST_SECTIONS.updates)}>
             {TEXT.attention.review}
           </Link>

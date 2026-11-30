@@ -1,5 +1,4 @@
 import { NotificationDeliveryInbox } from "../components/notification-deliveries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { API_ROUTES, INCIDENT_QUERY, type IncidentSummaryView } from "../../../src/shared/api.js";
@@ -89,7 +88,6 @@ function FilterNotice({ filters }: { filters: URLSearchParams }) {
 }
 
 export function IncidentsPage() {
-  const admin = isAdmin(useSignedInSession());
   const [search, setSearch] = useSearchParams();
   const filters = new URLSearchParams(
     FILTERS.flatMap((name) => {
@@ -121,7 +119,7 @@ export function IncidentsPage() {
         </select>
       </PageHeader>
       <HistoryTabs />
-      <NotificationDeliveryInbox admin={admin} />
+      <NotificationDeliveryInbox />
       <FilterNotice filters={filters} />
       {incidents.data === undefined ? <Loading /> : <IncidentTable incidents={incidents.data} />}
       <ErrorNotice error={incidents.error} />

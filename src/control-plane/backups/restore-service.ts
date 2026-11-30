@@ -4,7 +4,7 @@ import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import { randomUUID } from "node:crypto";
 import { readdirSync, rmSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
@@ -38,7 +38,7 @@ import { SecretBox } from "../database/secret-box.js";
 import { sealStoredSecrets, unreadableSecrets } from "../database/stored-secrets.js";
 import { keepOneOwner, ownerOf, ownerOfFile } from "../auth/single-owner.js";
 import { DomainError } from "../domain-error.js";
-import { decryptBackup } from "./backup-crypto.js";
+import { decryptToFile } from "./backup-crypto.js";
 import { inspectSnapshot, type BackupService } from "./backup-service.js";
 
 type Source = typeof RESTORE_SOURCE.stored | typeof RESTORE_SOURCE.uploaded;
@@ -49,17 +49,19 @@ interface PendingRestore {
   preparedBy: string;
 }
 
-/** Decrypt and check a backup; refuse anything that is not a healthy Autoheal database we can run. */
+/**
+ * Decrypt and check a backup, from its file or an upload already in memory, into the snapshot a piece at a time;
+ * refuse anything that is not a healthy Autoheal database we can run.
+ */
 async function validatedSnapshot(
-  encrypted: Uint8Array,
+  encrypted: string | Uint8Array,
   passphrase: string,
   secretBox: SecretBox,
   snapshotPath: string,
 ) {
-  const plain = await decryptBackup(encrypted, passphrase).catch(() => {
+  await decryptToFile(encrypted, snapshotPath, passphrase).catch(() => {
     throw new DomainError(API_ERRORS.backupUnreadable);
   });
-  await writeFile(snapshotPath, plain);
   try {
     const { integrity, schemaVersion } = inspectSnapshot(snapshotPath);
     const tables = readTableNames(snapshotPath);
@@ -158,8 +160,7 @@ export class RestoreService {
   ) {}
 
   async prepareStored(actor: Actor, fileName: string): Promise<RestorePreviewView> {
-    const encrypted = await readFile(await this.backups.pathOf(fileName));
-    return this.prepare(actor, encrypted, RESTORE_SOURCE.stored, fileName);
+    return this.prepare(actor, await this.backups.pathOf(fileName), RESTORE_SOURCE.stored, fileName);
   }
 
   prepareUploaded(actor: Actor, encrypted: Uint8Array): Promise<RestorePreviewView> {
@@ -278,7 +279,7 @@ export class RestoreService {
     await rm(this.backups.temporaryDirectory, { recursive: true, force: true });
   }
 
-  private async prepare(actor: Actor, encrypted: Uint8Array, source: Source, fileName: string | null) {
+  private async prepare(actor: Actor, encrypted: string | Uint8Array, source: Source, fileName: string | null) {
     await mkdir(this.backups.temporaryDirectory, { recursive: true });
     // One restore in preparation per person: a new one replaces the previous, so nothing piles up.
     await this.forgetExpired((pending) => pending.preparedBy === actor.userId);
@@ -418,12 +419,7 @@ export async function restoreOffline(
   await mkdir(settings.temporaryDirectory, { recursive: true });
   const secretBox = SecretBox.fromPassphrase(settings.passphrase);
   const snapshotPath = join(settings.temporaryDirectory, `${randomUUID()}${RESTORE_SUFFIX}`);
-  const schemaVersion = await validatedSnapshot(
-    await readFile(backupPath),
-    settings.passphrase,
-    secretBox,
-    snapshotPath,
-  );
+  const schemaVersion = await validatedSnapshot(backupPath, settings.passphrase, secretBox, snapshotPath);
   const previousKeptAt = `${setAsidePrefix(settings.databasePath)}${now}`;
   // The old file's write-ahead log goes with it, or SQLite would replay it into the restored file.
   const moveAside = (from: string, to: string) =>

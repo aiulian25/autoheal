@@ -24,7 +24,7 @@ import {
 import { SignedInApp } from "../router.js";
 
 const session: SessionView = {
-  user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -309,10 +309,10 @@ it("forgets private data when the session ends without a sign-out, as an idle ti
 
 it("forgets the last person's data before showing anything to another signed in from another tab", async () => {
   const fetch = show();
-  const viewer: SessionView = { ...session, user: { ...session.user, id: "v", username: "viewer", role: "viewer" } };
+  const another: SessionView = { ...session, user: { ...session.user, id: "r", username: "rowan" } };
   fetch.mockImplementation(async (url: string) =>
     url === API_ROUTES.session
-      ? new Response(JSON.stringify(viewer), { status: 200, headers: { "content-type": "application/json" } })
+      ? new Response(JSON.stringify(another), { status: 200, headers: { "content-type": "application/json" } })
       : new Promise<Response>(() => undefined),
   );
   client.setQueryData(["private-detail", "one"], { secret: "synthetic-private-data" });
@@ -320,7 +320,7 @@ it("forgets the last person's data before showing anything to another signed in 
 
   await act(() => client.invalidateQueries({ queryKey: SESSION_QUERY_KEY }));
 
-  expect(client.getQueryData(SESSION_QUERY_KEY)).toEqual(viewer);
+  expect(client.getQueryData(SESSION_QUERY_KEY)).toEqual(another);
   expect(client.getQueryData(["private-detail", "one"])).toBeUndefined();
   expect(router.state.location.pathname).toBe(PATHS.home);
 });

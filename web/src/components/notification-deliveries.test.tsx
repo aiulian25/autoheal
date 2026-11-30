@@ -72,7 +72,7 @@ it("loads lazily and labels server acceptance truthfully, with administrator ack
       headers: { "content-type": "application/json" },
     });
   }) as unknown as typeof globalThis.fetch;
-  show(<NotificationDeliveryInbox admin />, fetch);
+  show(<NotificationDeliveryInbox />, fetch);
   expect(fetch).not.toHaveBeenCalled();
   open("Notification deliveries");
   expect(await screen.findByRole("button", { name: "Retry with current channel settings" })).toBeTruthy();
@@ -83,10 +83,10 @@ it("loads lazily and labels server acceptance truthfully, with administrator ack
   expect(await screen.findByText(/Acknowledged by admin/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Acknowledge" })).toBeNull();
 });
-it("keeps mutation controls unavailable to viewers and exposes queue saturation", async () => {
+it("says when alerts could not be enqueued", async () => {
   const inbox = { ...fixture(), overflowCount: 2, lastOverflowAt: Date.now() };
   show(
-    <NotificationDeliveryInbox admin={false} />,
+    <NotificationDeliveryInbox />,
     vi.fn(
       async () => new Response(JSON.stringify(inbox), { headers: { "content-type": "application/json" } }),
     ) as typeof fetch,
@@ -96,8 +96,6 @@ it("keeps mutation controls unavailable to viewers and exposes queue saturation"
     "textContent",
     expect.stringContaining("2 alerts could not be enqueued"),
   );
-  expect(screen.queryByRole("button", { name: "Acknowledge" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Retry with current channel settings" })).toBeNull();
 });
 it("offers explicit current-routing recovery for an unrouted alert", async () => {
   const inbox = fixture();
@@ -109,7 +107,7 @@ it("offers explicit current-routing recovery for an unrouted alert", async () =>
         headers: { "content-type": "application/json" },
       }),
   );
-  show(<NotificationDeliveryInbox admin />, request as unknown as typeof fetch);
+  show(<NotificationDeliveryInbox />, request as unknown as typeof fetch);
   open("Notification deliveries");
   fireEvent.click(await screen.findByRole("button", { name: "Queue using current routing" }));
   await waitFor(() =>
@@ -131,7 +129,7 @@ it("edits routing using bounded form controls without sending test notifications
       { headers: { "content-type": "application/json" } },
     );
   }) as unknown as typeof globalThis.fetch;
-  show(<NotificationRoutingEditor admin />, fetch);
+  show(<NotificationRoutingEditor />, fetch);
   open("Notification routing and quiet hours");
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Save routing" }).hasAttribute("disabled")).toBe(false),

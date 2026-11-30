@@ -479,6 +479,14 @@ describe("a host's own packages", () => {
     expect(refused.statusCode).toBe(400);
   });
 
+  it("refuses a window that ends when it starts, which would never open, and keeps one past midnight", async () => {
+    const window = (windowStart: string, windowEnd: string) =>
+      admin.put(API_ROUTES.hostUpdateSettings, { securityInWindow: true, windowStart, windowEnd });
+
+    expect((await window("03:00", "03:00")).statusCode).toBe(400);
+    expect((await window("23:00", "01:00")).statusCode).toBe(200);
+  });
+
   it("knows a reboot happened when the host comes back from a new boot, if its runner could not say", async () => {
     const reboot = (await ask({ action: "reboot" })).json<JobView>();
     await takeWork();

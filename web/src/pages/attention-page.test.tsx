@@ -32,8 +32,8 @@ describe("updates on the attention page", () => {
   });
 
   it("shows Ollama's word on each update, and applies the ticked ones one at a time", async () => {
-    const fetch = serve("admin");
-    renderAttention("admin");
+    const fetch = serve();
+    renderAttention();
 
     const quantum = await screen.findByRole("checkbox", { name: "Update quantum" });
     const group = quantum.closest("article")!;
@@ -64,7 +64,6 @@ describe("updates on the attention page", () => {
 
   it("lists only the updates their host still has waiting: one applied by hand meanwhile is no history to nag about", async () => {
     serve(
-      "admin",
       board,
       { homeAssistant: null },
       { packages: [], automatic: [] },
@@ -77,7 +76,7 @@ describe("updates on the attention page", () => {
         ],
       },
     );
-    renderAttention("admin");
+    renderAttention();
 
     expect(await screen.findByRole("checkbox", { name: "Update quantum" })).toBeTruthy();
     expect(screen.queryByText("radicale")).toBeNull();
@@ -85,8 +84,8 @@ describe("updates on the attention page", () => {
   });
 
   it("says what each update brings where its images say, and what updating does where they do not", async () => {
-    serve("admin");
-    renderAttention("admin");
+    serve();
+    renderAttention();
 
     const quantum = (await screen.findByRole("checkbox", { name: "Update quantum" })).closest("li")!;
     expect(await within(quantum).findByText("v1.120.1 → v1.120.2")).toBeTruthy();
@@ -99,7 +98,7 @@ describe("updates on the attention page", () => {
   });
 
   it("lists Home Assistant's own updates with the rest, to install there", async () => {
-    serve("admin", board, {
+    serve(board, {
       homeAssistant: {
         connected: true,
         system: {
@@ -114,7 +113,7 @@ describe("updates on the attention page", () => {
         },
       },
     });
-    renderAttention("admin");
+    renderAttention();
     const group = (await screen.findByText("Install it in Home Assistant: Settings → System → Updates.")).closest(
       "article",
     )!;
@@ -137,14 +136,14 @@ describe("updates on the attention page", () => {
       action: "restart_dependency",
       target: "db",
     };
-    const fetch = serve("admin", {
+    const fetch = serve({
       ...board,
       needsYou: [
         { kind: "incident", incident: named },
         { kind: "incident", incident: dependency },
       ],
     });
-    renderAttention("admin");
+    renderAttention();
     const sent = (incidentId: string) =>
       fetch.mock.calls
         .filter(
@@ -159,8 +158,8 @@ describe("updates on the attention page", () => {
   });
 
   it("puts a problem off for a day, and stops watching a container Ollama handed over", async () => {
-    const fetch = serve("admin", needsYou);
-    renderAttention("admin");
+    const fetch = serve(needsYou);
+    renderAttention();
     const sent = (method: string, path: string) =>
       fetch.mock.calls.filter(([url, init]) => url === path && init?.method === method).map(([, init]) => init?.body);
 
@@ -183,8 +182,8 @@ describe("updates on the attention page", () => {
   });
 
   it("offers a problem's actions in its row: its way there, Done as a button, then how long to put it off", async () => {
-    serve("admin", needsYou);
-    renderAttention("admin");
+    serve(needsYou);
+    renderAttention();
     const row = (await screen.findByText("Alder's disk is 97% full")).closest("li")!;
     const open = within(row).getByRole("link", { name: /^Open / });
     const done = within(row).getByRole("button", { name: "Done" });
@@ -218,8 +217,8 @@ describe("updates on the attention page", () => {
     const sentTo = (fetch: ReturnType<typeof serve>, path: string) =>
       fetch.mock.calls.filter(([url, init]) => url === path && init?.method === "POST").map(([, init]) => init?.body);
 
-    const stopped = serve("admin", needsYou);
-    renderAttention("admin");
+    const stopped = serve(needsYou);
+    renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: "Leave it stopped" }));
     await waitFor(() => expect(sentTo(stopped, approval)).toEqual(['{"choice":"dismiss"}']));
     expect(sentTo(stopped, actions)).toEqual([]);
@@ -229,7 +228,6 @@ describe("updates on the attention page", () => {
     // Dismissing it would only bring the question back at its next failure: the way out is to stop it.
     const refused = "Alder is in dry-run: tika was not stopped.";
     const looping = serve(
-      "admin",
       needsYou,
       { homeAssistant: null },
       { packages: [], automatic: [] },
@@ -239,7 +237,7 @@ describe("updates on the attention page", () => {
         [API_ROUTES.jobs]: [{ ...stop, status: "failed", completedAt: Date.now(), outcome: refused }],
       },
     );
-    renderAttention("admin");
+    renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: "Stop it" }));
     await waitFor(() => expect(sentTo(looping, actions)).toEqual(['{"action":"stop"}']));
     expect(await screen.findByText(refused)).toBeTruthy();
@@ -248,21 +246,6 @@ describe("updates on the attention page", () => {
     await waitFor(() =>
       expect((screen.getByRole("button", { name: "Stop it" }) as HTMLButtonElement).disabled).toBe(false),
     );
-  });
-
-  it("shows a viewer what waits, with nothing to tick, apply or decide", async () => {
-    serve("viewer", needsYou);
-    renderAttention("viewer");
-
-    expect(await screen.findByText("Ollama: safe to apply")).toBeTruthy();
-    expect(screen.getByText("Alder's disk is 97% full")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "tika" })).toBeTruthy();
-    expect(screen.queryByRole("checkbox", { name: "Update quantum" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /containers? now$/ })).toBeNull();
-    for (const action of ["Restart it", "Leave it stopped", "Stop watching this container", "Done"]) {
-      expect(screen.queryByRole("button", { name: action })).toBeNull();
-    }
-    expect(screen.queryByRole("combobox", { name: TEXT.tasks.snooze.label })).toBeNull();
   });
 });
 
@@ -297,8 +280,8 @@ describe("a host whose runner is held back, on the attention page", () => {
   const clear = apiPath(API_ROUTES.sshHostInterrupted, { hostId: "h1" });
 
   it("says so on its card and its host's, names what holds it, and lets an admin clear it right there", async () => {
-    const fetch = serve("admin", shown, undefined, undefined, { [API_ROUTES.hosts]: [heldBack] });
-    renderAttention("admin");
+    const fetch = serve(shown, undefined, undefined, { [API_ROUTES.hosts]: [heldBack] });
+    renderAttention();
 
     const card = (await screen.findByText(TASK_TEXT.runnerHeldBack("Alder"))).closest("article")!;
     expect(within(card).getByText("change_tag on gitea (step 7, 2026-10-04 06:20)")).toBeTruthy();
@@ -311,15 +294,6 @@ describe("a host whose runner is held back, on the attention page", () => {
     await waitFor(() =>
       expect(fetch.mock.calls.some(([url, init]) => url === clear && init?.method === "DELETE")).toBe(true),
     );
-  });
-
-  it("shows a viewer what holds it, with no way to clear it", async () => {
-    serve("viewer", shown, undefined, undefined, { [API_ROUTES.hosts]: [heldBack] });
-    renderAttention("viewer");
-
-    const card = (await screen.findByText(TASK_TEXT.runnerHeldBack("Alder"))).closest("article")!;
-    expect(within(card).getByText("change_tag on gitea (step 7, 2026-10-04 06:20)")).toBeTruthy();
-    expect(within(card).queryByRole("button", { name: TEXT.heldBack.clear })).toBeNull();
   });
 });
 
@@ -349,16 +323,16 @@ describe("what a host's packages ask of a person, on the attention page", () => 
   });
 
   it("shows a reboot and a release's end with their host's updates, so all that is counted is there to see", async () => {
-    serve("admin", needing(reboot, release));
-    renderAttention("admin");
+    serve(needing(reboot, release));
+    renderAttention();
     expect(await screen.findByText(reboot.title)).toBeTruthy();
     expect(screen.getByText(release.title)).toBeTruthy();
     expect(screen.getByText(TEXT.attention.lede(2, 1, 0))).toBeTruthy();
   });
 
   it("lets a host's package list stand for its updates task, and shows that task itself while the list is empty", async () => {
-    serve("admin", needing(upgrades), undefined, heldPackages);
-    renderAttention("admin");
+    serve(needing(upgrades), undefined, heldPackages);
+    renderAttention();
     expect(await screen.findByText(TEXT.attention.packageUpdates(2))).toBeTruthy();
     expect(screen.queryByText("netdata-dashboard")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: TEXT.attention.reviewCount(2) }));
@@ -366,14 +340,14 @@ describe("what a host's packages ask of a person, on the attention page", () => 
     expect(screen.queryByText(upgrades.title)).toBeNull();
     cleanup();
 
-    serve("admin", needing(upgrades));
-    renderAttention("admin");
+    serve(needing(upgrades));
+    renderAttention();
     expect(await screen.findByText(upgrades.title)).toBeTruthy();
   });
 
   it("puts a package task no group draws among the problems to fix", async () => {
-    serve("admin", needing(stray));
-    renderAttention("admin");
+    serve(needing(stray));
+    renderAttention();
     const row = (await screen.findByText(stray.title)).closest("li")!;
     expect(within(row).getByText(TEXT.attention.tags.fix)).toBeTruthy();
   });
@@ -390,8 +364,8 @@ describe("arranging the attention page", () => {
   const sideCards = () => [...document.querySelectorAll(".attention-side h2")].map((heading) => heading.textContent);
 
   it("hides a card for this browser alone, and brings it back from the hidden cards line", async () => {
-    serve("viewer");
-    renderAttention("viewer");
+    serve();
+    renderAttention();
     await screen.findByRole("heading", { name: healed });
     // Nothing to arrange shows until asked for.
     expect(screen.queryByRole("group", { name: TEXT.arrange.controls(healed) })).toBeNull();
@@ -402,7 +376,7 @@ describe("arranging the attention page", () => {
 
     // As after a reload: this browser keeps it hidden.
     cleanup();
-    renderAttention("viewer");
+    renderAttention();
     await screen.findByRole("heading", { name: onItNow });
     expect(screen.queryByRole("heading", { name: healed })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.show(healed) }));
@@ -411,8 +385,8 @@ describe("arranging the attention page", () => {
   });
 
   it("puts a pinned card first in its column after a reload, and leaves what needs a person in its place", async () => {
-    serve("admin", needsYou);
-    renderAttention("admin");
+    serve(needsYou);
+    renderAttention();
     await screen.findByRole("heading", { name: comingUp });
     expect(sideCards()).toEqual([onItNow, healed, comingUp]);
     fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.start }));
@@ -422,7 +396,7 @@ describe("arranging the attention page", () => {
     expect(sideCards()).toEqual([comingUp, onItNow, healed]);
 
     cleanup();
-    renderAttention("admin");
+    renderAttention();
     await screen.findByRole("heading", { name: comingUp });
     expect(sideCards()).toEqual([comingUp, onItNow, healed]);
   });
@@ -455,8 +429,8 @@ describe("what waits for a look, what was put off, and a quiet day, on the atten
       .map(([, init]) => init?.body);
 
   it("lists what waits for a look by place, three at a time, with Done and Snooze in each row", async () => {
-    const fetch = serve("admin", { ...board, noticed: devices.map((task) => ({ kind: "task" as const, task })) });
-    renderAttention("admin");
+    const fetch = serve({ ...board, noticed: devices.map((task) => ({ kind: "task" as const, task })) });
+    renderAttention();
     const card = (await screen.findByRole("heading", { name: "Home Assistant" })).closest("article")!;
     expect(within(card).getAllByRole("link", { name: /is unavailable$/ })).toHaveLength(3);
     fireEvent.click(within(card).getByRole("button", { name: TEXT.attention.lookAt.more(1, "Porch light") }));
@@ -476,8 +450,8 @@ describe("what waits for a look, what was put off, and a quiet day, on the atten
 
   it("folds what was put off into one line, opened in place to wake one", async () => {
     const snoozed = { ...devices[0]!, snoozedUntil: Date.UTC(2027, 4, 2) };
-    const fetch = serve("admin", { ...board, noticed: [{ kind: "task", task: snoozed }] });
-    renderAttention("admin");
+    const fetch = serve({ ...board, noticed: [{ kind: "task", task: snoozed }] });
+    renderAttention();
     const fold = (await screen.findByText(TEXT.attention.snoozed(1))).closest("details")!;
     expect(fold.open).toBe(false);
     expect(screen.queryByRole("heading", { name: "Home Assistant" })).toBeNull();
@@ -487,10 +461,10 @@ describe("what waits for a look, what was put off, and a quiet day, on the atten
   });
 
   it("says all is clear on one calm card when nothing needs a person and nothing waits for a look", async () => {
-    serve("viewer", { needsYou: [], autoheal: [], noticed: [], done: [] }, undefined, undefined, {
+    serve({ needsYou: [], autoheal: [], noticed: [], done: [] }, undefined, undefined, {
       [API_ROUTES.containers]: [TIKA],
     });
-    renderAttention("viewer");
+    renderAttention();
     const clear = (await screen.findByRole("heading", { name: TEXT.attention.allClear.title })).closest("section")!;
     expect(clear.textContent).toContain(TEXT.attention.allClear.nothing);
     expect(clear.textContent).toContain("host packages tonight at 03:00");
@@ -519,26 +493,18 @@ describe("a host's reboot and packages, from their rows on the attention page", 
       .map(([, init]) => init?.body);
   const shown = { ...board, needsYou: [{ kind: "task" as const, task: reboot }] };
 
-  it("reboots a host from its row once a person says yes, where its .env allows it, and offers a viewer none", async () => {
-    const fetch = serve("admin", shown, undefined, heldPackages);
-    renderAttention("admin");
+  it("reboots a host from its row once a person says yes, where its .env allows it", async () => {
+    const fetch = serve(shown, undefined, heldPackages);
+    renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.rebootNow }));
     expect(askedFor(fetch)).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
     await waitFor(() => expect(askedFor(fetch)).toEqual(['{"action":"reboot","packages":[]}']));
-    cleanup();
-
-    serve("viewer", shown, undefined, heldPackages);
-    renderAttention("viewer");
-    expect(await screen.findByText(reboot.title)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: TEXT.hostPackages.rebootNow })).toBeNull();
-    expect(screen.getByText(TEXT.attention.packageUpdates(2))).toBeTruthy();
-    expect(screen.queryByRole("button", { name: TEXT.hostPackages.installNow })).toBeNull();
   });
 
   it("installs every package its host lists from the packages' row", async () => {
-    const fetch = serve("admin", board, undefined, heldPackages);
-    renderAttention("admin");
+    const fetch = serve(board, undefined, heldPackages);
+    renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.installNow }));
     await waitFor(() =>
       expect(askedFor(fetch)).toEqual([

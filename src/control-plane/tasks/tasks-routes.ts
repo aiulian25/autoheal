@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES, TASK_FILTERS, TASK_QUERY } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   AGENTS,
   TASK_LABEL_PATTERN,
   TASK_LIMITS,
@@ -69,7 +68,7 @@ export function registerTasksRoutes(app: FastifyInstance, tasksService: TasksSer
     tasksService.list(parseBody(listQuery, request.query), request.authSession!.user.id),
   );
 
-  app.post(API_ROUTES.tasks, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.post(API_ROUTES.tasks, async (request) =>
     tasksService.create(actorOf(request), parseBody(createBody, request.body)),
   );
 
@@ -77,23 +76,23 @@ export function registerTasksRoutes(app: FastifyInstance, tasksService: TasksSer
 
   app.get(API_ROUTES.task, async (request) => tasksService.detail(parseBody(taskParameters, request.params).taskId));
 
-  app.patch(API_ROUTES.task, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.patch(API_ROUTES.task, async (request) => {
     const { taskId } = parseBody(taskParameters, request.params);
     return tasksService.change(actorOf(request), taskId, parseBody(changeBody, request.body));
   });
 
-  app.post(API_ROUTES.taskComments, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.taskComments, async (request) => {
     const { taskId } = parseBody(taskParameters, request.params);
     tasksService.comment({ kind: "user", actor: actorOf(request) }, taskId, parseBody(commentBody, request.body).body);
     return tasksService.detail(taskId);
   });
 
-  app.post(API_ROUTES.taskBlockers, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.taskBlockers, async (request) => {
     const { taskId } = parseBody(taskParameters, request.params);
     return tasksService.addBlocker(actorOf(request), taskId, parseBody(blockerBody, request.body).blockedById);
   });
 
-  app.delete(API_ROUTES.taskBlocker, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.delete(API_ROUTES.taskBlocker, async (request) => {
     const { taskId, blockerId } = parseBody(blockerParameters, request.params);
     return tasksService.removeBlocker(actorOf(request), taskId, blockerId);
   });

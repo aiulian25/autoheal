@@ -37,6 +37,11 @@ function verified(path: string): number {
   return schemaVersion;
 }
 
+// What SQLite keeps beside a file it opened: a checked copy's are empty, and none may meet the file renamed onto it.
+const removeSideFiles = (path: string) => {
+  for (const suffix of SQLITE_SIDE_FILES) rmSync(`${path}${suffix}`, { force: true });
+};
+
 /** The current file's schema, or null when it does not read as a sound database. */
 function soundVersion(path: string): number | null {
   try {
@@ -63,6 +68,7 @@ export class SelfUpdateDatabaseFiles implements SelfUpdateDatabase {
   async snapshot(): Promise<DatabaseSnapshot> {
     const next = `${this.kept}${BEING_WRITTEN}`;
     rmSync(next, { force: true });
+    removeSideFiles(next);
     const sqlite = openReadOnly(this.database);
     try {
       await sqlite.backup(next);
@@ -71,6 +77,7 @@ export class SelfUpdateDatabaseFiles implements SelfUpdateDatabase {
     }
     chmodSync(next, OWNER_ONLY);
     const schemaVersion = verified(next);
+    removeSideFiles(next);
     renameSync(next, this.kept);
     return { path: this.kept, schemaVersion };
   }
@@ -90,9 +97,8 @@ export class SelfUpdateDatabaseFiles implements SelfUpdateDatabase {
     copyFileSync(snapshot.path, next);
     chmodSync(next, OWNER_ONLY);
     if (verified(next) !== snapshot.schemaVersion) throw new Error("the kept database is not the one it should be");
-    for (const suffix of SQLITE_SIDE_FILES) {
-      rmSync(`${this.database}${suffix}`, { force: true });
-    }
+    removeSideFiles(next);
+    removeSideFiles(this.database);
     renameSync(next, this.database);
     if (verified(this.database) !== snapshot.schemaVersion) throw new Error("the database did not go back");
     return true;
@@ -100,5 +106,6 @@ export class SelfUpdateDatabaseFiles implements SelfUpdateDatabase {
 
   discard(snapshot: DatabaseSnapshot) {
     rmSync(snapshot.path, { force: true });
+    removeSideFiles(snapshot.path);
   }
 }

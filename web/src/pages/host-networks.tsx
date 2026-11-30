@@ -84,12 +84,10 @@ const FILTER_NAMES = Object.keys(FILTERS) as Filter[];
 /** Every Docker network on a host: what is on each, who made it, and what was left behind to clear in one click. */
 export function HostNetworks({
   host,
-  admin,
   find = "",
   leftAsked = 0,
 }: {
   host: HostView;
-  admin: boolean;
   // What Find holds while this list is the one showing.
   find?: string;
   // Goes up each time a person clicks the button while it says something was left behind.
@@ -123,7 +121,7 @@ export function HostNetworks({
       </section>
     );
   }
-  const canChange = admin && host.dryRun === false;
+  const canChange = host.dryRun === false;
   const cleanable = networks.filter(isCleanable);
   const chosen = networks.filter((network) => ticked.has(network.name));
   const words = find.trim().toLowerCase();
@@ -170,7 +168,7 @@ export function HostNetworks({
           </span>
         )}
       </div>
-      {!canChange && admin && <p className="small muted">{text.watchOnly}</p>}
+      {!canChange && <p className="small muted">{text.watchOnly}</p>}
       {chosen.length > 0 && (
         <div className="bulk-bar action-bar" role="group" aria-label={text.barLabel}>
           <span>{text.ticked(chosen.length)}</span>

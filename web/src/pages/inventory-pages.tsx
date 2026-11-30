@@ -27,7 +27,6 @@ import {
 import { liveAware } from "../live-health.js";
 import { bytes, decimal, precisePercent, rate } from "../format.js";
 import { enrolledHostsQuery } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { stateOf, stateTone } from "../components/container-cells.js";
 import { ContainerInspector } from "./container-inspector.js";
 
@@ -168,7 +167,6 @@ function ContainerRow({
 }
 
 function ContainerTable({ containers, selection }: { containers: ContainerView[]; selection: Selection }) {
-  const admin = isAdmin(useSignedInSession());
   if (containers.length === 0) {
     return <p className="muted">{TEXT.containers.empty}</p>;
   }
@@ -203,7 +201,6 @@ function ContainerTable({ containers, selection }: { containers: ContainerView[]
                       <ContainerInspector
                         container={container}
                         siblings={containers.filter((sibling) => sibling.hostId === container.hostId)}
-                        canAct={admin}
                         arrived={selection.arrived === keyOf(container)}
                       />
                     </td>

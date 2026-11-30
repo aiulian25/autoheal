@@ -16,7 +16,7 @@ import { SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { HostImages } from "./host-images.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -105,7 +105,7 @@ describe("a host's old images", () => {
 
   it("says what each one is, and removes one from its row once asked", async () => {
     const fetch = serve({ images: [KEPT, NAMELESS, BUILT_HERE], lastRemoval: null });
-    show(<HostImages host={alder(false)} admin />);
+    show(<HostImages host={alder(false)} />);
 
     expect(await screen.findByText("3 images, 1.7 GB")).toBeTruthy();
     expect(screen.getByText("ghcr.io/immich-app/immich-server, without a tag")).toBeTruthy();
@@ -127,7 +127,7 @@ describe("a host's old images", () => {
 
   it("removes the selected ones, or all of them, only once asked", async () => {
     const fetch = serve({ images: [KEPT, NAMELESS, BUILT_HERE], lastRemoval: null });
-    show(<HostImages host={alder(false)} admin />);
+    show(<HostImages host={alder(false)} />);
 
     fireEvent.click(
       await screen.findByRole("checkbox", { name: "Select ghcr.io/immich-app/immich-server, without a tag" }),
@@ -148,7 +148,7 @@ describe("a host's old images", () => {
 
   it("asks right under what was pressed: the buttons above the list, or the row of the one image", async () => {
     serve({ images: [KEPT, NAMELESS, BUILT_HERE], lastRemoval: null });
-    show(<HostImages host={alder(false)} admin />);
+    show(<HostImages host={alder(false)} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Remove all" }));
     const all = screen.getByRole("group", {
@@ -164,14 +164,9 @@ describe("a host's old images", () => {
     expect(screen.queryByRole("group", { name: /Remove 3 images/ })).toBeNull();
   });
 
-  it("lets a viewer, or anyone on a host that only watches, read the list and pick nothing", async () => {
+  it("removes nothing on a host that only watches", async () => {
     serve({ images: [KEPT], lastRemoval: null });
-    show(<HostImages host={alder(false)} admin={false} />);
-    expect(await screen.findByText("1 image, 480 MB")).toBeTruthy();
-    expect(screen.queryByRole("checkbox")).toBeNull();
-    cleanup();
-
-    show(<HostImages host={alder(true)} admin />);
+    show(<HostImages host={alder(true)} />);
     expect(await screen.findByText("Nothing is removed while this host only watches.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Remove all" })).toBeNull();
   });
@@ -179,13 +174,13 @@ describe("a host's old images", () => {
   it("says when there are none, when the runner does not list them, and how the last removal went", async () => {
     const pending = { action: "remove_images", status: "pending", requestedBy: "admin", createdAt: Date.now() };
     serve({ images: [], lastRemoval: { ...pending, completedAt: null, outcome: null, output: null } as JobView });
-    show(<HostImages host={alder(false)} admin />);
+    show(<HostImages host={alder(false)} />);
     expect(await screen.findByText("None: every image on this host is used by a container.")).toBeTruthy();
     expect(screen.getByText("On its way to the host's runner…")).toBeTruthy();
     cleanup();
 
     serve({ images: null, lastRemoval: null });
-    show(<HostImages host={alder(false)} admin />);
+    show(<HostImages host={alder(false)} />);
     expect(await screen.findByText(/Its runner has not listed them yet/)).toBeTruthy();
   });
 });
@@ -213,7 +208,7 @@ it("says which private registries this host reads with a stored credential", asy
       updatedAt: 1,
     },
   ]);
-  show(<HostImages host={alder(false)} admin />);
+  show(<HostImages host={alder(false)} />);
 
   expect(await screen.findByText("ghcr.io/owner/app")).toBeTruthy();
   expect(screen.queryByText(/registry.example.com/)).toBeNull();

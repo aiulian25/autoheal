@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { API_ROUTES, type SessionView } from "../../src/shared/api.js";
-import { HTTP_STATUS, ROLE_ADMIN } from "../../src/shared/constants.js";
+import { HTTP_STATUS } from "../../src/shared/constants.js";
 import { ApiError, api, rememberCsrfToken } from "./api-client.js";
 import { PATHS, SESSION_QUERY_KEY } from "./constants.js";
 
@@ -54,8 +54,6 @@ export function requiredStep(session: SessionView | null): string | null {
   }
   return null;
 }
-
-export const isAdmin = (session: SessionView | null | undefined) => session?.user?.role === ROLE_ADMIN;
 
 /** The session inside the signed-in app, where the router guarantees there is one. */
 export const useSignedInSession = (): SessionView => useSession().data!;

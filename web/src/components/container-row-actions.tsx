@@ -84,18 +84,15 @@ export function PanelReach({
   reaching,
   files,
   onReach,
-  canAct,
 }: {
   host: HostView;
   container: ContainerView;
   reaching: Reach | null;
   files: ReactNode;
   onReach: (reach: Reach) => void;
-  canAct: boolean;
 }) {
   const text = TEXT.containerDetails;
   const button = (reach: Reach, icon: IconName, label: string) => {
-    if (!canAct) return null;
     const refusal = reachRefusal(host, container, reach !== REACH.settings);
     return (
       <button
@@ -128,10 +125,8 @@ export function RowActions({
   onToggle,
   onLogs,
   onReach,
-  admin,
   onBackup,
 }: {
-  admin: boolean;
   onBackup: (mode: BackupDialogMode) => void;
   host: HostView;
   container: ContainerView;
@@ -219,30 +214,28 @@ export function RowActions({
       </button>
       {reachButton(REACH.settings, "pencil", text.settings(container.name))}
       {composeButton}
-      {admin && (
-        <>
-          <button
-            type="button"
-            className="icon-button"
-            title={TEXT.containerBackup.rowBackUp(container.name)}
-            aria-label={TEXT.containerBackup.rowBackUp(container.name)}
-            disabled={busy}
-            onClick={() => onBackup(BACKUP_DIALOG.backUp)}
-          >
-            <Icon name="archive" />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            title={TEXT.containerBackup.rowRestore(container.name)}
-            aria-label={TEXT.containerBackup.rowRestore(container.name)}
-            disabled={busy}
-            onClick={() => onBackup(BACKUP_DIALOG.restore)}
-          >
-            <Icon name="history" />
-          </button>
-        </>
-      )}
+      <>
+        <button
+          type="button"
+          className="icon-button"
+          title={TEXT.containerBackup.rowBackUp(container.name)}
+          aria-label={TEXT.containerBackup.rowBackUp(container.name)}
+          disabled={busy}
+          onClick={() => onBackup(BACKUP_DIALOG.backUp)}
+        >
+          <Icon name="archive" />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          title={TEXT.containerBackup.rowRestore(container.name)}
+          aria-label={TEXT.containerBackup.rowRestore(container.name)}
+          disabled={busy}
+          onClick={() => onBackup(BACKUP_DIALOG.restore)}
+        >
+          <Icon name="history" />
+        </button>
+      </>
       {container.recovery !== undefined && (
         <span className="small text-warning" role="status">
           {TEXT.actions.recovery(container.recovery.owner)}

@@ -23,7 +23,6 @@ import { api } from "../api-client.js";
 import { askFirstQuestion } from "../ask-first.js";
 import { JOB_REFRESH_MILLISECONDS, PATHS, REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { incidentSteps } from "../incident-steps.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { boardQuery } from "../queries.js";
 import { useAskInPlace } from "./ask-in-place.js";
 import { Badge, ErrorNotice, Loading, PlainText, TimeAgo } from "./common.js";
@@ -52,8 +51,7 @@ export function IncidentSteps({ incident, layout }: { incident: IncidentDetailVi
   );
 }
 
-export const canDecide = (incident: IncidentDetailView, admin: boolean) =>
-  admin && incident.status === INCIDENT_STATUS.awaitingApproval;
+export const canDecide = (incident: IncidentDetailView) => incident.status === INCIDENT_STATUS.awaitingApproval;
 
 /** A person's decision on an incident, wherever it is taken: the incident and the board follow it. */
 export function useApproval(incidentId: string) {
@@ -185,7 +183,6 @@ export function ApprovalForm({ incident }: { incident: IncidentDetailView }) {
  * it) and the Needs you list.
  */
 export function IncidentSummary({ incidentId, onClose }: { incidentId: string; onClose?: () => void }) {
-  const admin = isAdmin(useSignedInSession());
   const incident = useQuery(incidentQuery(incidentId));
   if (incident.data === undefined) {
     return incident.error ? <ErrorNotice error={incident.error} /> : <Loading />;
@@ -206,7 +203,7 @@ export function IncidentSummary({ incidentId, onClose }: { incidentId: string; o
       </header>
       <IncidentSteps incident={view} layout="down" />
       {view.diagnosis !== null && <PlainText className="text" text={view.diagnosis} />}
-      {canDecide(view, admin) && <ApprovalForm incident={view} />}
+      {canDecide(view) && <ApprovalForm incident={view} />}
       <Link to={incidentLink(view.id)}>{TEXT.board.details}</Link>
     </div>
   );

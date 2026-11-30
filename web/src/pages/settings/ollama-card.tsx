@@ -28,7 +28,7 @@ function factsText(facts: OllamaModelFacts): string {
   return parts.filter((part) => part !== null).join(TEXT.separator);
 }
 
-export function OllamaCard({ admin }: { admin: boolean }) {
+export function OllamaCard() {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
   const servers = useQuery(ollamaServersQuery);
@@ -147,13 +147,13 @@ export function OllamaCard({ admin }: { admin: boolean }) {
             models={inOllama}
             chosen={switching.isPending ? switching.variables : view.model}
             inUse={view.model}
-            disabled={!admin || switching.isPending}
+            disabled={switching.isPending}
             onChoose={(model) => switching.mutate(model)}
           />
           <ErrorNotice error={switching.error} />
         </div>
       )}
-      {admin && view !== undefined && changing && (
+      {view !== undefined && changing && (
         <ServerForm
           initial={{ ...view, name: defaultName ?? "" }}
           named
@@ -165,7 +165,7 @@ export function OllamaCard({ admin }: { admin: boolean }) {
           }}
         />
       )}
-      {admin && view !== undefined && !changing && (
+      {view !== undefined && !changing && (
         <div className="row">
           <button type="button" onClick={() => setChanging(true)}>
             {text.ollama.change}
@@ -177,7 +177,7 @@ export function OllamaCard({ admin }: { admin: boolean }) {
           )}
         </div>
       )}
-      {view !== undefined && !changing && <OllamaServers admin={admin} defaults={view} />}
+      {view !== undefined && !changing && <OllamaServers defaults={view} />}
       {asking.question}
       <ErrorNotice error={ollama.error ?? settings.error ?? useEnvironment.error} />
     </SettingsFold>

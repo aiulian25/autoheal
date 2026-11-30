@@ -227,14 +227,12 @@ function ServerRow({
   server,
   hosts,
   others,
-  admin,
   defaultLabel,
 }: {
   server: OllamaServerView;
   hosts: readonly HostView[];
   // Whatever else it can watch besides hosts.
   others: readonly WatchedThing[];
-  admin: boolean;
   // What the default is called, as a person reads it.
   defaultLabel: string;
 }) {
@@ -296,7 +294,7 @@ function ServerRow({
           models={models}
           chosen={pickModel.isPending ? pickModel.variables : server.model}
           inUse={server.model}
-          disabled={!admin || pickModel.isPending}
+          disabled={pickModel.isPending}
           onChoose={(model) => pickModel.mutate(model)}
         />
       )}
@@ -309,7 +307,7 @@ function ServerRow({
                 <input
                   type="checkbox"
                   checked={server.hostIds.includes(host.id)}
-                  disabled={!admin || setHosts.isPending}
+                  disabled={setHosts.isPending}
                   onChange={() => toggleHost(host.id)}
                 />
                 {host.label}
@@ -320,7 +318,7 @@ function ServerRow({
                 <input
                   type="checkbox"
                   checked={thing.serverId === server.id}
-                  disabled={!admin || thing.busy}
+                  disabled={thing.busy}
                   onChange={() => thing.assign(thing.serverId === server.id ? null : server.id)}
                 />
                 {thing.label}
@@ -341,7 +339,7 @@ function ServerRow({
           }}
         />
       )}
-      {admin && !changing && (
+      {!changing && (
         <div className="row">
           <button type="button" onClick={() => setChanging(true)}>
             {text.change}
@@ -358,19 +356,13 @@ function ServerRow({
 }
 
 /** The servers beside the default, in the Ollama card. With none, only the way to add one shows. */
-export function OllamaServers({
-  admin,
-  defaults,
-}: {
-  admin: boolean;
-  defaults: { url: string; model: string; contextTokens: number };
-}) {
+export function OllamaServers({ defaults }: { defaults: { url: string; model: string; contextTokens: number } }) {
   const refresh = useServersRefresh();
   const view = useQuery(ollamaServersQuery);
   const hosts = useQuery(enrolledHostsQuery);
   const homeAssistant = useQuery(homeAssistantQuery);
   // Its details are for admins, so a viewer simply does not see its tick.
-  const router = useQuery({ ...routerSettingsQuery, enabled: admin });
+  const router = useQuery(routerSettingsQuery);
   const [adding, setAdding] = useState(false);
   const chooseRouter = useMutation({
     mutationFn: (serverId: string | null) => api("PUT", API_ROUTES.ollamaRouterServer, { serverId }),
@@ -430,11 +422,11 @@ export function OllamaServers({
           server={server}
           hosts={allHosts}
           others={othersWatched}
-          admin={admin}
+
           defaultLabel={defaultLabel}
         />
       ))}
-      {admin && adding && (
+      {adding && (
         <ServerForm
           initial={{ name: "", url: "", model: "", contextTokens: defaults.contextTokens }}
           named
@@ -445,12 +437,10 @@ export function OllamaServers({
           }}
         />
       )}
-      {admin && (
-        <button type="button" className={adding ? "quiet" : "add-container"} onClick={() => setAdding(!adding)}>
-          {!adding && <Icon name="plus" />}
-          {adding ? text.cancelAdd : text.addServer}
-        </button>
-      )}
+      <button type="button" className={adding ? "quiet" : "add-container"} onClick={() => setAdding(!adding)}>
+        {!adding && <Icon name="plus" />}
+        {adding ? text.cancelAdd : text.addServer}
+      </button>
       <ErrorNotice error={view.error ?? chooseReview.error ?? chooseRouter.error} />
     </div>
   );

@@ -12,7 +12,6 @@ import { ProblemsOnlyToggle, useFilters } from "../components/filters.js";
 import { QUERY_TRUE, SEARCH_PARAMETERS, TEXT } from "../constants.js";
 import { percent } from "../format.js";
 import { homeAssistantQuery } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { HomeAssistantSystem } from "./home-assistant-system.js";
 import { HomeReviewSection } from "./home-review.js";
 
@@ -270,7 +269,6 @@ function WatchedSection({ view }: { view: HomeAssistantView }) {
 /** What Home Assistant knows, read-only, in one place: life safety first. */
 export function HomeAssistantPage() {
   const homeAssistant = useQuery(homeAssistantQuery);
-  const admin = isAdmin(useSignedInSession());
   return (
     <div className="page">
       <PageHeader title={TEXT.homeAssistant.title} lede={TEXT.homeAssistant.lede} />
@@ -279,7 +277,7 @@ export function HomeAssistantPage() {
         <>
           <HomeAssistantNotice view={homeAssistant.data} />
           {homeAssistant.data.status.configured && <HomeAssistantSystem view={homeAssistant.data} />}
-          {admin && <HomeReviewSection />}
+          <HomeReviewSection />
           <SafetySection view={homeAssistant.data} />
           <ZigbeeSection view={homeAssistant.data} />
           <WatchedSection view={homeAssistant.data} />

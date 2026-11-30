@@ -27,13 +27,12 @@ vi.mock("@simplewebauthn/browser", () => ({
 }));
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
 const account: OwnAccountView = {
   username: "admin",
-  role: "admin",
   authenticatorName: "admin@autoheal.example.org",
   recoveryCodesLeft: 10,
   sessions: [],

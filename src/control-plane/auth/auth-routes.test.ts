@@ -34,7 +34,8 @@ describe("login, sessions and the forced password change", () => {
   it("signs in with a strict session cookie", async () => {
     const response = await controlPlane.client().signIn("admin", firstPassword);
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ user: { username: "admin", role: "admin", mustChangePassword: true } });
+    expect(response.json()).toMatchObject({ user: { username: "admin", mustChangePassword: true } });
+    expect(response.json().user).not.toHaveProperty("role");
     const cookie = response.cookies[0]!;
     expect(cookie).toMatchObject({
       name: "__Host-autoheal-session",

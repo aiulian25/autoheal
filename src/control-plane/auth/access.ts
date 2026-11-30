@@ -2,13 +2,11 @@ import type { FastifyInstance } from "fastify";
 import { API_ERRORS, type ApiErrorCode } from "../../shared/api.js";
 import {
   API_PREFIX,
-  ACCESS_ADMIN,
   ACCESS_FULL,
   ACCESS_PUBLIC,
   ACCESS_SIGNED_IN,
   ACCESS_VERIFIED,
   HTTP_STATUS,
-  ROLE_ADMIN,
   SESSION_COOKIE_NAME,
   type Access,
 } from "../../shared/constants.js";
@@ -49,9 +47,6 @@ export function accessProblem(access: Access, session: ResolvedSession | null): 
   }
   if (!session.user.totpEnabled) {
     return { statusCode: HTTP_STATUS.forbidden, error: API_ERRORS.totpSetupRequired };
-  }
-  if (access === ACCESS_ADMIN && session.user.role !== ROLE_ADMIN) {
-    return { statusCode: HTTP_STATUS.forbidden, error: API_ERRORS.adminOnly };
   }
   return null;
 }

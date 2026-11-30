@@ -45,7 +45,7 @@ describe("what the images card says of its last checks", () => {
   const card = (containers: ContainerView[]) => {
     serve({ [API_ROUTES.containers]: containers });
     // No packages reported: this is about the images card alone.
-    show(<HostUpdates host={{ ...alder(false), health: {} as HostView["health"] }} admin />);
+    show(<HostUpdates host={{ ...alder(false), health: {} as HostView["health"] }} />);
   };
   const allCurrent = () => screen.queryByText(TEXT.containerImages.allCurrent, { exact: false });
 
@@ -102,7 +102,7 @@ describe("a newer version of a container's tag", () => {
         container({ name: "wiki", composeProject: null, update: current }),
       ],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     const notes = (await screen.findByRole("button", { name: "notes" })).closest("tr")!;
     const wiki = screen.getByRole("button", { name: "wiki" }).closest("tr")!;
 
@@ -114,7 +114,7 @@ describe("a newer version of a container's tag", () => {
 describe("a host's containers and what each does", () => {
   it("leads to the Updates for a container whose new image waits", async () => {
     serve({ [API_ROUTES.containers]: CONTAINERS });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const bento = (await screen.findByRole("button", { name: "BentoPDF" })).closest("tr")!;
     expect(within(bento).getByRole("link", { name: "update ready" }).getAttribute("href")).toBe("#updates");
@@ -126,7 +126,7 @@ describe("a host's containers and what each does", () => {
       update: { status: "available", checkedAt: 1, policy: "ask", remote: null, reason: null },
     });
     serve({ [API_ROUTES.containers]: [waiting] });
-    show(<HostContainers host={alder(true)} admin />);
+    show(<HostContainers host={alder(true)} />);
 
     const bento = (await screen.findByRole("button", { name: "BentoPDF" })).closest("tr")!;
     expect(within(bento).getByText("update ready")).toBeTruthy();
@@ -142,7 +142,7 @@ describe("a host's containers and what each does", () => {
     });
     serve({ [API_ROUTES.containers]: [waiting] });
     // No packages reported: this is about the images card alone.
-    show(<HostUpdates host={{ ...alder(true), health: {} as HostView["health"] }} admin />);
+    show(<HostUpdates host={{ ...alder(true), health: {} as HostView["health"] }} />);
 
     expect(await screen.findByRole("heading", { name: "Container images" })).toBeTruthy();
     expect(
@@ -215,7 +215,7 @@ describe("a host's containers and what each does", () => {
       ],
       [API_ROUTES.tasks]: [held, notCopied],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const radicale = (await screen.findByRole("button", { name: "radicale" })).closest("tr")!;
     const link = await within(radicale).findByRole("link", { name: "held for you" });
@@ -266,7 +266,7 @@ describe("a host's containers and what each does", () => {
       [API_ROUTES.containers]: [container({ name: "notes", composeProject: null, update: available })],
       [API_ROUTES.tasks]: [tried],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const notes = (await screen.findByRole("button", { name: "notes" })).closest("tr")!;
     expect(within(notes).getByRole("link", { name: "update ready" }).getAttribute("href")).toBe("#updates");
@@ -275,7 +275,7 @@ describe("a host's containers and what each does", () => {
   it("says when a container's last check got no answer, and what the check before found", async () => {
     const answered = { status: "current" as const, checkedAt: 1, policy: "ask" as const, remote: null };
     serve({ [API_ROUTES.containers]: [container({ update: { ...answered, reason: "registry timed out" } })] });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
     expect(within(attic).getByText(TEXT.hostContainers.wasUpToDate)).toBeTruthy();
@@ -296,7 +296,7 @@ describe("a host's containers and what each does", () => {
         }),
       ],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
     expect(within(attic).getByText("could not check")).toBeTruthy();
@@ -340,7 +340,7 @@ describe("a host's containers and what each does", () => {
       },
     });
     serve({ [API_ROUTES.containers]: CONTAINERS, [API_ROUTES.jobs]: [pulling, job({})] });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
     expect(await within(attic).findByText("restarting…")).toBeTruthy();
@@ -400,7 +400,7 @@ it("shows a stack's recreate in one line under its stack, keeps its rows, then s
     [API_ROUTES.jobs]: [stackJob({})],
   };
   serve(routes);
-  const client = show(<HostContainers host={alder(false)} admin />);
+  const client = show(<HostContainers host={alder(false)} />);
 
   const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
   const database = screen.getByRole("button", { name: "attic-postgres" }).closest("tr")!;
@@ -442,7 +442,7 @@ it("offers confirmed rollback recovery without a parked row and hides unsafe sta
       },
     },
   });
-  show(<HostContainers host={alder(false)} admin />);
+  show(<HostContainers host={alder(false)} />);
   const resume = await screen.findByRole("button", {
     name: TEXT.hostContainers.rowAction(TEXT.actions.names.roll_back, "attic"),
   });
@@ -480,7 +480,7 @@ describe("a row's update icon", () => {
       [`POST ${reviewPath}`]: review({ members: members("BentoPDF", "attic") }),
       [`POST ${apiPath(API_ROUTES.containerUpdates, { hostId: "h1" })}`]: null,
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     const icon = await screen.findByRole("button", { name: ICON });
     expect(icon.closest(".name-cell")).toBeTruthy();
     for (const other of ["attic", "attic-postgres", "autoheal"]) {
@@ -506,7 +506,7 @@ describe("a row's update icon", () => {
       [API_ROUTES.containers]: CONTAINERS,
       [`POST ${reviewPath}`]: review({ refusals: ["BentoPDF is kept hands-off."] }),
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     fireEvent.click(await screen.findByRole("button", { name: ICON }));
     const box = await screen.findByRole("dialog");
     const update = within(box).getByRole("button", { name: BOX.confirm }) as HTMLButtonElement;
@@ -524,7 +524,7 @@ describe("a row's update icon", () => {
       [API_ROUTES.containers]: CONTAINERS,
       [`POST ${reviewPath}`]: review({ members: members("BentoPDF") }),
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     fireEvent.click(await screen.findByRole("button", { name: ICON }));
     await screen.findByRole("dialog");
     close();
@@ -545,7 +545,7 @@ describe("a row's update icon", () => {
         }),
       ],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     await screen.findByRole("button", { name: "kept" });
     expect(screen.queryByRole("button", { name: BOX.icon("kept") })).toBeNull();
   });
@@ -566,7 +566,7 @@ describe("a row's update icon", () => {
         }),
       ],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     expect(await screen.findByRole("link", { name: "1.7.0 → 1.8.0" })).toBeTruthy();
   });
 });

@@ -133,15 +133,7 @@ const ignoresNow = (container: ContainerView) =>
  * Newer versions of the tags the host's containers are pinned to: the first few, the rest a click away. Each can go to
  * the Ollama agent, which changes its tag where the container's files write it, or be ignored; ticked ones go together.
  */
-export function NewerVersions({
-  host,
-  admin,
-  containers,
-}: {
-  host: HostView;
-  admin: boolean;
-  containers: readonly ContainerView[];
-}) {
+export function NewerVersions({ host, containers }: { host: HostView; containers: readonly ContainerView[] }) {
   const [open, setOpen] = useState(false);
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [handed, setHanded] = useState<Handed>(new Map());
@@ -155,7 +147,7 @@ export function NewerVersions({
   const shown = open ? newer : newer.slice(0, NEWER_VERSIONS_SHOWN);
   const hidden = newer.length - NEWER_VERSIONS_SHOWN;
   const isWithOllama = (container: ContainerView) => withOllama(container, jobs, handed);
-  const handable = (container: ContainerView) => admin && tagHandable(host, container) && !isWithOllama(container);
+  const handable = (container: ContainerView) => tagHandable(host, container) && !isWithOllama(container);
   const tickedRows = newer.filter((container) => ticked.has(container.name));
   const tickedHandable = tickedRows.filter(handable);
   const clear = () => setTicked(new Set());
@@ -184,7 +176,7 @@ export function NewerVersions({
   return (
     <>
       {newer.length > 0 && <h4>{text.newerTitle}</h4>}
-      {admin && tickedRows.length > 0 && (
+      {tickedRows.length > 0 && (
         <div className="bulk-bar action-bar newer-bar" role="group" aria-label={text.newerTitle}>
           <span>{TEXT.hostContainers.bulk.ticked(tickedRows.length)}</span>
           <button type="button" className="quiet" onClick={clear}>
@@ -219,17 +211,13 @@ export function NewerVersions({
             const handedOver = isWithOllama(container);
             return (
               <li key={container.name} className="update-row newer-row">
-                {admin ? (
-                  <input
-                    type="checkbox"
-                    checked={ticked.has(container.name)}
-                    disabled={busy}
-                    onChange={() => toggle(container.name)}
-                    aria-label={text.tickOne(container.name)}
-                  />
-                ) : (
-                  <span className="tick-space" />
-                )}
+                <input
+                  type="checkbox"
+                  checked={ticked.has(container.name)}
+                  disabled={busy}
+                  onChange={() => toggle(container.name)}
+                  aria-label={text.tickOne(container.name)}
+                />
                 <span className="update-what">
                   <span className="mono">{container.name}</span>
                   <span className="small">
@@ -238,23 +226,19 @@ export function NewerVersions({
                     {why !== null && <span className="faint"> · {why}</span>}
                   </span>
                 </span>
-                {admin && (
-                  <button
-                    type="button"
-                    aria-label={handedOver ? text.withOllamaOf(container.name) : text.handOne(container.name)}
-                    disabled={!handable(container) || busy}
-                    onClick={() => hand([container])}
-                  >
-                    {handedOver ? text.withOllama : text.handTo}
-                  </button>
-                )}
-                {admin && (
-                  <IgnoreMenu
-                    container={container}
-                    disabled={busy}
-                    onIgnore={(version) => ignoreRows([container], () => version)}
-                  />
-                )}
+                <button
+                  type="button"
+                  aria-label={handedOver ? text.withOllamaOf(container.name) : text.handOne(container.name)}
+                  disabled={!handable(container) || busy}
+                  onClick={() => hand([container])}
+                >
+                  {handedOver ? text.withOllama : text.handTo}
+                </button>
+                <IgnoreMenu
+                  container={container}
+                  disabled={busy}
+                  onIgnore={(version) => ignoreRows([container], () => version)}
+                />
               </li>
             );
           })}
@@ -285,16 +269,14 @@ export function NewerVersions({
                     {container.update.ignored === IGNORE_EVERY_VERSION ? text.ignoredEvery : container.update.ignored}
                   </span>
                 </span>
-                {admin && (
-                  <button
-                    type="button"
-                    aria-label={text.stopIgnoringOf(container.name)}
-                    disabled={busy}
-                    onClick={() => ignoreRows([container], () => null)}
-                  >
-                    {text.stopIgnoring}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  aria-label={text.stopIgnoringOf(container.name)}
+                  disabled={busy}
+                  onClick={() => ignoreRows([container], () => null)}
+                >
+                  {text.stopIgnoring}
+                </button>
               </li>
             ))}
           </ul>

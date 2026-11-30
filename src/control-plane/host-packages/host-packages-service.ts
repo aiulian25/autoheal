@@ -25,6 +25,7 @@ import {
   HOST_PACKAGES,
   HOST_STATE,
   HOST_UPDATE_DEFAULTS,
+  HOST_UPDATE_WINDOW_SAME_TIMES,
   isChangingPackageAction,
   isPowerAction,
   JOB_ACTION,
@@ -80,11 +81,16 @@ const SEVERE_PROBLEMS: ReadonlySet<string> = new Set([
   CONTAINER_PROBLEMS.outOfMemory,
 ]);
 
-export const hostUpdateSettingsSchema = z.object({
-  securityInWindow: z.boolean(),
-  windowStart: z.string().regex(TIME_OF_DAY_PATTERN),
-  windowEnd: z.string().regex(TIME_OF_DAY_PATTERN),
-});
+export const hostUpdateSettingsSchema = z
+  .object({
+    securityInWindow: z.boolean(),
+    windowStart: z.string().regex(TIME_OF_DAY_PATTERN),
+    windowEnd: z.string().regex(TIME_OF_DAY_PATTERN),
+  })
+  .refine(({ windowStart, windowEnd }) => windowStart !== windowEnd, {
+    message: HOST_UPDATE_WINDOW_SAME_TIMES,
+    path: ["windowEnd"],
+  });
 
 export const minuteOfDay = (time: string) => {
   const [, hours = "0", minutes = "0"] = TIME_OF_DAY_PATTERN.exec(time) ?? [];

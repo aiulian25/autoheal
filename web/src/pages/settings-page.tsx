@@ -11,7 +11,6 @@ import { ImageTrustCard } from "../components/image-trust.js";
 import { SettingsFrame, useSettingsSection, type SettingsSection } from "../components/section-tabs.js";
 import { SETTINGS_SECTIONS, TEXT } from "../constants.js";
 import { integrationsQuery, settingsQuery } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { OllamaCard } from "./settings/ollama-card.js";
 import { HomeAssistantCard, isChannel, ChannelRow } from "./settings/integration-cards.js";
 import { PackageWindowCard } from "./settings/package-window-card.js";
@@ -47,7 +46,6 @@ function SettingsBlock({
  * line that says how it stands.
  */
 export function SettingsPage() {
-  const admin = isAdmin(useSignedInSession());
   const settings = useQuery(settingsQuery);
   const integrations = useQuery(integrationsQuery);
   const shown = useSettingsSection(null);
@@ -58,27 +56,27 @@ export function SettingsPage() {
       {view === undefined && (settings.error ? <ErrorNotice error={settings.error} /> : <Loading />)}
       {view !== undefined && (
         <>
-          {admin && view.invalidSettings !== undefined && view.invalidSettings.length > 0 && (
+          {view.invalidSettings !== undefined && view.invalidSettings.length > 0 && (
             <p className="notice warning" role="status">
               {text.invalidSettings(view.invalidSettings.map((key) => text.settingNames[key]).join(TEXT.listComma))}
             </p>
           )}
           {shown === SETTINGS_SECTIONS.connections && (
             <SettingsBlock section={SETTINGS_SECTIONS.connections}>
-              <OllamaCard admin={admin} />
-              {homeAssistant !== undefined && <HomeAssistantCard view={homeAssistant} admin={admin} />}
-              {admin && <RegistryCredentialsCard />}
-              {admin && <ImageTrustCard />}
-              {admin && <RouterCard />}
-              {admin && <JarvisCard />}
+              <OllamaCard />
+              {homeAssistant !== undefined && <HomeAssistantCard view={homeAssistant} />}
+              <RegistryCredentialsCard />
+              <ImageTrustCard />
+              <RouterCard />
+              <JarvisCard />
             </SettingsBlock>
           )}
           {shown === SETTINGS_SECTIONS.notifications && (
             <SettingsBlock section={SETTINGS_SECTIONS.notifications}>
-              <NotificationRoutingEditor admin={admin} />
+              <NotificationRoutingEditor />
               <ul className="card channels">
                 {integrations.data?.filter(isChannel).map((channel) => (
-                  <ChannelRow key={channel.kind} view={channel} admin={admin} />
+                  <ChannelRow key={channel.kind} view={channel} />
                 ))}
               </ul>
               <ErrorNotice error={integrations.error} />
@@ -86,7 +84,7 @@ export function SettingsPage() {
           )}
           {shown === SETTINGS_SECTIONS.schedules && (
             <SettingsBlock section={SETTINGS_SECTIONS.schedules}>
-              <PackageWindowCard admin={admin} />
+              <PackageWindowCard />
               <AlwaysRunningCard />
             </SettingsBlock>
           )}
@@ -105,8 +103,8 @@ export function SettingsPage() {
           {shown === SETTINGS_SECTIONS.system && (
             <SettingsBlock section={SETTINGS_SECTIONS.system}>
               <SystemFacts settings={view} />
-              {admin && <SelfUpdateCard />}
-              {admin && view.trustedProxies !== undefined && <TrustedProxiesCard view={view.trustedProxies} />}
+              <SelfUpdateCard />
+              <TrustedProxiesCard view={view.trustedProxies} />
             </SettingsBlock>
           )}
         </>

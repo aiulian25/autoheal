@@ -121,7 +121,6 @@ export const INCIDENTS_TEXT = {
     groupExplanation:
       "Selected members share an operation hold in this rehearsal. Confirm the real dependency graph separately.",
     run: "Run policy rehearsal",
-    adminOnly: "An administrator runs and applies policy rehearsals.",
     result: "Policy rehearsal result",
     difference: "Reviewed policy difference",
     hostDefault: (before: string, after: string) =>

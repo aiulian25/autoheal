@@ -69,7 +69,7 @@ export function ReportTrimmed({ host }: { host: HostView }) {
 }
 
 /** The disks the tasks count as almost full, fullest first, in one sentence above everything else. */
-export function DiskWarning({ host, admin }: { host: HostView; admin: boolean }) {
+export function DiskWarning({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const tasks = useQuery(hostTasksQuery(host.id));
   const taskOf = (path: string) =>
@@ -93,7 +93,7 @@ export function DiskWarning({ host, admin }: { host: HostView; admin: boolean })
   if (full.length === 0) {
     return null;
   }
-  const canSnooze = admin && full.every((disk) => taskOf(disk.path) !== undefined);
+  const canSnooze = full.every((disk) => taskOf(disk.path) !== undefined);
   return (
     <div className="banner danger" role="status">
       <Icon name="alert" />

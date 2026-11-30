@@ -5,7 +5,7 @@ import { Layout } from "./components/layout.js";
 import { RouteError } from "./components/route-error.js";
 import { PATHS } from "./constants.js";
 import { NotFoundPage } from "./pages/not-found-page.js";
-import { isAdmin, oneTimeHandoff, requiredStep, useSession, useSignedInSession } from "./session.js";
+import { oneTimeHandoff, requiredStep, useSession } from "./session.js";
 
 // Each page's code arrives the first time it is opened, not with the dashboard itself.
 const pageFrom = <Name extends string>(load: () => Promise<Record<Name, ComponentType>>, name: Name) =>
@@ -65,10 +65,6 @@ export function SignedInApp() {
   const session = useSession().data ?? null;
   const next = requiredStep(session);
   return next === null ? <Layout session={session!} /> : <Navigate to={next} replace />;
-}
-
-function AdminOnly({ children }: { children: ReactNode }) {
-  return isAdmin(useSignedInSession()) ? children : <NotFoundPage />;
 }
 
 export const routes: RouteObject[] = [
@@ -138,19 +134,11 @@ export const routes: RouteObject[] = [
               { path: PATHS.replay, element: <ReplayDetailPage /> },
               {
                 path: PATHS.backups,
-                element: (
-                  <AdminOnly>
-                    <BackupsPage />
-                  </AdminOnly>
-                ),
+                element: <BackupsPage />,
               },
               {
                 path: PATHS.audit,
-                element: (
-                  <AdminOnly>
-                    <AuditLogPage />
-                  </AdminOnly>
-                ),
+                element: <AuditLogPage />,
               },
               { path: PATHS.account, element: <AccountPage /> },
               { path: PATHS.settings, element: <SettingsPage /> },

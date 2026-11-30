@@ -80,7 +80,6 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   prompt_not_found: "No prompt is stored with that hash.",
   replay_not_found: "That replay does not exist.",
   backup_not_found: "That backup file is not there any more.",
-  admin_only: "Only an admin can do that.",
   too_many_attempts: "Too many attempts. Wait a moment and try again.",
   misdirected_request: `This address is not the one Autoheal was set up for (${ENV_PUBLIC_BASE_URL}).`,
   not_found: "That does not exist.",

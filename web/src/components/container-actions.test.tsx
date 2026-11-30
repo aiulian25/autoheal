@@ -36,7 +36,7 @@ const container: ContainerView = {
   problem: null,
 };
 const session: SessionView = {
-  user: { id: "user", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "user", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -47,7 +47,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 // What the row offers: everything to its owner, nothing where nobody may act.
-function show(canAct = true, target = container) {
+function show(target = container) {
   const fetch = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(
     async () => new Response("[]", { headers: { "content-type": "application/json" } }),
   );
@@ -56,7 +56,7 @@ function show(canAct = true, target = container) {
   client.setQueryData(SESSION_QUERY_KEY, session);
   render(
     <QueryClientProvider client={client}>
-      <ContainerActions container={target} parked={false} canAct={canAct} />
+      <ContainerActions container={target} parked={false} />
     </QueryClientProvider>,
   );
   return { fetch };
@@ -65,10 +65,6 @@ it("offers its owner the container's actions", async () => {
   show();
   expect(screen.getByRole("button", { name: TEXT.actions.names.restart })).toBeTruthy();
   expect(screen.getByRole("button", { name: TEXT.actions.names.logs })).toBeTruthy();
-});
-it("offers nothing where nobody may act", async () => {
-  show(false);
-  expect(screen.queryAllByRole("button")).toEqual([]);
 });
 it("stops a container Docker keeps starting again where it would start a stopped one, in its row and in its panel", async () => {
   const names = TEXT.actions.names;
@@ -79,18 +75,18 @@ it("stops a container Docker keeps starting again where it would start a stopped
     update: { ...container.update, status: "current" },
   };
 
-  show(true, looping);
+  show(looping);
   expect([names.stop, names.remove, names.logs].map(offered)).toEqual([true, true, true]);
   expect([names.start, names.restart].map(offered)).toEqual([false, false]);
   cleanup();
 
-  show(true, { ...looping, state: "exited" });
+  show({ ...looping, state: "exited" });
   expect([names.start, names.stop].map(offered)).toEqual([true, false]);
   cleanup();
 
   render(
     <QueryClientProvider client={client}>
-      <ContainerActions container={looping} parked={false} canAct tools={<span />} />
+      <ContainerActions container={looping} parked={false} tools={<span />} />
     </QueryClientProvider>,
   );
   expect([names.stop, names.restart, names.remove].map(offered)).toEqual([true, true, true]);
@@ -104,7 +100,7 @@ it("asks before removing it, wherever this browser is set to ask or not, and rem
         name: said,
       }),
     );
-  const state = show(true, { ...container, state: "exited" });
+  const state = show({ ...container, state: "exited" });
   const removed = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "remove" }) });
 
   fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.remove }));

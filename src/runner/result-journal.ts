@@ -20,18 +20,37 @@ const reportSchema = z.discriminatedUnion("kind", [
 ]);
 export type ResultReport = z.infer<typeof reportSchema>;
 export type ResultKind = ResultReport["kind"];
+const KNOWN_KINDS: readonly string[] = ["incident", "handled", "work", "job"];
+const targetSchema = z.string().min(1).max(256);
 const entrySchema = z.object({
   id: identity.id,
-  target: z.string().min(1).max(256),
+  target: targetSchema,
   kind: z.enum(["incident", "handled", "work", "job"]),
   report: reportSchema.nullable(),
 });
+// An entry of a kind a later version added: kept as it is, saved again with the rest, never acted on or sent from here.
+// Unfinished, it holds its container as any interrupted action does.
+const laterEntrySchema = z
+  .object({
+    id: identity.id,
+    target: targetSchema,
+    kind: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((kind) => !KNOWN_KINDS.includes(kind)),
+    report: z.unknown(),
+  })
+  .loose();
 const schema = z.object({
   version: z.literal(1),
   revision: z.number().int().nonnegative().safe(),
-  entries: z.array(entrySchema).max(256),
+  entries: z.array(z.union([entrySchema, laterEntrySchema])).max(256),
 });
 type Entry = z.infer<typeof entrySchema>;
+type LaterEntry = z.infer<typeof laterEntrySchema>;
+const isKnown = (entry: Entry | LaterEntry): entry is Entry => KNOWN_KINDS.includes(entry.kind);
+const isUnfinished = (entry: LaterEntry) => entry.report === null || entry.report === undefined;
 type Store = Pick<DockerClient, "volumes" | "createVolume" | "removeVolume">;
 const keyOf = (entry: Pick<Entry, "kind" | "id">) => `${entry.kind}:${entry.id}`;
 const INTERRUPTED: Outcome = { outcome: JOB_OUTCOMES.actionInterrupted, verdict: VERDICT_ESCALATED, executed: false };
@@ -58,6 +77,7 @@ function interruptedReport(entry: Entry): ResultReport | null {
  */
 export class ResultJournal {
   private entries = new Map<string, Entry>();
+  private later: LaterEntry[] = [];
   private revision = 0;
   private names: string[] = [];
   private writing: Promise<unknown> = Promise.resolve();
@@ -84,15 +104,17 @@ export class ResultJournal {
         const snapshot = schema.parse(JSON.parse(text));
         if (volume.Name !== `${PREFIX}${snapshot.revision}`) throw new Error("Invalid identity");
         journal.names.push(volume.Name);
-        const entries = new Map(snapshot.entries.map((entry) => [keyOf(entry), entry]));
+        const known = snapshot.entries.filter(isKnown);
+        const entries = new Map(known.map((entry) => [keyOf(entry), entry]));
         if (
-          entries.size !== snapshot.entries.length ||
-          snapshot.entries.some((entry) => entry.report !== null && keyOf(entry.report) !== keyOf(entry))
+          entries.size !== known.length ||
+          known.some((entry) => entry.report !== null && keyOf(entry.report) !== keyOf(entry))
         )
           throw new Error("Invalid entries");
         if (snapshot.revision >= journal.revision) {
           journal.revision = snapshot.revision;
           journal.entries = entries;
+          journal.later = snapshot.entries.filter((entry): entry is LaterEntry => !isKnown(entry));
         }
       }
       const interrupted = [...journal.entries.values()].filter((entry) => entry.report === null).length;
@@ -166,12 +188,13 @@ export class ResultJournal {
       if (
         [...this.entries.values()].some(
           (entry) => entry.target === target && entry.report === null && !this.owned.has(keyOf(entry)),
-        )
+        ) ||
+        this.later.some((entry) => entry.target === target && isUnfinished(entry))
       )
         throw new Error(
           `An interrupted action on ${target} requires reconciliation; a new action ID cannot bypass it.`,
         );
-      if (this.entries.size >= this.capacity)
+      if (this.entries.size + this.later.length >= this.capacity)
         throw new Error(
           "Runner result journal is full; new actions are paused. Restore result delivery before retrying.",
         );
@@ -246,7 +269,11 @@ export class ResultJournal {
       if (this.store !== null) {
         try {
           const text = JSON.stringify(
-            schema.parse({ version: 1, revision: this.revision + 1, entries: [...this.entries.values()] }),
+            schema.parse({
+              version: 1,
+              revision: this.revision + 1,
+              entries: [...this.entries.values(), ...this.later],
+            }),
           );
           if (Buffer.byteLength(text) > MAX_BYTES) throw new Error("Result journal size exceeded");
           const name = `${PREFIX}${this.revision + 1}`;

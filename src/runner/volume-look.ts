@@ -4,19 +4,13 @@ import { HOST_HELPER, MILLISECONDS_PER_SECOND, TAR, VOLUME_LOOK } from "../share
 import { describeError } from "../shared/errors.js";
 import type { VolumeLookAnswer, VolumeLookEntry } from "../shared/volumes.js";
 import type { DockerClient, ImageSummary } from "./docker-client.js";
-import { modifiedOf, parseHeader } from "./tar.js";
+import { NO_PAX_OVERRIDE, isReadableSize, modifiedOf, paxOverride, parseHeader } from "./tar.js";
 
 type Look = Pick<DockerClient, "inspectVolume" | "images" | "inspectImage" | "create" | "remove" | "getArchiveStream">;
 
 const refused = (error: string): VolumeLookAnswer => ({ error, entries: [], partial: false });
 const paddingOf = (size: number) => (TAR.blockBytes - (size % TAR.blockBytes)) % TAR.blockBytes;
 const FOLDER_ENDING = /\/+$/;
-
-// A PAX record: "<length> path=<name>\n".
-function paxPathOf(records: Buffer): string | null {
-  const match = new RegExp(`(?:^|\\n)\\d+ ${TAR.paxPathKey}=([^\\n]*)\\n`).exec(records.toString("utf8"));
-  return match?.[1] ?? null;
-}
 
 /**
  * The names in a tar stream, read as it comes and its files' contents skipped: what a folder holds, without keeping
@@ -32,11 +26,13 @@ export async function listArchive(
   let skip = 0;
   let read = 0;
   let longName: string | null = null;
+  let override = NO_PAX_OVERRIDE;
   let extended: { kind: string; bytes: number } | null = null;
   const stopEarly = () =>
     entries.length >= VOLUME_LOOK.entries ||
     read >= VOLUME_LOOK.readBytes ||
     clock() - started >= VOLUME_LOOK.milliseconds;
+  const cut = () => ({ entries: entries.slice(0, VOLUME_LOOK.entries), partial: true });
   try {
     for await (const chunk of stream) {
       read += (chunk as Buffer).length;
@@ -52,7 +48,7 @@ export async function listArchive(
           const whole = extended.bytes + paddingOf(extended.bytes);
           if (pending.length < whole) break;
           const body = pending.subarray(0, extended.bytes);
-          if (extended.kind === TAR.types.pax) longName = paxPathOf(body) ?? longName;
+          if (extended.kind === TAR.types.pax) override = paxOverride(body);
           if (extended.kind === TAR.types.gnuLongName) longName = body.toString("utf8").replace(/\0+$/, "");
           pending = pending.subarray(whole);
           extended = null;
@@ -62,24 +58,29 @@ export async function listArchive(
         pending = pending.subarray(TAR.blockBytes);
         if (block.every((byte) => byte === 0)) continue;
         const header = parseHeader(block);
+        // A size nobody can read leaves no way to find the next entry: what came before is all that is known.
+        if (!isReadableSize(header.size)) return cut();
         if (TAR.extendedTypes.has(header.type)) {
           extended = { kind: header.type, bytes: header.size };
           continue;
         }
-        const path = (longName ?? header.name).replace(FOLDER_ENDING, "");
+        const size = override.size ?? header.size;
+        if (!isReadableSize(size)) return cut();
+        const path = (override.path ?? longName ?? header.name).replace(FOLDER_ENDING, "");
         longName = null;
+        override = NO_PAX_OVERRIDE;
         const inside = path.slice(path.indexOf("/") + 1);
         if (path.includes("/")) {
           entries.push({
             path: inside.slice(0, VOLUME_LOOK.pathCharacters),
             folder: header.type === TAR.types.folder,
-            sizeBytes: header.size,
+            sizeBytes: size,
             modifiedAt: modifiedOf(block) * MILLISECONDS_PER_SECOND,
           });
         }
-        skip = header.size + paddingOf(header.size);
+        skip = size + paddingOf(size);
       }
-      if (stopEarly()) return { entries: entries.slice(0, VOLUME_LOOK.entries), partial: true };
+      if (stopEarly()) return cut();
     }
     return { entries, partial: false };
   } finally {

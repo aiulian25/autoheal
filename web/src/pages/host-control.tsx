@@ -60,7 +60,7 @@ function LastCleanup({ job }: { job: JobView | null }) {
  * What Autoheal may do on a host besides what a container is set to on its own: when one dies, when a
  * new image is out, and when the images no container uses are removed. The host's .env has the last word.
  */
-export function HostControl({ host, admin }: { host: HostView; admin: boolean }) {
+export function HostControl({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const control = useQuery(hostControlQuery(host.id));
   const saved = useSavedNote();
@@ -86,21 +86,19 @@ export function HostControl({ host, admin }: { host: HostView; admin: boolean })
         <SavedNote shown={saved.shown} />
       </header>
       {host.dryRun !== false && <p className="notice warning">{host.dryRun === null ? text.unknown : text.watching}</p>}
-      {admin && (
-        <p>
-          <Link to={`${PATHS.replays}?hostId=${encodeURIComponent(host.id)}#policy-rehearsal`}>
-            Rehearse recovery policy
-          </Link>
-        </p>
-      )}
-      <MaintenanceDialog hostId={host.id} admin={admin} />
+      <p>
+        <Link to={`${PATHS.replays}?hostId=${encodeURIComponent(host.id)}#policy-rehearsal`}>
+          Rehearse recovery policy
+        </Link>
+      </p>
+      <MaintenanceDialog hostId={host.id} />
       <div className="choice-cards">
         <ChoiceCard
           title={text.restartTitle}
           name={`restart-${host.id}`}
           choices={choicesOf(HOST_RESTART_CHOICES, text.restartChoices)}
           chosen={view.restartDefault}
-          disabled={!admin}
+
           onChoose={(restartDefault) => save.mutate({ restartDefault })}
         />
         <ChoiceCard
@@ -108,7 +106,7 @@ export function HostControl({ host, admin }: { host: HostView; admin: boolean })
           name={`update-${host.id}`}
           choices={choicesOf(HOST_UPDATE_CHOICES, text.updateChoices)}
           chosen={view.updateDefault}
-          disabled={!admin}
+
           onChoose={(updateDefault) => save.mutate({ updateDefault })}
         />
         <section className="card choice-card">
@@ -117,7 +115,7 @@ export function HostControl({ host, admin }: { host: HostView; admin: boolean })
             {text.howOften}
             <select
               value={view.imageCleanup}
-              disabled={!admin}
+
               onChange={(event) => save.mutate({ imageCleanup: event.target.value as ImageCleanup })}
             >
               {IMAGE_CLEANUPS.map((choice) => (
@@ -132,7 +130,7 @@ export function HostControl({ host, admin }: { host: HostView; admin: boolean })
               <input
                 type="checkbox"
                 checked={view.clearBuildCache}
-                disabled={!admin}
+
                 onChange={(event) => save.mutate({ clearBuildCache: event.target.checked })}
               />
               <span className="choice-words">{text.buildCache}</span>
@@ -143,7 +141,7 @@ export function HostControl({ host, admin }: { host: HostView; admin: boolean })
               <input
                 type="checkbox"
                 checked={view.clearLeftNetworks}
-                disabled={!admin}
+
                 onChange={(event) => save.mutate({ clearLeftNetworks: event.target.checked })}
               />
               <span className="choice-words">{text.leftNetworks}</span>

@@ -264,14 +264,7 @@ export class JobsService {
       )
         return false;
       if (job.expectedResourcesFingerprint !== null && !host.operationPreviews) {
-        const outcome = JOB_OUTCOMES.reviewedScopeUnsupported;
-        this.database
-          .update(jobs)
-          .set({ status: JOB_STATUS.failed, completedAt: now, outcome })
-          .where(eq(jobs.id, job.id))
-          .run();
-        if (job.taskId !== null) this.finishWork(job, false, outcome);
-        this.announce(job, false);
+        this.failBeforeDelivery(job, now, JOB_OUTCOMES.reviewedScopeUnsupported);
         return false;
       }
       if (job.requestedByAgent !== null) return !this.maintenanceHeld(host.id, job.containerName);
@@ -280,32 +273,12 @@ export class JobsService {
         this.owner.require(job.requestedByUserId);
         return true;
       } catch {
-        this.database
-          .update(jobs)
-          .set({
-            status: JOB_STATUS.failed,
-            completedAt: now,
-            outcome: JOB_OUTCOMES.permissionRevoked,
-          })
-          .where(eq(jobs.id, job.id))
-          .run();
-        if (job.taskId !== null) this.finishWork(job, false, JOB_OUTCOMES.permissionRevokedBeforeDelivery);
-        this.announce(job, false);
+        this.failBeforeDelivery(job, now, JOB_OUTCOMES.permissionRevoked, JOB_OUTCOMES.permissionRevokedBeforeDelivery);
         return false;
       }
     });
     if (available.length === 0) {
       return [];
-    }
-    const bootId = bootIdOf(host);
-    for (const job of available) {
-      const deliveredBootId = isPowerAction(job.action) ? bootId : null;
-      this.database
-        .update(jobs)
-        .set({ status: JOB_STATUS.delivered, deliveredAt: now, deliveredBootId })
-        .where(eq(jobs.id, job.id))
-        .run();
-      this.live.publish({ kind: LIVE_EVENT.job, hostId: host.id, jobId: job.id });
     }
     const views = new Map(
       jobViews(
@@ -317,77 +290,111 @@ export class JobsService {
         available.length + 1,
       ).map((view) => [view.id, view]),
     );
-    return available.map((job): Job => {
-      const delivered = {
-        id: job.id,
-        ...(job.expectedResourcesFingerprint ? { expectedResourcesFingerprint: job.expectedResourcesFingerprint } : {}),
-        containerName: job.containerName,
-        ...(job.requestedByAgent !== null || job.rolloutJson !== null ? { automatic: true } : {}),
-        ...(job.rolloutJson ? { rollout: rolloutJobSchema.parse(JSON.parse(job.rolloutJson)) } : {}),
-        requestedBy: views.get(job.id)?.requestedBy ?? AGENT_NAMES[AGENT_AUTOHEAL],
-        expiresAt: job.expiresAt,
-      };
-      if (isHostPackageAction(job.action)) {
-        return { ...delivered, action: job.action, packages: packagesOf(job.packagesJson) };
+    // Every message first: one this version cannot read fails alone and is never counted as delivered.
+    const readable = available.flatMap((job) => {
+      try {
+        return [{ job, message: this.messageOf(job, views.get(job.id)?.requestedBy) }];
+      } catch {
+        this.failBeforeDelivery(job, now, JOB_OUTCOMES.unreadable);
+        return [];
       }
-      if (job.action === JOB_ACTION.removeImages) {
-        return { ...delivered, action: job.action, images: imagesOf(job.imagesJson) };
+    });
+    const bootId = bootIdOf(host);
+    this.database.transaction(() => {
+      for (const { job } of readable) {
+        const deliveredBootId = isPowerAction(job.action) ? bootId : null;
+        this.database
+          .update(jobs)
+          .set({ status: JOB_STATUS.delivered, deliveredAt: now, deliveredBootId })
+          .where(eq(jobs.id, job.id))
+          .run();
       }
-      if (job.backupJson !== null) {
-        return {
-          ...delivered,
-          action: job.action as typeof JOB_ACTION.backupContainer,
-          backup: backupJobSchema.parse(JSON.parse(job.backupJson)),
-        };
-      }
-      if (job.stackJson !== null) {
-        return {
-          ...delivered,
-          action: job.action as StackAction,
-          stack: stackJobSchema.parse(JSON.parse(job.stackJson)),
-        };
-      }
-      if (job.action === JOB_ACTION.changeTag && job.targetTag !== null) {
-        return { ...delivered, action: job.action, tag: job.targetTag };
-      }
-      if (job.action === JOB_ACTION.createVolume) {
-        return {
-          ...delivered,
-          action: job.action,
-          volume: newVolumeSchema.parse(JSON.parse(job.volumeJson ?? "null")),
-        };
-      }
-      if (job.action === JOB_ACTION.removeVolumes) {
-        return {
-          ...delivered,
-          action: job.action,
-          removal: volumeRemovalSchema.parse(JSON.parse(job.volumeJson ?? "null")),
-        };
-      }
-      if (job.action === JOB_ACTION.createNetwork) {
-        return {
-          ...delivered,
-          action: job.action,
-          network: newNetworkSchema.parse(JSON.parse(job.networkJson ?? "null")),
-        };
-      }
-      if (job.action === JOB_ACTION.removeNetworks) {
-        return {
-          ...delivered,
-          action: job.action,
-          removal: networkRemovalSchema.parse(JSON.parse(job.networkJson ?? "null")),
-        };
-      }
+    });
+    for (const { job } of readable) this.live.publish({ kind: LIVE_EVENT.job, hostId: host.id, jobId: job.id });
+    return readable.map(({ message }) => message);
+  }
+
+  // What the runner is sent for one job, from its row; throws when the row's details do not read.
+  private messageOf(job: JobRow, requestedBy: string | undefined): Job {
+    const delivered = {
+      id: job.id,
+      ...(job.expectedResourcesFingerprint ? { expectedResourcesFingerprint: job.expectedResourcesFingerprint } : {}),
+      containerName: job.containerName,
+      ...(job.requestedByAgent !== null || job.rolloutJson !== null ? { automatic: true } : {}),
+      ...(job.rolloutJson ? { rollout: rolloutJobSchema.parse(JSON.parse(job.rolloutJson)) } : {}),
+      requestedBy: requestedBy ?? AGENT_NAMES[AGENT_AUTOHEAL],
+      expiresAt: job.expiresAt,
+    };
+    if (isHostPackageAction(job.action)) {
+      return { ...delivered, action: job.action, packages: packagesOf(job.packagesJson) };
+    }
+    if (job.action === JOB_ACTION.removeImages) {
+      return { ...delivered, action: job.action, images: imagesOf(job.imagesJson) };
+    }
+    if (job.backupJson !== null) {
       return {
         ...delivered,
-        action: job.action as ContainerJob["action"],
-        ...(job.undoIfUnhealthy ? { undoIfUnhealthy: true } : {}),
-        ...(job.expectedDigest === null ? {} : { expectedDigest: job.expectedDigest }),
-        ...(job.action === JOB_ACTION.update && job.requestedByUserId !== null && !job.rolloutJson
-          ? { allowWithoutCheckpoint: true }
-          : {}),
+        action: job.action as typeof JOB_ACTION.backupContainer,
+        backup: backupJobSchema.parse(JSON.parse(job.backupJson)),
       };
-    });
+    }
+    if (job.stackJson !== null) {
+      return {
+        ...delivered,
+        action: job.action as StackAction,
+        stack: stackJobSchema.parse(JSON.parse(job.stackJson)),
+      };
+    }
+    if (job.action === JOB_ACTION.changeTag && job.targetTag !== null) {
+      return { ...delivered, action: job.action, tag: job.targetTag };
+    }
+    if (job.action === JOB_ACTION.createVolume) {
+      return {
+        ...delivered,
+        action: job.action,
+        volume: newVolumeSchema.parse(JSON.parse(job.volumeJson ?? "null")),
+      };
+    }
+    if (job.action === JOB_ACTION.removeVolumes) {
+      return {
+        ...delivered,
+        action: job.action,
+        removal: volumeRemovalSchema.parse(JSON.parse(job.volumeJson ?? "null")),
+      };
+    }
+    if (job.action === JOB_ACTION.createNetwork) {
+      return {
+        ...delivered,
+        action: job.action,
+        network: newNetworkSchema.parse(JSON.parse(job.networkJson ?? "null")),
+      };
+    }
+    if (job.action === JOB_ACTION.removeNetworks) {
+      return {
+        ...delivered,
+        action: job.action,
+        removal: networkRemovalSchema.parse(JSON.parse(job.networkJson ?? "null")),
+      };
+    }
+    return {
+      ...delivered,
+      action: job.action as ContainerJob["action"],
+      ...(job.undoIfUnhealthy ? { undoIfUnhealthy: true } : {}),
+      ...(job.expectedDigest === null ? {} : { expectedDigest: job.expectedDigest }),
+      ...(job.action === JOB_ACTION.update && job.requestedByUserId !== null && !job.rolloutJson
+        ? { allowWithoutCheckpoint: true }
+        : {}),
+    };
+  }
+
+  private failBeforeDelivery(job: JobRow, now: number, outcome: string, workOutcome: string = outcome) {
+    this.database
+      .update(jobs)
+      .set({ status: JOB_STATUS.failed, completedAt: now, outcome })
+      .where(eq(jobs.id, job.id))
+      .run();
+    if (job.taskId !== null) this.finishWork(job, false, workOutcome);
+    this.announce(job, false);
   }
 
   /** A rollout's canary, asked again once its runner holds the operation lock: still its owner's, and still let go. */

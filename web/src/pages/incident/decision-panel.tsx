@@ -182,9 +182,8 @@ export function DecisionPanel(props: {
   incident: IncidentDetailView;
   host: HostView | undefined;
   container: ContainerView | undefined;
-  admin: boolean;
 }) {
-  const { incident, host, container, admin } = props;
+  const { incident, host, container } = props;
   const waiting = incident.status === INCIDENT_STATUS.awaitingApproval;
   return (
     <section className={waiting ? "decision-panel waiting" : "decision-panel"}>
@@ -197,7 +196,7 @@ export function DecisionPanel(props: {
         </div>
         <GuardChecks incident={incident} host={host} />
       </div>
-      {waiting && admin && (
+      {waiting && (
         <div className="decision-panel-actions">
           <DecisionActions incident={incident} container={container} />
         </div>

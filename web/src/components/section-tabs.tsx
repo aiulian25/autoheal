@@ -2,29 +2,26 @@ import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import { PATHS, SETTINGS_SECTIONS, TEXT } from "../constants.js";
 import { bringToMiddle } from "../scroll-row.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { Tabs } from "./common.js";
 
 interface Tab {
   path: string;
   label: string;
-  adminOnly: boolean;
 }
 
-// The pages a menu section holds; the ones only admins may open are not offered to viewers.
+// The pages a menu section holds.
 function SectionTabs({ label, tabs }: { label: string; tabs: readonly Tab[] }) {
-  const admin = isAdmin(useSignedInSession());
-  return <Tabs label={label} items={tabs.filter((tab) => admin || !tab.adminOnly)} />;
+  return <Tabs label={label} items={tabs} />;
 }
 
 const HISTORY: readonly Tab[] = [
-  { path: PATHS.incidents, label: TEXT.history.incidents, adminOnly: false },
-  { path: PATHS.audit, label: TEXT.history.audit, adminOnly: true },
+  { path: PATHS.incidents, label: TEXT.history.incidents },
+  { path: PATHS.audit, label: TEXT.history.audit },
 ];
 
 const RULES: readonly Tab[] = [
-  { path: PATHS.runbooks, label: TEXT.rules.runbooks, adminOnly: false },
-  { path: PATHS.replays, label: TEXT.rules.replays, adminOnly: false },
+  { path: PATHS.runbooks, label: TEXT.rules.runbooks },
+  { path: PATHS.replays, label: TEXT.rules.replays },
 ];
 
 export const HistoryTabs = () => <SectionTabs label={TEXT.history.label} tabs={HISTORY} />;
@@ -42,25 +39,24 @@ export function useScrollToHash(ready: boolean) {
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[keyof typeof SETTINGS_SECTIONS];
 
-const SETTINGS_ITEMS: readonly { section: SettingsSection; adminOnly: boolean }[] = [
-  { section: SETTINGS_SECTIONS.connections, adminOnly: false },
-  { section: SETTINGS_SECTIONS.notifications, adminOnly: false },
-  { section: SETTINGS_SECTIONS.schedules, adminOnly: false },
-  { section: SETTINGS_SECTIONS.backups, adminOnly: true },
-  { section: SETTINGS_SECTIONS.keys, adminOnly: true },
-  { section: SETTINGS_SECTIONS.system, adminOnly: false },
-  { section: SETTINGS_SECTIONS.account, adminOnly: false },
+const SETTINGS_ITEMS: readonly SettingsSection[] = [
+  SETTINGS_SECTIONS.connections,
+  SETTINGS_SECTIONS.notifications,
+  SETTINGS_SECTIONS.schedules,
+  SETTINGS_SECTIONS.backups,
+  SETTINGS_SECTIONS.keys,
+  SETTINGS_SECTIONS.system,
+  SETTINGS_SECTIONS.account,
 ];
 
 /**
- * The section shown now. On Settings the address names it, among those the person may open, Connections
+ * The section shown now. On Settings the address names it, Connections
  * otherwise; the pages the settings lead on to name their own.
  */
 export function useSettingsSection(current: SettingsSection | null): SettingsSection {
-  const admin = isAdmin(useSignedInSession());
   const hash = useLocation().hash.slice(1);
-  const named = SETTINGS_ITEMS.find(({ section, adminOnly }) => section === hash && (admin || !adminOnly));
-  return current ?? named?.section ?? SETTINGS_SECTIONS.connections;
+  const named = SETTINGS_ITEMS.find((section) => section === hash);
+  return current ?? named ?? SETTINGS_SECTIONS.connections;
 }
 
 /**
@@ -68,7 +64,6 @@ export function useSettingsSection(current: SettingsSection | null): SettingsSec
  * lead on to (people, backups, your account) each one goes back to it. Your account is a page of its own.
  */
 export function SettingsNav({ current }: { current: SettingsSection | null }) {
-  const admin = isAdmin(useSignedInSession());
   const active = useSettingsSection(current);
   const onPage = current === null;
   const row = useRef<HTMLElement>(null);
@@ -79,7 +74,7 @@ export function SettingsNav({ current }: { current: SettingsSection | null }) {
   }, [active]);
   return (
     <nav className="settings-nav" aria-label={TEXT.settingsPage.nav.label} ref={row}>
-      {SETTINGS_ITEMS.filter((item) => admin || !item.adminOnly).map(({ section }) => {
+      {SETTINGS_ITEMS.map((section) => {
         const label = TEXT.settingsPage.nav[section];
         const isActive = section === active;
         const marked = isActive ? "true" : undefined;

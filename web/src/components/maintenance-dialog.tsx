@@ -54,7 +54,7 @@ export function MaintenanceBadge({ hostId, containerName }: { hostId: string; co
 }
 
 /** Uses the existing inline card/form layout; no extra modal or scheduler. */
-export function MaintenanceDialog({ hostId, admin }: { hostId: string; admin: boolean }) {
+export function MaintenanceDialog({ hostId }: { hostId: string }) {
   const id = useId();
   const client = useQueryClient();
   const windows = useQuery(maintenanceQuery);
@@ -90,86 +90,82 @@ export function MaintenanceDialog({ hostId, admin }: { hostId: string; admin: bo
               {new Date(window.expiresAt).toLocaleString()}
             </time>
           </p>
-          {admin && (
-            <div className="row">
-              <button
-                type="button"
-                disabled={
-                  change.isPending ||
-                  window.expiresAt + EXTEND_MILLISECONDS > window.startsAt + MAINTENANCE_MAX_MILLISECONDS
-                }
-                onClick={() =>
-                  change.mutate({
-                    method: "PATCH",
-                    path: apiPath(API_ROUTES.maintenanceWindow, { hostId, maintenanceId: window.id }),
-                    body: { expiresAt: window.expiresAt + EXTEND_MILLISECONDS },
-                  })
-                }
-              >
-                {text.extend(MAINTENANCE_FORM.extendMinutes)}
-              </button>
-              <button
-                type="button"
-                disabled={change.isPending}
-                onClick={() =>
-                  change.mutate({
-                    method: "DELETE",
-                    path: apiPath(API_ROUTES.maintenanceWindow, { hostId, maintenanceId: window.id }),
-                  })
-                }
-              >
-                {text.end}
-              </button>
-            </div>
-          )}
+          <div className="row">
+            <button
+              type="button"
+              disabled={
+                change.isPending ||
+                window.expiresAt + EXTEND_MILLISECONDS > window.startsAt + MAINTENANCE_MAX_MILLISECONDS
+              }
+              onClick={() =>
+                change.mutate({
+                  method: "PATCH",
+                  path: apiPath(API_ROUTES.maintenanceWindow, { hostId, maintenanceId: window.id }),
+                  body: { expiresAt: window.expiresAt + EXTEND_MILLISECONDS },
+                })
+              }
+            >
+              {text.extend(MAINTENANCE_FORM.extendMinutes)}
+            </button>
+            <button
+              type="button"
+              disabled={change.isPending}
+              onClick={() =>
+                change.mutate({
+                  method: "DELETE",
+                  path: apiPath(API_ROUTES.maintenanceWindow, { hostId, maintenanceId: window.id }),
+                })
+              }
+            >
+              {text.end}
+            </button>
+          </div>
         </div>
       ))}
-      {admin && (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            change.mutate({
-              method: "POST",
-              path: apiPath(API_ROUTES.hostMaintenance, { hostId }),
-              body: {
-                containerName: containerName.trim() || null,
-                reason: reason.trim(),
-                expiresAt: Date.now() + minutes * MILLISECONDS_PER_MINUTE,
-              },
-            });
-          }}
-        >
-          <label htmlFor={`${id}-container`}>{text.containerName}</label>
-          <input
-            id={`${id}-container`}
-            value={containerName}
-            maxLength={MAINTENANCE_LIMITS.containerNameCharacters}
-            onChange={(event) => setContainerName(event.target.value)}
-          />
-          <label htmlFor={`${id}-reason`}>{text.reason}</label>
-          <input
-            id={`${id}-reason`}
-            value={reason}
-            required
-            maxLength={MAINTENANCE_LIMITS.reasonCharacters}
-            onChange={(event) => setReason(event.target.value)}
-          />
-          <label htmlFor={`${id}-duration`}>{text.duration}</label>
-          <select id={`${id}-duration`} value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
-            {MAINTENANCE_FORM.durationMinutes.map((duration) => (
-              <option key={duration} value={duration}>
-                {text.minutes(duration)}
-              </option>
-            ))}
-          </select>
-          <button type="submit" disabled={change.isPending || windows.data?.acknowledged?.[hostId]?.generation == null}>
-            {text.start}
-          </button>
-          {windows.data?.acknowledged?.[hostId]?.generation == null && (
-            <p className="notice warning">{text.runnerNeeded}</p>
-          )}
-        </form>
-      )}
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          change.mutate({
+            method: "POST",
+            path: apiPath(API_ROUTES.hostMaintenance, { hostId }),
+            body: {
+              containerName: containerName.trim() || null,
+              reason: reason.trim(),
+              expiresAt: Date.now() + minutes * MILLISECONDS_PER_MINUTE,
+            },
+          });
+        }}
+      >
+        <label htmlFor={`${id}-container`}>{text.containerName}</label>
+        <input
+          id={`${id}-container`}
+          value={containerName}
+          maxLength={MAINTENANCE_LIMITS.containerNameCharacters}
+          onChange={(event) => setContainerName(event.target.value)}
+        />
+        <label htmlFor={`${id}-reason`}>{text.reason}</label>
+        <input
+          id={`${id}-reason`}
+          value={reason}
+          required
+          maxLength={MAINTENANCE_LIMITS.reasonCharacters}
+          onChange={(event) => setReason(event.target.value)}
+        />
+        <label htmlFor={`${id}-duration`}>{text.duration}</label>
+        <select id={`${id}-duration`} value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
+          {MAINTENANCE_FORM.durationMinutes.map((duration) => (
+            <option key={duration} value={duration}>
+              {text.minutes(duration)}
+            </option>
+          ))}
+        </select>
+        <button type="submit" disabled={change.isPending || windows.data?.acknowledged?.[hostId]?.generation == null}>
+          {text.start}
+        </button>
+        {windows.data?.acknowledged?.[hostId]?.generation == null && (
+          <p className="notice warning">{text.runnerNeeded}</p>
+        )}
+      </form>
       <ErrorNotice error={windows.error ?? change.error} />
       {change.isSuccess && <p role="status">{text.saved}</p>}
     </details>

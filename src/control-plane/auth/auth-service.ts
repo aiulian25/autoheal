@@ -39,7 +39,6 @@ export type PasswordChangeResult =
 export const userView = (user: SessionUser): UserView => ({
   id: user.id,
   username: user.username,
-  role: user.role,
   mustChangePassword: user.mustChangePassword,
   totpEnabled: user.totpEnabled,
 });

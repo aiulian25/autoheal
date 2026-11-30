@@ -48,7 +48,7 @@ describe("a host's containers and what each does", () => {
       [`POST ${actionPath("nightly")}`]: jobOf("j2", "nightly", "remove"),
       [API_ROUTES.jobs]: [jobOf("j1", "attic", "restart"), jobOf("j2", "nightly", "remove")],
     });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
 
     const bar = await screen.findByRole("group", { name: "Act on the ticked containers" });
     expect(screen.queryByText(/Choosing Update allows/)).toBeNull();
@@ -109,7 +109,7 @@ describe("a host's containers and what each does", () => {
         return each.name === "BentoPDF" ? { ...each, hostNetwork: true } : each;
       }),
     });
-    show(<HostContainers host={{ ...alder(false), health: hostHealth({ address: "192.168.10.178" }) }} admin />);
+    show(<HostContainers host={{ ...alder(false), health: hostHealth({ address: "192.168.10.178" }) }} />);
 
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
     const port = within(attic).getByRole("link", { name: "8080" });
@@ -139,7 +139,7 @@ describe("a host's containers and what each does", () => {
       fireEvent.click(within(screen.getByRole("group", { name: question })).getByRole("button", { name: said }));
     window.localStorage.setItem(ASK_FIRST_STORAGE_KEY, ASK_FIRST_ON);
     try {
-      show(<HostContainers host={alder(false)} admin />);
+      show(<HostContainers host={alder(false)} />);
       const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
       const stopped = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "stop" }) });
 
@@ -183,7 +183,7 @@ describe("a host's containers and what each does", () => {
     const answer = (question: string, said: string) =>
       fireEvent.click(within(screen.getByRole("group", { name: question })).getByRole("button", { name: said }));
     const removed = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "remove" }) });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
 
     // Not set to ask in this browser: a removal asks all the same, and a no sends nothing.
@@ -211,7 +211,7 @@ describe("a host's containers and what each does", () => {
   });
   it("opens a shell under a row at once, where the host allows one", async () => {
     serve({ [API_ROUTES.containers]: CONTAINERS });
-    show(<HostContainers host={alder(false)} admin />);
+    show(<HostContainers host={alder(false)} />);
     const attic = (await screen.findByRole("button", { name: "attic" })).closest("tr")!;
     const shellOf = (row: HTMLElement, name: string) =>
       within(row).getByRole("button", { name: `Shell in ${name}` }) as HTMLButtonElement;
@@ -220,7 +220,7 @@ describe("a host's containers and what each does", () => {
     expect(shellOf(attic, "attic").title).toMatch(/its \.env says CONTAINER_ACCESS=off, or its runner needs updating/);
     cleanup();
 
-    show(<HostContainers host={{ ...alder(false), containerAccess: true }} admin />);
+    show(<HostContainers host={{ ...alder(false), containerAccess: true }} />);
     const row = (name: string) => screen.getByRole("button", { name }).closest("tr")!;
     await screen.findByRole("button", { name: "attic" });
     expect(shellOf(row("autoheal"), "autoheal").disabled).toBe(true);

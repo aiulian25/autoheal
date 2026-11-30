@@ -24,7 +24,7 @@ describe("the settings page", () => {
   });
 
   it("shows administrators a repair notice and removes it after saving repaired settings", async () => {
-    const fetch = serve("admin", {
+    const fetch = serve({
       [API_ROUTES.settings]: { ...settings, invalidSettings: ["network.trusted_proxies"] },
     });
     const answer = fetch.getMockImplementation()!;
@@ -41,7 +41,7 @@ describe("the settings page", () => {
         });
       return answer(url, init);
     });
-    renderSettings("admin", "#system");
+    renderSettings("#system");
     const notice = await screen.findByText(/Saved settings for trusted proxies could not be read/);
     expect(notice.getAttribute("role")).toBe("status");
     expect(notice.textContent).toContain("Environment values or defaults are in use");
@@ -53,8 +53,8 @@ describe("the settings page", () => {
   });
 
   it("shows administrators what the database holds and how long each kind is kept, and viewers nothing", async () => {
-    serve("admin");
-    renderSettings("admin", "#backups");
+    serve();
+    renderSettings("#backups");
     const words = TEXT.settingsPage.data;
     const line = [
       bytes(DATA.bytes),
@@ -68,38 +68,30 @@ describe("the settings page", () => {
     expect(within(audit).getByText(wholeNumber(9876))).toBeTruthy();
 
     cleanup();
-    serve("viewer");
-    renderSettings("viewer", "#backups");
+    serve();
+    renderSettings("#backups");
     expect(await screen.findByRole("heading", { name: /Settings/ })).toBeTruthy();
     expect(screen.queryByText(words.explanation)).toBeNull();
   });
 
   it("tells an admin the system's facts, the proxies Autoheal trusts among them", async () => {
-    serve("admin");
-    renderSettings("admin", "#system");
+    serve();
+    renderSettings("#system");
     const facts = (await screen.findByText(TEXT.settingsPage.systemFacts.version)).closest("dl")!;
     expect(within(facts).getByText(TEXT.settingsPage.systemFacts.proxies)).toBeTruthy();
   });
 
-  it("tells a viewer the system's facts, but not which proxies Autoheal trusts", async () => {
-    serve("viewer");
-    renderSettings("viewer", "#system");
+  it("tells the system's facts, which proxies Autoheal trusts among them", async () => {
+    serve();
+    renderSettings("#system");
     const facts = (await screen.findByText(TEXT.settingsPage.systemFacts.version)).closest("dl")!;
     expect(within(facts).getByText(settings.version)).toBeTruthy();
-    expect(within(facts).queryByText(TEXT.settingsPage.systemFacts.proxies)).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Trusted proxies" })).toBeNull();
-  });
-
-  it("does not show viewers administrator repair notices", async () => {
-    serve("viewer", { [API_ROUTES.settings]: { ...settings, invalidSettings: ["integration.gotify"] } });
-    renderSettings("viewer");
-    await screen.findByRole("heading", { name: "Ollama" });
-    expect(screen.queryByText(/Saved settings for Gotify could not be read/)).toBeNull();
+    expect(within(facts).getByText(TEXT.settingsPage.systemFacts.proxies)).toBeTruthy();
   });
 
   it("says what Autoheal thinks with, and warns that Ollama is on plain http", async () => {
-    serve("admin");
-    const router = renderSettings("admin");
+    serve();
+    const router = renderSettings();
 
     const ollama = await fold("Ollama");
     expect((await within(ollama).findAllByText("qwen3:30b-a3b")).length).toBeGreaterThan(0);
@@ -119,8 +111,8 @@ describe("the settings page", () => {
   });
 
   it("lists the models on that Ollama, and changes to one with a click", async () => {
-    const fetch = serve("admin", { [`PUT ${API_ROUTES.ollamaSettings}`]: null });
-    renderSettings("admin");
+    const fetch = serve({ [`PUT ${API_ROUTES.ollamaSettings}`]: null });
+    renderSettings();
     const ollama = await fold("Ollama");
     const choice = await within(ollama).findByRole("radio", { name: /qwen3:4b/ });
     fireEvent.click(choice);
@@ -128,11 +120,11 @@ describe("the settings page", () => {
   });
 
   it("names the default without saving its address again", async () => {
-    const fetch = serve("admin", {
+    const fetch = serve({
       [`PUT ${API_ROUTES.ollamaDefaultName}`]: null,
       [`PUT ${API_ROUTES.ollamaSettings}`]: null,
     });
-    renderSettings("admin");
+    renderSettings();
     const ollama = await fold("Ollama");
     fireEvent.click(await within(ollama).findByRole("button", { name: "Change" }));
     fireEvent.change(await within(ollama).findByLabelText(/^Name/), { target: { value: "Mini" } });
@@ -143,16 +135,9 @@ describe("the settings page", () => {
     expect(sent(fetch, "PUT", API_ROUTES.ollamaSettings)).toEqual([]);
   });
 
-  it("only shows a viewer the models, with none to click", async () => {
-    serve("viewer");
-    renderSettings("viewer");
-    const ollama = await fold("Ollama");
-    expect(((await within(ollama).findByRole("radio", { name: /qwen3:4b/ })) as HTMLInputElement).disabled).toBe(true);
-  });
-
   it("changes the Ollama Autoheal asks, with that server's models offered, and goes back to the .env's", async () => {
-    const fetch = serve("admin", { [`PUT ${API_ROUTES.ollamaSettings}`]: null });
-    renderSettings("admin");
+    const fetch = serve({ [`PUT ${API_ROUTES.ollamaSettings}`]: null });
+    renderSettings();
     const ollama = await fold("Ollama");
     fireEvent.click(await within(ollama).findByRole("button", { name: "Change" }));
     fireEvent.click(await within(ollama).findByRole("radio", { name: /qwen3:4b/ }));
@@ -165,10 +150,10 @@ describe("the settings page", () => {
     );
     cleanup();
 
-    const chosen = serve("admin", {
+    const chosen = serve({
       [API_ROUTES.ollamaSettings]: ollamaSettings({ source: "dashboard", model: "qwen3:4b" }),
     });
-    renderSettings("admin");
+    renderSettings();
     const card = await fold("Ollama");
     expect(await within(card).findByText("Chosen here; the .env's is the fallback.")).toBeTruthy();
     fireEvent.click(within(card).getByRole("button", { name: "Use the .env's" }));
@@ -179,7 +164,7 @@ describe("the settings page", () => {
   });
 
   it("trusts the proxy a request came through in one click, and adds and removes others", async () => {
-    const fetch = serve("admin");
+    const fetch = serve();
     // The server keeps what it is sent, and from then on counts a request through the relay as the browser's.
     const answer = fetch.getMockImplementation()!;
     fetch.mockImplementation(async (url, init) => {
@@ -190,7 +175,7 @@ describe("the settings page", () => {
       const seenAs = addresses.includes(RELAY) ? BROWSER : RELAY;
       return json({ ...untrusted, source: "dashboard", addresses, seenAs });
     });
-    renderSettings("admin", "#system");
+    renderSettings("#system");
     const card = await fold("Trusted proxies");
 
     fireEvent.click(within(card).getByRole("button", { name: `Trust ${RELAY}` }));
@@ -216,8 +201,8 @@ describe("the settings page", () => {
   });
 
   it("shows one section at a time: Connections first, then the one the address names", async () => {
-    serve("admin");
-    const router = renderSettings("admin");
+    serve();
+    const router = renderSettings();
     const section = (name: string) => screen.queryByRole("heading", { name, level: 2 });
     expect(await screen.findByRole("heading", { name: "Connections", level: 2 })).toBeTruthy();
     for (const other of ["Notifications", "Schedules", "Backups", "Read-only integrations", "System"]) {
@@ -229,8 +214,8 @@ describe("the settings page", () => {
   });
 
   it("brings the page's top back into view when another section is chosen far down the page", async () => {
-    serve("admin");
-    const router = renderSettings("admin");
+    serve();
+    const router = renderSettings();
     const page = (await screen.findByRole("heading", { name: "Settings", level: 1 })).parentElement!;
     const brought = vi.spyOn(page, "scrollIntoView");
     vi.spyOn(page, "getBoundingClientRect").mockReturnValue({ top: 0 } as DOMRect);
@@ -241,16 +226,9 @@ describe("the settings page", () => {
     expect(brought).toHaveBeenCalledTimes(1);
   });
 
-  it("shows a viewer who names an administrator's section Connections instead", async () => {
-    serve("viewer");
-    renderSettings("viewer", "#backups");
-    expect(await screen.findByRole("heading", { name: "Connections", level: 2 })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Backups", level: 2 })).toBeNull();
-  });
-
   it("folds each card to one line that says how it stands, closed until opened", async () => {
-    serve("admin");
-    const router = renderSettings("admin");
+    serve();
+    const router = renderSettings();
     const ollama = await fold("Ollama");
     expect(ollama.open).toBe(false);
     const line = ollama.querySelector("summary")!;
@@ -271,7 +249,7 @@ describe("the settings page", () => {
   });
 
   it("opens by itself a card that needs a person", async () => {
-    serve("admin", {
+    serve({
       [API_ROUTES.ollama]: {
         reachable: false,
         checkedAt: Date.now(),
@@ -284,26 +262,26 @@ describe("the settings page", () => {
         loaded: [],
       },
     });
-    renderSettings("admin");
+    renderSettings();
     const ollama = await fold("Ollama");
     await waitFor(() => expect(ollama.open).toBe(true));
   });
 
   it("keeps the warning that no backup leaves this machine in sight, outside any fold", async () => {
-    serve("admin");
-    renderSettings("admin", "#backups");
+    serve();
+    renderSettings("#backups");
     const warning = await screen.findByText(TEXT.settingsPage.backup.noOffbox);
     expect(warning.closest("details")).toBeNull();
   });
 
   it("shows the proxies the .env names, and leaves them to the .env", async () => {
-    serve("admin", {
+    serve({
       [API_ROUTES.settings]: {
         ...settings,
         trustedProxies: { ...untrusted, source: "environment", addresses: [RELAY], seenAs: BROWSER },
       },
     });
-    renderSettings("admin", "#system");
+    renderSettings("#system");
     const card = await fold("Trusted proxies");
 
     expect(

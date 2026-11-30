@@ -43,12 +43,10 @@ export function FixRow({
   task,
   host,
   viewerId,
-  admin,
 }: {
   task: TaskSummaryView;
   host: HostView | undefined;
   viewerId: string;
-  admin: boolean;
 }) {
   const change = useTaskChange(task.id);
   const disk =
@@ -81,10 +79,9 @@ export function FixRow({
                 task.labels.includes(`${ANOMALY_TASK_LABEL}-${metric}`) ||
                 task.labels.includes(`${ANOMALY_TASK_LABEL}:${metric}`),
             )}
-            admin={admin}
           />
         )}
-        {silent && host !== undefined && <HeldBack host={host} admin={admin} />}
+        {silent && host !== undefined && <HeldBack host={host} />}
         <ErrorNotice error={change.error} />
       </div>
       <span className="row-actions">
@@ -93,18 +90,12 @@ export function FixRow({
             {TEXT.attention.open(way.name)}
           </Link>
         )}
-        {admin && (
-          <>
-            <button
-              type="button"
-              disabled={change.isPending}
-              onClick={() => change.mutate({ status: TASK_STATUS.done })}
-            >
-              {TEXT.attention.done}
-            </button>
-            <SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />
-          </>
-        )}
+        <>
+          <button type="button" disabled={change.isPending} onClick={() => change.mutate({ status: TASK_STATUS.done })}>
+            {TEXT.attention.done}
+          </button>
+          <SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />
+        </>
       </span>
     </li>
   );

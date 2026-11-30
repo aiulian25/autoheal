@@ -161,7 +161,6 @@ export interface InspectorTabRequest {
 export function ContainerInspector({
   container,
   siblings,
-  canAct,
   arrived,
   tools,
   tabRequest,
@@ -169,7 +168,6 @@ export function ContainerInspector({
   container: ContainerView;
   // The other containers on its host: one of them may be its old self, kept aside by an update.
   siblings: readonly ContainerView[];
-  canAct: boolean;
   // Opened by a link, from an incident say: brought into view, which a click on its row never needs.
   arrived: boolean;
   // Besides what it can be asked, what its row opens: its shell and settings, where this page has them.
@@ -200,7 +198,6 @@ export function ContainerInspector({
       <ContainerActions
         container={container}
         parked={hasParked(container, siblings)}
-        canAct={canAct}
         tools={tools === undefined ? filesButton : tools(filesButton)}
       />
       {container.usage === null ? <p className="muted small">{idle}</p> : <MiniGauges usage={container.usage} />}

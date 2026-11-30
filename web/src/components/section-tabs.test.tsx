@@ -15,7 +15,7 @@ afterEach(() => {
 it("derives the settings active section from a same-page router navigation", async () => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const session: SessionView = {
-    user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+    user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
     csrfToken: "csrf",
     secondFactorDone: true,
   };
@@ -38,7 +38,7 @@ it("derives the settings active section from a same-page router navigation", asy
 it("brings the current section to the middle of the menu's row, which scrolls on a narrow screen", async () => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(SESSION_QUERY_KEY, {
-    user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+    user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
     csrfToken: "csrf",
     secondFactorDone: true,
   });
@@ -69,14 +69,10 @@ it("brings the current section to the middle of the menu's row, which scrolls on
   expect(nav.scrollLeft).toBe(110 - (300 - 110) / 2);
 });
 
-function show({
-  hash = "#notifications",
-  current = null,
-  role = "admin",
-}: { hash?: string; current?: SettingsSection | null; role?: "admin" | "viewer" } = {}) {
+function show({ hash = "#notifications", current = null }: { hash?: string; current?: SettingsSection | null } = {}) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const session: SessionView = {
-    user: { id: "u", username: role, role, mustChangePassword: false, totpEnabled: true },
+    user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
     csrfToken: "csrf",
     secondFactorDone: true,
   };
@@ -143,16 +139,10 @@ it("keeps a settings subpage's explicit current section regardless of its hash",
   await waitFor(() => expect(window.location.hash).toBe("#schedules"));
   selected(nav, TEXT.settingsPage.nav.keys);
 });
-it("marks Connections for a viewer whose address names a section only administrators have", () => {
-  selected(show({ hash: "#backups", role: "viewer" }), TEXT.settingsPage.nav.connections);
-});
-
-it("preserves viewer navigation filtering and the default section", async () => {
-  const nav = show({ hash: "#unknown", role: "viewer" });
+it("marks Connections when the address names no section, and follows a click to another", async () => {
+  const nav = show({ hash: "#unknown" });
   const words = TEXT.settingsPage.nav;
   selected(nav, words.connections);
-  expect(within(nav).queryByRole("link", { name: words.keys })).toBeNull();
-  expect(within(nav).queryByRole("link", { name: words.backups })).toBeNull();
   fireEvent.click(within(nav).getByRole("link", { name: words.notifications }));
   await waitFor(() => selected(nav, words.notifications));
 });

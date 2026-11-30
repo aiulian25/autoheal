@@ -74,10 +74,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const show = (admin = true) =>
+const show = () =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <OllamaServers admin={admin} defaults={DEFAULTS} />
+      <OllamaServers defaults={DEFAULTS} />
     </QueryClientProvider>,
   );
 
@@ -182,15 +182,6 @@ describe("the servers in the Ollama card", () => {
     const row = await screen.findByRole("region", { name: "Orion2480" });
     await within(row).findByRole("checkbox", { name: "Alder" });
     expect(within(row).queryByRole("checkbox", { name: text.homeAssistant })).toBeNull();
-  });
-
-  it("shows a viewer everything, with nothing to click", async () => {
-    view = WITH_ONE;
-    show(false);
-    const box = (await screen.findByRole("checkbox", { name: "Alder" })) as HTMLInputElement;
-    expect(box.disabled).toBe(true);
-    expect(screen.queryByRole("button", { name: text.addServer })).toBeNull();
-    expect(screen.queryByRole("button", { name: text.removeServer })).toBeNull();
   });
 });
 

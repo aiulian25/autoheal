@@ -23,7 +23,7 @@ import { Icon, type IconName } from "./icons.js";
 import { timeOfDay } from "../format.js";
 import { useLiveUpdates } from "../live.js";
 import { bringToMiddle } from "../scroll-row.js";
-import { forgetPrivateData, isAdmin } from "../session.js";
+import { forgetPrivateData } from "../session.js";
 import { ErrorNotice, Loading } from "./common.js";
 
 interface Section {
@@ -90,13 +90,13 @@ function jarvisConnection(view: JarvisView, now: number): Connection {
 }
 
 /** Everything connected to Autoheal, on every page, each with how it is doing. */
-function Connections({ admin }: { admin: boolean }) {
+function Connections() {
   const ollama = useQuery(ollamaQuery);
   const integrations = useQuery(integrationsQuery);
   const overview = useQuery(overviewQuery);
-  const jarvis = useQuery({ ...jarvisQuery, enabled: admin });
-  const router = useQuery({ ...routerSettingsQuery, enabled: admin });
-  const network = useQuery({ ...networkOverviewQuery, enabled: admin && router.data?.configured === true });
+  const jarvis = useQuery(jarvisQuery);
+  const router = useQuery(routerSettingsQuery);
+  const network = useQuery({ ...networkOverviewQuery, enabled: router.data?.configured === true });
   const configured = (kind: string) =>
     integrations.data?.some((view) => view.kind === kind && view.source !== null) ?? false;
   const connections: Connection[] = [];
@@ -174,7 +174,7 @@ export function Layout({ session }: { session: SessionView }) {
   const { pathname } = useLocation();
   const lostSince = useLiveUpdates();
   const board = useQuery(boardQuery);
-  const router = useQuery({ ...routerSettingsQuery, enabled: isAdmin(session) });
+  const router = useQuery(routerSettingsQuery);
   const routerSet = router.data?.configured === true;
   const sections = [...SECTIONS, ...(routerSet ? [NETWORK_SECTION] : [])].toSorted(inMenuOrder);
   const currentSection = sections.find((section) => isIn(section, pathname))?.path;
@@ -243,7 +243,7 @@ export function Layout({ session }: { session: SessionView }) {
             );
           })}
         </nav>
-        <Connections admin={isAdmin(session)} />
+        <Connections />
         <div className="account">
           <Link to={PATHS.account}>{session.user.username}</Link>
           <button type="button" className="link" disabled={signOut.isPending} onClick={() => signOut.mutate()}>

@@ -50,7 +50,7 @@ const eventOf = (row: Row, start: number): RehearsalEvent => {
   return { at, kind: row.kind };
 };
 
-function RehearsalForm({ admin, initialHostId }: { admin: boolean; initialHostId: string }) {
+function RehearsalForm({ initialHostId }: { initialHostId: string }) {
   const client = useQueryClient();
   const hosts = useQuery(hostsQuery);
   const [hostId, setHostId] = useState(initialHostId);
@@ -163,7 +163,7 @@ function RehearsalForm({ admin, initialHostId }: { admin: boolean; initialHostId
               <select
                 aria-label={text.proposedPolicy}
                 value={choice}
-                disabled={busy || !admin}
+                disabled={busy}
                 onChange={(event) => {
                   setChoice(event.target.value as HostRestartChoice);
                   resetPlan();
@@ -373,14 +373,11 @@ function RehearsalForm({ admin, initialHostId }: { admin: boolean; initialHostId
               type="submit"
               className="primary"
               disabled={
-                busy ||
-                !admin ||
-                (source === "synthetic" && (!rows.length || rows.some((row) => named(row.kind) && !row.name)))
+                busy || (source === "synthetic" && (!rows.length || rows.some((row) => named(row.kind) && !row.name)))
               }
             >
               {text.run}
             </button>
-            {!admin && <p className="muted small">{text.adminOnly}</p>}
           </>
         )}
       </form>
@@ -439,7 +436,7 @@ function RehearsalForm({ admin, initialHostId }: { admin: boolean; initialHostId
               </tbody>
             </table>
           </div>
-          {admin && result.change.before !== result.change.after && (
+          {result.change.before !== result.change.after && (
             <div className="notice warning">
               <label>
                 <input
@@ -466,7 +463,7 @@ function RehearsalForm({ admin, initialHostId }: { admin: boolean; initialHostId
   );
 }
 
-export function PolicyRehearsal({ admin }: { admin: boolean }) {
+export function PolicyRehearsal() {
   const location = useLocation();
   const [parameters] = useSearchParams();
   const [open, setOpen] = useState(location.hash === "#policy-rehearsal");
@@ -476,7 +473,7 @@ export function PolicyRehearsal({ admin }: { admin: boolean }) {
   return (
     <details id="policy-rehearsal" className="card" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{text.title}</summary>
-      {open && <RehearsalForm admin={admin} initialHostId={parameters.get("hostId") ?? ""} />}
+      {open && <RehearsalForm initialHostId={parameters.get("hostId") ?? ""} />}
     </details>
   );
 }

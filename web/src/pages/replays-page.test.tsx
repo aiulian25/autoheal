@@ -13,7 +13,7 @@ import { PATHS, SESSION_QUERY_KEY } from "../constants.js";
 import { ReplayDetailPage, ReplaysPage } from "./replays-page.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };

@@ -158,7 +158,7 @@ function IntegrationForm({
   );
 }
 
-export function HomeAssistantCard({ view, admin }: { view: IntegrationView; admin: boolean }) {
+export function HomeAssistantCard({ view }: { view: IntegrationView }) {
   const homeAssistant = useQuery(homeAssistantQuery);
   const asking = useAskInPlace();
   const { remove } = useIntegration(view.kind);
@@ -166,7 +166,7 @@ export function HomeAssistantCard({ view, admin }: { view: IntegrationView; admi
   const configured = view.source !== null;
   const status = homeAssistant.data?.status;
   const connected = status?.connected === true;
-  const editable = admin && view.source !== INTEGRATION_SOURCES.environment;
+  const editable = view.source !== INTEGRATION_SOURCES.environment;
   const confirmRemove = () => {
     asking.confirm(TEXT.services.removeConfirm(TEXT.services.names[view.kind]), () => remove.mutate());
   };
@@ -225,14 +225,14 @@ export function HomeAssistantCard({ view, admin }: { view: IntegrationView; admi
 
 // --- Notifications: each channel on its row ----------------------------------------------------------
 
-export function ChannelRow({ view, admin }: { view: IntegrationView; admin: boolean }) {
+export function ChannelRow({ view }: { view: IntegrationView }) {
   const { remove, test } = useIntegration(view.kind);
   const asking = useAskInPlace();
   const [open, setOpen] = useState(false);
   const name = TEXT.services.names[view.kind];
   const configured = view.source !== null;
   const health = notificationHealth(view.delivery);
-  const editable = admin && view.source !== INTEGRATION_SOURCES.environment;
+  const editable = view.source !== INTEGRATION_SOURCES.environment;
   const detail = [
     view.url,
     view.topic,

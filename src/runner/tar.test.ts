@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { TAR } from "../shared/constants.js";
 import { readFirstEntry, singleEntryArchive } from "./tar.js";
+import { END_OF_ARCHIVE, content, paxHeader, ustarHeader } from "../../test/support/tar-blocks.js";
 
 // Read back in small pieces, as a socket hands them over.
 const streamOf = (archive: Buffer, pieceBytes = 100) =>
@@ -49,5 +50,31 @@ describe("the tar archives Docker's archive calls speak", () => {
     const big = singleEntryArchive({ name: "big", type: TAR.types.file, mode: 0o644, ...OWNER }, Buffer.alloc(5000));
     expect(await readFirstEntry(streamOf(big), 4096)).toMatchObject({ header: { size: 5000 }, content: null });
     expect(await readFirstEntry(streamOf(Buffer.alloc(1024)), 4096)).toBeNull();
+  });
+
+  it("takes a file's size and name from its PAX record, as Go writes a big or long one, or from base-256", async () => {
+    const bytes = Buffer.from("PAPERLESS_URL=https://docs.example.org\n");
+    const withRecords = Buffer.concat([
+      paxHeader([
+        ["path", "config/a-long-folder/paperless.env"],
+        ["size", String(bytes.length)],
+      ]),
+      ustarHeader("config/a-long-folder/paperl", TAR.types.file, 0),
+      content(bytes),
+      END_OF_ARCHIVE,
+    ]);
+    const binary = Buffer.concat([
+      ustarHeader("paperless.env", TAR.types.file, { base256: bytes.length }),
+      content(bytes),
+      END_OF_ARCHIVE,
+    ]);
+
+    const recorded = await readFirstEntry(streamOf(withRecords, 7), 1024);
+    const counted = await readFirstEntry(streamOf(binary), 1024);
+
+    expect(recorded!.header).toMatchObject({ name: "config/a-long-folder/paperless.env", size: bytes.length });
+    expect(recorded!.content!.toString()).toBe(bytes.toString());
+    expect(counted!.header.size).toBe(bytes.length);
+    expect(counted!.content!.toString()).toBe(bytes.toString());
   });
 });

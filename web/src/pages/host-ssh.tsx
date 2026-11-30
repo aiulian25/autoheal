@@ -365,14 +365,14 @@ function Interrupted({ host }: { host: HostView }) {
     <div className="stack ssh-interrupted">
       <h3>{text.interruptedTitle}</h3>
       <p className="small muted">{text.interruptedExplanation}</p>
-      <HeldBack host={host} admin />
+      <HeldBack host={host} />
     </div>
   );
 }
 
 /**
  * An SSH host's own: how it is reached and with which key, read here and changed only through Edit connection; its
- * root password and its settings fold away, each saying how it stands. For an admin.
+ * root password and its settings fold away, each saying how it stands.
  */
 export function SshHostCard({ host }: { host: HostView }) {
   const details = useQuery(sshHostQuery(host.id));

@@ -25,8 +25,8 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("ticks what its runner would take on a host's card, and hands the ticked ones to the agent from its foot", async () => {
-    const fetch = serve("admin", board, { homeAssistant: null }, heldPackages);
-    renderAttention("admin");
+    const fetch = serve(board, { homeAssistant: null }, heldPackages);
+    renderAttention();
 
     const hand = await screen.findByRole("button", { name: "Hand 0 to Ollama" });
     expect((hand as HTMLButtonElement).disabled).toBe(true);
@@ -53,8 +53,8 @@ describe("handing work to the Ollama agent", () => {
       assistant: { answer: "yes" as const, how: "voice" as const, at },
     };
     const noticed = [asked, answered].map((task) => ({ kind: "task" as const, task }));
-    serve("admin", { ...board, noticed }, { homeAssistant: null }, heldPackages);
-    renderAttention("admin");
+    serve({ ...board, noticed }, { homeAssistant: null }, heldPackages);
+    renderAttention();
     expect(await screen.findByText("Asked the assistant")).toBeTruthy();
     expect(screen.getByText(`Yes, by voice, ${timeOfDay(at)}`)).toBeTruthy();
   });
@@ -67,8 +67,8 @@ describe("handing work to the Ollama agent", () => {
       heldBecause: "data_not_kept" as const,
     };
     const noticed = [tried, updateTask("radicale", null)].map((task) => ({ kind: "task" as const, task }));
-    serve("admin", { ...board, noticed }, { homeAssistant: null }, heldPackages);
-    renderAttention("admin");
+    serve({ ...board, noticed }, { homeAssistant: null }, heldPackages);
+    renderAttention();
     const quantum = (await screen.findByText(`Yes, by voice, ${timeOfDay(at)}`)).closest("li")!;
     expect(within(quantum).getByText("Ollama: safe to apply")).toBeTruthy();
     expect(within(quantum).getByText("Its data could not be copied first")).toBeTruthy();
@@ -89,11 +89,11 @@ describe("handing work to the Ollama agent", () => {
       },
     });
     const acting = { ...alder, containerAccess: true, hostDeploy: true, tagChanges: true };
-    const fetch = serve("admin", board, { homeAssistant: null }, undefined, {
+    const fetch = serve(board, { homeAssistant: null }, undefined, {
       [API_ROUTES.hosts]: [acting],
       [API_ROUTES.containers]: [QUANTUM, waitingImage("radicale"), TIKA, pinnedApp],
     });
-    renderAttention("admin");
+    renderAttention();
 
     expect(await screen.findByText("Newer version · 9.17.0 → 9.18.0, its tag changed in its files")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Ignore new versions of calibre" })).toBeTruthy();
@@ -128,8 +128,8 @@ describe("handing work to the Ollama agent", () => {
     const agentCard = async () => (await screen.findByText(TEXT.attention.agent.dropTarget)).closest("a")!;
 
     it("shows each server and who it watches, and says where a drag goes", async () => {
-      serve("admin", board, { homeAssistant: null }, heldPackages, withDell(true));
-      renderAttention("admin");
+      serve(board, { homeAssistant: null }, heldPackages, withDell(true));
+      renderAttention();
       const agent = await agentCard();
       expect(await within(agent).findByText("Orion2480")).toBeTruthy();
       expect(within(agent).getByText("big:30b")).toBeTruthy();
@@ -144,8 +144,8 @@ describe("handing work to the Ollama agent", () => {
     });
 
     it("says a drag goes to the default while its server is off, and that it is partly offline", async () => {
-      serve("admin", board, { homeAssistant: null }, heldPackages, withDell(false));
-      renderAttention("admin");
+      serve(board, { homeAssistant: null }, heldPackages, withDell(false));
+      renderAttention();
       const agent = await agentCard();
       expect(await within(agent).findByText("1 of 2 answering")).toBeTruthy();
       expect(
@@ -159,8 +159,8 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("keeps the agent's card at the head of the side column, where it stays in sight, with no strip of hosts", async () => {
-    serve("admin");
-    renderAttention("admin");
+    serve();
+    renderAttention();
     const agent = (await screen.findByText(TEXT.attention.agent.dropTarget)).closest("a")!;
     const side = agent.closest(".attention-side");
     expect(side?.firstElementChild).toBe(agent);
@@ -169,8 +169,8 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("shows one server just as before", async () => {
-    serve("admin");
-    renderAttention("admin");
+    serve();
+    renderAttention();
     const agent = (await screen.findByText(TEXT.attention.agent.dropTarget)).closest("a")!;
     // Cut short on a card too narrow for it, the model's name keeps all of it to read.
     expect(within(agent).getByText("qwen3:30b-a3b").title).toBe("qwen3:30b-a3b");
@@ -179,8 +179,8 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("takes what is dropped on its card: the ticked rows with the one dragged, else that one alone", async () => {
-    const fetch = serve("admin", board, { homeAssistant: null }, heldPackages);
-    renderAttention("admin");
+    const fetch = serve(board, { homeAssistant: null }, heldPackages);
+    renderAttention();
     const agent = (await screen.findByText("Drop Target")).closest("a")!;
     fireEvent.click(await screen.findByRole("button", { name: TEXT.attention.reviewCount(2) }));
     const quantum = (await screen.findByRole("checkbox", { name: "Update quantum" })).closest("li")!;
@@ -217,8 +217,8 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("keeps a host's package list open while one of its packages is ticked, so nothing ticked is out of sight", async () => {
-    serve("admin", board, { homeAssistant: null }, heldPackages);
-    renderAttention("admin");
+    serve(board, { homeAssistant: null }, heldPackages);
+    renderAttention();
     expect(await screen.findByText(TEXT.attention.packageUpdates(2))).toBeTruthy();
     expect(screen.queryByRole("checkbox", { name: "Update netdata-user" })).toBeNull();
 
@@ -234,29 +234,20 @@ describe("handing work to the Ollama agent", () => {
   });
 
   it("leads each update to its own place on the host, and its card's head to the host", async () => {
-    serve("admin", needsYou);
-    renderAttention("admin");
+    serve(needsYou);
+    renderAttention();
     const row = (await screen.findAllByText("quantum")).map((found) => found.closest("li")).find(Boolean)!;
     expect(within(row).getByRole("link", { name: "Review" }).getAttribute("href")).toBe("/hosts/h1?container=quantum");
     const card = row.closest("article")!;
     expect(within(card).getByRole("link", { name: "Open Alder" }).getAttribute("href")).toBe("/hosts/h1");
   });
 
-  it("hands an escalated incident over from its card, and offers a viewer none of it", async () => {
-    const fetch = serve("admin", needsYou);
-    renderAttention("admin");
+  it("hands an escalated incident over from its card", async () => {
+    const fetch = serve(needsYou);
+    renderAttention();
     const decision = (await screen.findByText("tika")).closest("li")!;
     expect(decision.getAttribute("draggable")).toBe("true");
     fireEvent.click(within(decision).getByRole("button", { name: "Hand to Ollama" }));
     await sentHandOver(fetch, { updates: [], packages: [], incidents: ["i1"] });
-    cleanup();
-
-    serve("viewer", needsYou, { homeAssistant: null }, heldPackages);
-    renderAttention("viewer");
-    expect(await screen.findByText(TEXT.attention.packageUpdates(2))).toBeTruthy();
-    expect(screen.queryByText("Drop Target")).toBeNull();
-    expect(screen.queryByRole("button", { name: /to Ollama$/ })).toBeNull();
-    expect(screen.queryAllByRole("checkbox")).toEqual([]);
-    expect(screen.getByText("Agent ready")).toBeTruthy();
   });
 });

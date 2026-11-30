@@ -15,7 +15,7 @@ import {
 import { AccountPage } from "./account-page.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -25,7 +25,6 @@ const PHONE_SESSION = "b".repeat(16);
 
 const account: OwnAccountView = {
   username: "admin",
-  role: "admin",
   authenticatorName: "admin@autoheal.lan:8443",
   recoveryCodesLeft: 7,
   sessions: [
@@ -116,7 +115,7 @@ describe("your account", () => {
     expect(sent(fetch, "PATCH")).toEqual([
       [API_ROUTES.account, { username: "alex", currentPassword: "the old password" }],
     ]);
-    expect(await screen.findByText("Signed in as alex (admin).")).toBeTruthy();
+    expect(await screen.findByText("Signed in as alex.")).toBeTruthy();
   });
 
   it("follows the device's look until another is chosen, then shows and keeps that one here", async () => {

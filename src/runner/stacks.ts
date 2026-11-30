@@ -34,10 +34,10 @@ import {
 } from "../shared/stacks.js";
 import type { ContainerSettings } from "../shared/protocol.js";
 import {
-  composeAgrees,
   definesService,
   editedCompose,
   editedImageTag,
+  howComposeDisagrees,
   isEmptyChange,
   servicesMovedByTag,
   settingsChange,
@@ -896,11 +896,13 @@ export class Stacks {
       ...(edit.text === compose.text ? [] : [{ path: compose.path, text: edit.text, hash: compose.hash }]),
       ...envEdits.map(({ path, text, file }) => ({ path, text, hash: file!.hash })),
     ];
+    const before = await this.resolvedService(stack, service);
     const saved = await this.save(stack, edited);
     if (saved.error !== null) return { written: false, reason: saved.error };
-    if (!composeAgrees(await this.resolvedService(stack, service), change)) {
+    const misread = howComposeDisagrees(before, await this.resolvedService(stack, service), change);
+    if (misread !== null) {
       await this.restore(stack);
-      return { written: false, reason: COMPOSE_EDIT_PROBLEMS.disagrees };
+      return { written: false, reason: misread };
     }
     const running = details.State.Running === true;
     const file = relativeTo(stack.folder, compose.path);

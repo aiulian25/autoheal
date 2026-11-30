@@ -159,7 +159,7 @@ function ReplayAgainstDraft({ incident }: { incident: IncidentDetailView }) {
   );
 }
 
-export function RunbookCard({ incident, admin }: { incident: IncidentDetailView; admin: boolean }) {
+export function RunbookCard({ incident }: { incident: IncidentDetailView }) {
   const runbooks = runbooksOf(incident);
   return (
     <section className="card side-card">
@@ -174,13 +174,7 @@ export function RunbookCard({ incident, admin }: { incident: IncidentDetailView;
         ))
       )}
       <p className="small muted">{text.replayHint}</p>
-      {admin ? (
-        <ReplayAgainstDraft incident={incident} />
-      ) : (
-        <Link className="button" to={PATHS.replays}>
-          {TEXT.replays.title}
-        </Link>
-      )}
+      <ReplayAgainstDraft incident={incident} />
     </section>
   );
 }

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TAR, VOLUME_LOOK } from "../shared/constants.js";
 import type { DockerClient } from "./docker-client.js";
 import { singleEntryArchive } from "./tar.js";
+import { END_OF_ARCHIVE, content, paxHeader, ustarHeader } from "../../test/support/tar-blocks.js";
 import { listArchive, lookInsideVolume } from "./volume-look.js";
 
 const entry = (name: string, type: string, content = Buffer.alloc(0)) =>
@@ -40,6 +41,83 @@ describe("reading names from an archive", () => {
     const { entries } = await listArchive(Readable.from([Buffer.concat([split, END])]));
 
     expect(entries.map(({ path }) => path)).toEqual(["a-long-folder/inner.txt"]);
+  });
+
+  describe("an entry whose header Go could not fit into USTAR", () => {
+    const folder = ustarHeader("autoheal-look/", TAR.types.folder, 0);
+    // Bytes shaped like a header inside a file, as a database page or a disk image may hold.
+    const look = Buffer.concat([ustarHeader("autoheal-look/forged", TAR.types.file, 0), Buffer.alloc(1024, 0x41)]);
+
+    it("takes a file's size from its PAX record, as Go writes one of 8 GiB or more, never reading it as entries", async () => {
+      const archive = Buffer.concat([
+        folder,
+        paxHeader([
+          ["path", "autoheal-look/disk.img"],
+          ["size", String(look.length)],
+        ]),
+        // Go puts 0 here when the size moved to the PAX record.
+        ustarHeader("autoheal-look/disk.img", TAR.types.file, 0),
+        content(look),
+        ustarHeader("autoheal-look/after.txt", TAR.types.file, 0),
+        END_OF_ARCHIVE,
+      ]);
+
+      const { entries, partial } = await listArchive(dripped(archive));
+
+      expect(partial).toBe(false);
+      expect(entries.map(({ path, sizeBytes }) => [path, sizeBytes])).toEqual([
+        ["disk.img", look.length],
+        ["after.txt", 0],
+      ]);
+    });
+
+    it("reads a size written in GNU's base-256", async () => {
+      const archive = Buffer.concat([
+        folder,
+        ustarHeader("autoheal-look/disk.img", TAR.types.file, { base256: look.length }),
+        content(look),
+        ustarHeader("autoheal-look/after.txt", TAR.types.file, 0),
+        END_OF_ARCHIVE,
+      ]);
+
+      const { entries } = await listArchive(Readable.from([archive]));
+
+      expect(entries.map(({ path, sizeBytes }) => [path, sizeBytes])).toEqual([
+        ["disk.img", look.length],
+        ["after.txt", 0],
+      ]);
+    });
+
+    it("stops at a size it cannot read, keeping what came before and saying the list is not whole", async () => {
+      const archive = Buffer.concat([
+        folder,
+        ustarHeader("autoheal-look/first.txt", TAR.types.file, 0),
+        ustarHeader("autoheal-look/broken.bin", TAR.types.file, { raw: "not a size" }),
+        content(look),
+        END_OF_ARCHIVE,
+      ]);
+
+      const { entries, partial } = await listArchive(Readable.from([archive]));
+
+      expect(entries.map(({ path }) => path)).toEqual(["first.txt"]);
+      expect(partial).toBe(true);
+    });
+
+    it("takes the path only from a record that is one, whatever another record's value holds", async () => {
+      const archive = Buffer.concat([
+        folder,
+        paxHeader([
+          ["linkpath", "elsewhere\n12 path=forged\n"],
+          ["path", "autoheal-look/real-name"],
+        ]),
+        ustarHeader("autoheal-look/real-na", TAR.types.link, 0),
+        END_OF_ARCHIVE,
+      ]);
+
+      const { entries } = await listArchive(Readable.from([archive]));
+
+      expect(entries.map(({ path }) => path)).toEqual(["real-name"]);
+    });
   });
 
   it("stops at its limit and says so, closing the stream", async () => {

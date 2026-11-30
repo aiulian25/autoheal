@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { COMPOSE_EDIT_PROBLEMS } from "../shared/constants.js";
 import type { ContainerSettings } from "../shared/protocol.js";
 import {
+  changesNothingElse,
   composeAgrees,
   editedCompose,
   editedImageTag,
@@ -212,6 +214,65 @@ describe("editing a Compose file", () => {
       "wiki",
     );
   });
+
+  it("finds a settings file's line by the whole name, never reading the name as a pattern", () => {
+    const named = "services:\n  wiki:\n    image: wiki:2\n    env_file: stack.env\n";
+    const stack = `${FOLDER}/stack.env`;
+
+    const dotted = edited({ environment: { set: [{ name: "a.b", value: "new" }], removed: [] } }, named, [
+      [stack, "aXb=keep\n"],
+    ]);
+    expect(dotted.envTexts.has(stack)).toBe(false);
+    expect(dotted.text).toContain("      - a.b=new\n");
+
+    const bracket = () =>
+      edit({ environment: { set: [{ name: "X[", value: "1" }], removed: [] } }, named, [[stack, "Y=1\n"]]);
+    expect(bracket).not.toThrow();
+  });
+
+  describe("a service that takes its keys from a shared block", () => {
+    // Compose merges `<<:` shallowly: a key the service writes itself replaces the shared block's key whole.
+    const SHARED = `x-common: &common
+  environment:
+    TZ: Etc/UTC
+    PUID: "1000"
+  labels:
+    proxy.enable: "true"
+  ports:
+    - "8080:80"
+  volumes:
+    - wiki_data:/var/lib/wiki
+services:
+  wiki:
+    <<: *common
+    image: wiki:2
+volumes:
+  wiki_data:
+`;
+    const mount = { kind: "bind", source: "/srv/wiki/extra", target: "/extra", readOnly: true } as const;
+    const port = { target: 443, protocol: "tcp", published: 8443, address: "" } as const;
+
+    it.each([
+      ["a variable", "environment", { environment: { set: [{ name: "NEW", value: "1" }], removed: [] } }],
+      ["a label", "labels", { labels: { set: [{ name: "wiki.note", value: "x" }], removed: [] } }],
+      ["a port", "ports", { ports: { added: [port], removed: [] } }],
+      ["a mount", "volumes", { mounts: { added: [mount], removed: [] } }],
+    ])("refuses to add %s, which would drop everything the block gives it", (_what, key, change) => {
+      expect(edit(change as Partial<SettingsChange>, SHARED).problem).toBe(COMPOSE_EDIT_PROBLEMS.sharedBlock(key));
+    });
+
+    it("refuses to change the value of a variable the block gives it", () => {
+      const change = { environment: { set: [{ name: "TZ", value: "Etc/GMT" }], removed: [] } };
+      expect(edit(change, SHARED).problem).toBe(COMPOSE_EDIT_PROBLEMS.sharedBlock("environment"));
+    });
+
+    it("still edits a key the service writes itself beside the block, and its restart policy", () => {
+      const own = SHARED.replace("    image: wiki:2\n", "    image: wiki:2\n    environment:\n      - OWN=1\n");
+      const { text } = edited({ environment: { set: [{ name: "NEW", value: "1" }], removed: [] } }, own);
+      expect(text).toContain("      - OWN=1\n      - NEW=1\n");
+      expect(edited({ restart: { policy: "always", retries: 0 } }, SHARED).text).toContain('    restart: "always"\n');
+    });
+  });
 });
 
 describe("what changed", () => {
@@ -261,6 +322,61 @@ describe("whether Compose agrees", () => {
     expect(composeAgrees({ ...right, ports: [] }, change)).toBe(false);
     expect(composeAgrees({ ...right, restart: "always" }, change)).toBe(false);
     expect(composeAgrees(undefined, change)).toBe(false);
+  });
+});
+
+describe("whether the edit changed anything else", () => {
+  const mount = { kind: "bind", source: "/srv/wiki/extra", target: "/extra", readOnly: true } as const;
+  const change: SettingsChange = {
+    environment: { set: [{ name: "A", value: "2" }], removed: ["GONE"] },
+    labels: { set: [{ name: "wiki.note", value: "x" }], removed: [] },
+    ports: {
+      added: [{ target: 80, protocol: "tcp", published: 8081, address: "" }],
+      removed: [{ target: 80, protocol: "tcp", published: 8080, address: "" }],
+    },
+    mounts: { added: [mount], removed: [] },
+    restart: null,
+  };
+  const before = {
+    image: "wiki:2",
+    environment: { A: "1", GONE: "x", TZ: "Etc/UTC" },
+    labels: { "proxy.enable": "true" },
+    ports: [
+      { mode: "ingress", target: 80, published: "8080", protocol: "tcp" },
+      { mode: "ingress", target: 9000, published: "9000", protocol: "tcp" },
+    ],
+    volumes: [{ type: "volume", source: "wiki_data", target: "/var/lib/wiki", volume: {} }],
+    restart: "unless-stopped",
+  };
+  const after = {
+    ...before,
+    environment: { A: "2", TZ: "Etc/UTC" },
+    labels: { "proxy.enable": "true", "wiki.note": "x" },
+    ports: [{ mode: "ingress", target: 80, published: "8081", protocol: "tcp" }, before.ports[1]],
+    volumes: [...before.volumes, { type: "bind", source: "/srv/wiki/extra", target: "/extra", read_only: true }],
+  };
+
+  it("has not when only what was asked reads differently", () => {
+    expect(changesNothingElse(before, after, change)).toBe(true);
+    const restart = { policy: "always", retries: 0 } as const;
+    expect(changesNothingElse(before, { ...after, restart: "always" }, { ...change, restart })).toBe(true);
+  });
+
+  it.each([
+    ["a variable nobody asked about is gone", { environment: { A: "2" } }],
+    ["a variable nobody asked for appears", { environment: { A: "2", TZ: "Etc/UTC", EXTRA: "1" } }],
+    ["a label is gone", { labels: { "wiki.note": "x" } }],
+    ["a port nobody asked about is gone", { ports: [after.ports[0]] }],
+    ["the data volume is no longer mounted", { volumes: [after.volumes[1]] }],
+    ["the restart policy moved", { restart: "always" }],
+    ["the rest of the service moved", { image: "wiki:3" }],
+  ])("has when %s", (_what, moved) => {
+    expect(changesNothingElse(before, { ...after, ...moved }, change)).toBe(false);
+  });
+
+  it("has when Compose could not read either side", () => {
+    expect(changesNothingElse(undefined, after, change)).toBe(false);
+    expect(changesNothingElse(before, undefined, change)).toBe(false);
   });
 });
 

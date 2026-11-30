@@ -45,7 +45,7 @@ import {
 } from "./update-rows.js";
 
 /** A release's end, or a host's updates while its list is empty: what it says, the way to it, and Snooze. */
-function HostTaskRow({ task, host, admin }: { task: TaskSummaryView; host: HostView; admin: boolean }) {
+function HostTaskRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const change = useTaskChange(task.id);
   return (
     <li className="update-row place-row tone-warning">
@@ -60,14 +60,14 @@ function HostTaskRow({ task, host, admin }: { task: TaskSummaryView; host: HostV
         <Link className="button" to={taskPlaceLink(task) ?? hostLink(host.id)}>
           {TEXT.attention.review}
         </Link>
-        {admin && <SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />}
+        {<SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />}
       </span>
     </li>
   );
 }
 
 /** A host that needs a reboot: what waits for it, the reboot itself asked in place where its .env allows, Snooze. */
-function RebootRow({ task, host, admin }: { task: TaskSummaryView; host: HostView; admin: boolean }) {
+function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const change = useTaskChange(task.id);
   const packages = useQuery(hostPackagesQuery(host.id));
   const run = useHostPackageJob(host.id);
@@ -97,12 +97,12 @@ function RebootRow({ task, host, admin }: { task: TaskSummaryView; host: HostVie
         <ErrorNotice error={run.error ?? change.error} />
       </div>
       <span className="row-actions">
-        {view !== undefined && mayChangePackages(view, admin) && (
+        {view !== undefined && mayChangePackages(view) && (
           <button type="button" disabled={busy} onClick={reboot}>
             {text.rebootNow}
           </button>
         )}
-        {admin && <SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />}
+        {<SnoozeMenu disabled={change.isPending} onChoose={(snoozed) => change.mutate({ snoozed })} />}
       </span>
     </li>
   );
@@ -115,12 +115,10 @@ function RebootRow({ task, host, admin }: { task: TaskSummaryView; host: HostVie
 function PackageSummaryRows({
   view,
   host,
-  admin,
   selection,
 }: {
   view: HostPackagesView;
   host: HostView;
-  admin: boolean;
   selection: Selection;
 }) {
   const window = useQuery(hostUpdatesQuery).data;
@@ -155,7 +153,7 @@ function PackageSummaryRows({
           <button type="button" aria-expanded={open} onClick={() => setOpened(!open)}>
             {open ? text.hideList : text.reviewCount(names.length)}
           </button>
-          {mayChangePackages(view, admin) && (
+          {mayChangePackages(view) && (
             <button
               type="button"
               disabled={busy}
@@ -166,7 +164,7 @@ function PackageSummaryRows({
           )}
         </span>
       </li>
-      {open && <PackageRows view={view} host={host} admin={admin} selection={selection} />}
+      {open && <PackageRows view={view} host={host} selection={selection} />}
     </>
   );
 }
@@ -174,12 +172,10 @@ function PackageSummaryRows({
 /** A host's containers with new images waiting: each with its tick, what it brings, and its own Update. */
 function ContainerUpdateRows({
   group,
-  admin,
   selection,
   updates,
 }: {
   group: UpdateGroupFacts;
-  admin: boolean;
   selection: Selection;
   updates: ReturnType<typeof useUpdateRun>;
 }) {
@@ -187,12 +183,12 @@ function ContainerUpdateRows({
     const name = containerOf(task);
     const state = name === null ? null : stateIn(updates.run, name);
     const container = containerFor(group, task);
-    const handable = admin && updateHandable(container);
+    const handable = updateHandable(container);
     return (
       <HandableRow
         key={task.id}
         item={updateItem(task.id)}
-        admin={admin}
+
         handable={handable}
         disabled={updates.busy}
         label={TEXT.containerImages.selectOne(name ?? task.title)}
@@ -228,13 +224,11 @@ function ContainerUpdateRows({
 /** Everything a host's updates ask: its own tasks, its packages, its containers' images, newer tags; then the foot. */
 function HostUpdates({
   group,
-  admin,
   selection,
   onHandOver,
   handing,
 }: {
   group: UpdateGroupFacts;
-  admin: boolean;
   selection: Selection;
   onHandOver: HandOver;
   handing: boolean;
@@ -246,25 +240,25 @@ function HostUpdates({
     .filter((task) => selection.selected.has(updateItem(task.id)))
     .map(containerOf)
     .filter((name): name is string => name !== null);
-  const handable = admin ? handableItems(group) : [];
+  const handable = handableItems(group);
   const ticked = handable.filter((item) => selection.selected.has(item));
   return (
     <>
       <ul className="update-rows">
         {group.hostTasks.map((task) =>
           task.about === TASK_ABOUT.reboot ? (
-            <RebootRow key={task.id} task={task} host={group.host} admin={admin} />
+            <RebootRow key={task.id} task={task} host={group.host} />
           ) : (
-            <HostTaskRow key={task.id} task={task} host={group.host} admin={admin} />
+            <HostTaskRow key={task.id} task={task} host={group.host} />
           ),
         )}
         {group.packages !== undefined && (
-          <PackageSummaryRows view={group.packages} host={group.host} admin={admin} selection={selection} />
+          <PackageSummaryRows view={group.packages} host={group.host} selection={selection} />
         )}
-        <ContainerUpdateRows group={group} admin={admin} selection={selection} updates={updates} />
-        <NewerRows group={group} admin={admin} selection={selection} />
+        <ContainerUpdateRows group={group} selection={selection} updates={updates} />
+        <NewerRows group={group} selection={selection} />
       </ul>
-      {admin && (runnable.length > 0 || handable.length > 0) && (
+      {(runnable.length > 0 || handable.length > 0) && (
         <div className="update-group-foot">
           {runnable.length > 0 && (
             <>
@@ -373,7 +367,6 @@ export function PlaceCard({
   place,
   containers,
   viewerId,
-  admin,
   selection,
   onHandOver,
   handing,
@@ -381,7 +374,6 @@ export function PlaceCard({
   place: NeedsYouPlace;
   containers: readonly ContainerView[];
   viewerId: string;
-  admin: boolean;
   selection: Selection;
   onHandOver: HandOver;
   handing: boolean;
@@ -401,19 +393,19 @@ export function PlaceCard({
               incident={incident}
               host={host}
               container={containerOn(incident.containerName)}
-              admin={admin}
+
               onHandOver={onHandOver}
             />
           ))}
           {place.problems.map((task) => (
-            <FixRow key={task.id} task={task} host={host} viewerId={viewerId} admin={admin} />
+            <FixRow key={task.id} task={task} host={host} viewerId={viewerId} />
           ))}
         </ul>
       )}
       {place.updates !== null && (
         <HostUpdates
           group={place.updates}
-          admin={admin}
+
           selection={selection}
           onHandOver={onHandOver}
           handing={handing}

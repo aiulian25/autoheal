@@ -43,7 +43,7 @@ vi.mock("./pages/board-page.js", async (importOriginal) => {
 });
 
 const session: SessionView = {
-  user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };

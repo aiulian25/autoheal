@@ -51,11 +51,11 @@ const incident: IncidentDetailView = {
   usage: [],
 };
 
-const sessionFor = (role: "admin" | "viewer"): SessionView => ({
-  user: { id: "u1", username: role, role, mustChangePassword: false, totpEnabled: true },
+const session: SessionView = {
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
-});
+};
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 
@@ -96,9 +96,9 @@ const runbooks: RunbookView[] = [
 const started = { id: "replay-1" } as ReplayRunView;
 
 // The incident by its path, the session, and no hosts or containers: what the page needs, nothing more.
-function renderIncident(role: "admin" | "viewer", shown: IncidentDetailView = incident) {
+function renderIncident(shown: IncidentDetailView = incident) {
   const answers: Record<string, unknown> = {
-    [API_ROUTES.session]: sessionFor(role),
+    [API_ROUTES.session]: session,
     [apiPath(API_ROUTES.incident, { incidentId: incident.id })]: shown,
     [API_ROUTES.runbooks]: runbooks,
   };
@@ -107,7 +107,7 @@ function renderIncident(role: "admin" | "viewer", shown: IncidentDetailView = in
   );
   vi.stubGlobal("fetch", fetch);
   const queryClient = new QueryClient();
-  queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor(role));
+  queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter(
     [
       { path: PATHS.incident, element: <IncidentDetailPage /> },
@@ -130,7 +130,7 @@ describe("incident detail", () => {
   });
 
   it("shows log lines and the diagnosis as text, never as markup", async () => {
-    const { container } = renderIncident("viewer");
+    const { container } = renderIncident();
     expect(await screen.findByText(`GET /search?q=${HOSTILE}`)).toBeTruthy();
     expect(screen.getByText(`The model says: ${HOSTILE}`)).toBeTruthy();
     expect(container.querySelector("script")).toBeNull();
@@ -139,7 +139,7 @@ describe("incident detail", () => {
 
   it("shows how the model reasoned when asked, as text, and offers nothing where it did not think", async () => {
     const reasoning = `The logs show ${HOSTILE}`;
-    const { container } = renderIncident("viewer", { ...incident, reasoning });
+    const { container } = renderIncident({ ...incident, reasoning });
     const toggle = await screen.findByRole("button", { name: "See how the model reasoned" });
     expect(screen.queryByText(reasoning)).toBeNull();
     fireEvent.click(toggle);
@@ -150,7 +150,7 @@ describe("incident detail", () => {
     expect(container.querySelector("script")).toBeNull();
     cleanup();
 
-    renderIncident("viewer");
+    renderIncident();
     expect(await screen.findByRole("button", { name: "See the prompt and answer" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "See how the model reasoned" })).toBeNull();
   });
@@ -159,7 +159,7 @@ describe("incident detail", () => {
     const earlier = { ...incident, id: "e1", verdict: "restarted", detectedAt: Date.now() - 86_400_000 };
     const evidence =
       "Earlier incidents of this container on this host, newest first:\n- 2026-10-20 11:59 UTC, die: restart";
-    renderIncident("viewer", { ...incident, earlier: [earlier], evidence: [evidence] });
+    renderIncident({ ...incident, earlier: [earlier], evidence: [evidence] });
     const card = (await screen.findByRole("heading", { name: "Earlier incidents of this container" })).closest(
       "section",
     )!;
@@ -173,7 +173,7 @@ describe("incident detail", () => {
     expect(told?.textContent).toBe(evidence);
     cleanup();
 
-    renderIncident("viewer");
+    renderIncident();
     await screen.findByRole("button", { name: "See the prompt and answer" });
     expect(screen.queryByRole("heading", { name: "Earlier incidents of this container" })).toBeNull();
   });
@@ -195,14 +195,14 @@ describe("incident detail", () => {
       droppedPackets: null,
       processes: null,
     });
-    renderIncident("viewer", { ...incident, usage: [reading(1, 50), reading(2, 99)] });
+    renderIncident({ ...incident, usage: [reading(1, 50), reading(2, 99)] });
     const usage = (await screen.findByRole("heading", { name: "Its last half hour before Autoheal looked" })).closest(
       "section",
     )!;
     expect(within(usage).getByText("Memory")).toBeTruthy();
     cleanup();
 
-    renderIncident("viewer", { ...incident, usage: [reading(1, 50)] });
+    renderIncident({ ...incident, usage: [reading(1, 50)] });
     await screen.findByRole("button", { name: "See the prompt and answer" });
     expect(screen.queryByRole("heading", { name: "Its last half hour before Autoheal looked" })).toBeNull();
   });
@@ -212,7 +212,7 @@ describe("incident detail", () => {
       { name: "paperless-db", status: "Exited (0) 12 minutes ago", logs: "database system is shut down" },
       { name: "paperless-redis", status: "Up 3 hours", logs: null },
     ];
-    renderIncident("viewer", { ...incident, report: { ...incident.report!, composeProject: "paperless", neighbours } });
+    renderIncident({ ...incident, report: { ...incident.report!, composeProject: "paperless", neighbours } });
     fireEvent.click(await screen.findByRole("button", { name: "Read the whole report" }));
     expect(
       screen.getByRole("heading", { name: "The rest of its compose project, paperless, as Docker showed it" }),
@@ -222,13 +222,9 @@ describe("incident detail", () => {
     expect(screen.getByText("paperless-redis").closest("li")?.querySelector("pre")).toBeNull();
   });
 
-  it("offers the decision only to admins, and never a protected container", async () => {
-    renderIncident("viewer");
+  it("offers the decision, and never a protected container", async () => {
+    renderIncident();
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("paperless on HP");
-    expect(screen.queryByRole("button", { name: "Approve restart" })).toBeNull();
-    cleanup();
-
-    renderIncident("admin");
     expect(await screen.findByRole("button", { name: "Approve restart" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Restart a dependency instead" }));
     const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
@@ -237,7 +233,7 @@ describe("incident detail", () => {
 
   it("says what became of a person's restart that did not hold, while it waits for them again", async () => {
     const outcome = "Restarted paperless, but it stopped again (exit 1); escalating.";
-    renderIncident("viewer", {
+    renderIncident({
       ...incident,
       outcome,
       approvals: [{ id: "a1", choice: "restart", target: null, note: null, decidedBy: "admin", decidedAt: Date.now() }],
@@ -253,7 +249,7 @@ describe("incident detail", () => {
       ...incident.trace,
       { id: 2, kind: "repair_started", payload: { offered: ["recreate", "report"] }, createdAt: Date.now() },
     ];
-    renderIncident("viewer", { ...restarted, status: "approved", trace: looking });
+    renderIncident({ ...restarted, status: "approved", trace: looking });
     expect(await screen.findByText("Ollama is looking into it")).toBeTruthy();
     expect(
       screen.getByText("A restart did not hold. It may recreate it from its settings or write you a report."),
@@ -262,7 +258,7 @@ describe("incident detail", () => {
 
     const plan = { repair: "recreate", findings: "A stale pid file.", cause: "Killed mid-run.", jobId: "j1" };
     const steps = [`Remove /run/paperless.pid ${HOSTILE}`, "Start it again."];
-    const { container } = renderIncident("viewer", {
+    const { container } = renderIncident({
       ...restarted,
       trace: [
         ...looking,
@@ -286,7 +282,7 @@ describe("incident detail", () => {
   });
 
   it("replays this incident against a draft a person is still editing, and opens the replay", async () => {
-    const { fetch, router } = renderIncident("admin");
+    const { fetch, router } = renderIncident();
     fireEvent.click(await screen.findByRole("button", { name: "Replay against a draft" }));
     fireEvent.click(
       await screen.findByRole("button", { name: "Replay with Restart a crashed web app once, draft version 3" }),

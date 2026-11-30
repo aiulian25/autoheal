@@ -8,7 +8,7 @@ import { ComposePanel } from "./compose-panel.js";
 import { StackHead } from "./stack-head.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -226,7 +226,7 @@ describe("a stack's row", () => {
       byItself: { updateLock: null },
       ...overrides,
     }) as unknown as ContainerView;
-  const head = (members: ContainerView[]) => <StackHead hostId="h1" stack="wiki" members={members} canRestart admin />;
+  const head = (members: ContainerView[]) => <StackHead hostId="h1" stack="wiki" members={members} canRestart />;
 
   it("stops one that runs and starts one that does not", async () => {
     show(head([container({})]));
@@ -361,9 +361,7 @@ describe("a stack that differs from its files", () => {
     update: { available: false },
     byItself: { updateLock: null },
   } as unknown as ContainerView;
-  const head = (member = running, admin = true) => (
-    <StackHead hostId="h1" stack="wiki" members={[member]} canRestart admin={admin} />
-  );
+  const head = (member = running) => <StackHead hostId="h1" stack="wiki" members={[member]} canRestart />;
   const open = async () => fireEvent.click(await screen.findByRole("button", { name: BADGE }));
   const drifted = () => {
     const calls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
@@ -375,14 +373,6 @@ describe("a stack that differs from its files", () => {
     show(head());
     await waitFor(() => expect(drifted()).toBe(true));
     await screen.findByRole("button", { name: "Stop stack wiki" });
-    expect(screen.queryByRole("button", { name: BADGE })).toBeNull();
-  });
-
-  it("does not even ask for someone who cannot run the host", async () => {
-    drifts = [drift()];
-    show(head(running, false));
-    await screen.findByText("wiki");
-    expect(drifted()).toBe(false);
     expect(screen.queryByRole("button", { name: BADGE })).toBeNull();
   });
 

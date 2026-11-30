@@ -297,7 +297,7 @@ export const CONTAINERS_TEXT = {
   terminal: {
     title: (name: string) => `Shell in ${name}`,
     opening: "Opening…",
-    sessionShells: "This shell closes when your session ends or loses administrator access.",
+    sessionShells: "This shell closes when your session ends.",
     gap: "Some shell output is no longer available. Showing the retained output after the gap.",
     open: "Connected",
     close: "Close",

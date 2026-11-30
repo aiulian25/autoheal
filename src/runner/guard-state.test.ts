@@ -6,6 +6,7 @@ import { guardStateFixture } from "../../test/support/guard-state.js";
 import {
   DELIBERATE_STOP_WINDOW_SECONDS,
   HANDLE_COOLDOWN_SECONDS,
+  MAX_RESTARTS_PER_WINDOW,
   MILLISECONDS_PER_SECOND,
   RESTART_WINDOW_SECONDS,
 } from "../shared/constants.js";
@@ -131,6 +132,48 @@ describe("persistent runner safety state", () => {
       expect(f.volumes.size).toBe(1);
     },
   );
+  describe("a record a later version wrote, read by this one after a roll-back", () => {
+    const LABELS = { state: "autoheal.guard.state", record: "autoheal.guard.record" } as const;
+    const rewrite = (f: ReturnType<typeof guardStateFixture>, change: (record: Record<string, unknown>) => void) => {
+      const [volume] = [...f.volumes.values()];
+      const record = JSON.parse(volume!.Labels![LABELS.record]!) as Record<string, unknown>;
+      change(record);
+      volume!.Labels = { ...volume!.Labels, [LABELS.record]: JSON.stringify(record) };
+    };
+
+    it("reads fields it does not know past, keeping what it knows", async () => {
+      const f = await initialized();
+      f.guard.noteKill("stopped");
+      await f.guard.persisted();
+      rewrite(f, (record) => {
+        record.addedLater = { any: "thing" };
+        for (const entry of record.entries as Record<string, unknown>[]) entry.addedLater = true;
+      });
+      f.restart();
+
+      const restored = await f.reload();
+
+      expect(restored.claim("stopped")).toBe(false);
+    });
+
+    it("keeps the newest of more restarts than this version counts, so a spent budget stays spent", async () => {
+      const f = await initialized();
+      expect(f.guard.takeRestart("app")).toBe(true);
+      await f.guard.persisted();
+      const restarted = f.time.wall - 1;
+      rewrite(f, (record) => {
+        const [entry] = record.entries as { restarts: number[] }[];
+        entry!.restarts = [restarted - 3, restarted - 2, restarted - 1, restarted];
+      });
+      f.restart();
+
+      const state = await GuardState.open(f.store, f.timing);
+
+      expect(state.restartTimes.get("app")).toHaveLength(MAX_RESTARTS_PER_WINDOW);
+      expect(new RemedyGuard(new Set(), undefined, null, state).takeRestart("app")).toBe(false);
+    });
+  });
+
   it("fails closed on read/write failure and never silently resets the state", async () => {
     const f = await initialized();
     await expect(

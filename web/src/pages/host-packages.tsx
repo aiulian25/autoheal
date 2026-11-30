@@ -90,8 +90,8 @@ export function useHostPackageBusy(hostId: string, view: HostPackagesView | unde
 // Authority is separate from busy state: keep permitted controls visible, but disabled during work.
 const reachable = (view: HostPackagesView) => view.facts !== null && view.facts.unsupported === null;
 // A person may check, install, repair, clean or reboot wherever the host lets its packages be listed.
-export const mayChangePackages = (view: HostPackagesView, admin: boolean) =>
-  admin && reachable(view) && view.facts?.setting !== HOST_PACKAGES.off;
+export const mayChangePackages = (view: HostPackagesView) =>
+  reachable(view) && view.facts?.setting !== HOST_PACKAGES.off;
 
 /** The host says a reboot is needed, or names a package or a kernel that waits for one. */
 const rebootWaitingOf = (view: HostPackagesView) =>
@@ -117,7 +117,7 @@ function Lifecycle({ lifecycle }: { lifecycle: LifecycleView | null }) {
  * The reboot warning, where the host's page starts: what waits for a reboot, the reboot itself where the
  * host's .env allows it, and hiding the warning until the page is opened again.
  */
-export function RebootWarning({ hostId, hostLabel, admin }: { hostId: string; hostLabel: string; admin: boolean }) {
+export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel: string }) {
   const packages = useHostPackages(hostId);
   const run = useHostPackageJob(hostId);
   const asking = useAskInPlace();
@@ -149,7 +149,7 @@ export function RebootWarning({ hostId, hostLabel, admin }: { hostId: string; ho
         <ErrorNotice error={run.error} />
       </div>
       <div className="banner-actions">
-        {mayChangePackages(view, admin) && (
+        {mayChangePackages(view) && (
           <button type="button" disabled={busy} onClick={reboot}>
             {TEXT.hostPackages.rebootNow}
           </button>
@@ -241,11 +241,9 @@ export function UpdateActions({
  */
 export function HostPackages({
   hostId,
-  admin,
   actionsIn,
 }: {
   hostId: string;
-  admin: boolean;
   // Where the install button goes when a page keeps its buttons in a bar; without one it stays on the card's foot.
   actionsIn?: HTMLElement | null;
 }) {
@@ -280,7 +278,7 @@ export function HostPackages({
   };
   // Just asked for: the job the request answered with, until the list has it.
   const followedJob = view.recent.find((job) => job.id === followed) ?? (run.data?.id === followed ? run.data : null);
-  const canChange = mayChangePackages(view, admin);
+  const canChange = mayChangePackages(view);
   const selected = view.packages.map(({ name }) => name).filter((name) => !unticked.has(name));
   const selection: Selection | null =
     canChange && view.packages.length > 0

@@ -11,7 +11,6 @@ import {
   SESSION_TOKEN_BYTES,
   SESSION_TOUCH_INTERVAL_MILLISECONDS,
   USER_STATUS_ACTIVE,
-  type Role,
 } from "../../shared/constants.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { accessProblem } from "./access.js";
@@ -20,7 +19,6 @@ import { sessions, users } from "../database/schema.js";
 export interface SessionUser {
   id: string;
   username: string;
-  role: Role;
   mustChangePassword: boolean;
   totpEnabled: boolean;
 }
@@ -132,7 +130,6 @@ export class SessionStore {
       user: {
         id: row.user.id,
         username: row.user.username,
-        role: row.user.role,
         mustChangePassword: row.user.mustChangePassword,
         totpEnabled: row.user.totpEnabled,
       },

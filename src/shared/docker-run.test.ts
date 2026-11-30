@@ -21,6 +21,11 @@ describe("reading a docker run command", () => {
     ]);
   });
 
+  it("keeps a backslash between double quotes where the shell keeps it", () => {
+    expect(shellWords(String.raw`-e "WIN_PATH=C:\data\new"`)).toEqual(["-e", String.raw`WIN_PATH=C:\data\new`]);
+    expect(shellWords(String.raw`"say \"hi\" \\o/ \$HOME \`id\`"`)).toEqual([String.raw`say "hi" \o/ $HOME ` + "`id`"]);
+  });
+
   it("knows one when it sees one", () => {
     expect(DOCKER_RUN_COMMAND.test("sudo docker run nginx")).toBe(true);
     expect(DOCKER_RUN_COMMAND.test("docker container run nginx")).toBe(true);
@@ -56,6 +61,12 @@ describe("reading a docker run command", () => {
 
   it("writes a dollar so that Compose reads a dollar", () => {
     expect(converted("docker run -e PRICE='a$b' alpine").compose).toContain("- PRICE=a$$b\n");
+  });
+
+  it("keeps a password holding a quote and a dollar as typed, where Compose reads the .env", () => {
+    // bash passes DB_PASS=p$ss'word. Between double quotes in a .env, Compose would read $ss as a variable.
+    const { env } = converted(String.raw`docker run -e DB_PASS='p$ss'\''word' alpine`);
+    expect(env).toBe(String.raw`DB_PASS="p\$ss'word"` + "\n");
   });
 
   it("says what it did not carry over, rather than losing it quietly", () => {

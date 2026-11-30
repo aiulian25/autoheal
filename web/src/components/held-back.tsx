@@ -25,8 +25,8 @@ function adviceOf({ operation, target }: InterruptedOperationView): string {
   return replaced ? text.advice.replaced(target) : text.advice.other;
 }
 
-/** What holds a host's runner back, what to look at for each, and for an admin the way past it once they have. */
-export function HeldBack({ host, admin }: { host: HostView; admin: boolean }) {
+/** What holds a host's runner back, what to look at for each, and the way past it once they have. */
+export function HeldBack({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
   const clear = useMutation({
@@ -50,18 +50,16 @@ export function HeldBack({ host, admin }: { host: HostView; admin: boolean }) {
           </li>
         ))}
       </ul>
-      {admin && (
-        <p className="row">
-          <button
-            type="button"
-            className="danger"
-            disabled={clear.isPending}
-            onClick={() => asking.confirm(text.confirm, () => clear.mutate())}
-          >
-            {text.clear}
-          </button>
-        </p>
-      )}
+      <p className="row">
+        <button
+          type="button"
+          className="danger"
+          disabled={clear.isPending}
+          onClick={() => asking.confirm(text.confirm, () => clear.mutate())}
+        >
+          {text.clear}
+        </button>
+      </p>
       {asking.question}
       <ErrorNotice error={clear.error} />
     </div>

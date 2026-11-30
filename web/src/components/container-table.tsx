@@ -9,10 +9,11 @@ import type { WorkingJob } from "../container-motion.js";
 import { type ContainerShow, CONTAINER_SHOW, TEXT, CONTAINER_SHOWS } from "../constants.js";
 import type { ReactNode } from "react";
 
-// Container, state, image, ports, CPU, RAM and the two choices, and an admin's ticks and actions: an opened row's stats
+// Container, state, image, ports, CPU, RAM and the two choices, then the ticks and actions: an opened row's stats
 // span them all.
-export const COLUMN_COUNT = 9;
-export const ADMIN_COLUMN_COUNT = COLUMN_COUNT + 2;
+const DATA_COLUMN_COUNT = 9;
+const TICK_AND_ACTION_COLUMNS = 2;
+export const COLUMN_COUNT = DATA_COLUMN_COUNT + TICK_AND_ACTION_COLUMNS;
 const byName = (first: ContainerView, second: ContainerView) => first.name.localeCompare(second.name);
 // --- the host's containers, each with what it does when it fails and when a new image is out --------
 interface Group {

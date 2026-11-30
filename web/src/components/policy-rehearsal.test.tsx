@@ -40,7 +40,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-function show(admin = true, expanded = true) {
+function show(expanded = true) {
   let current: HostControlView["restartDefault"] = "ask";
   const context = (): PolicyRehearsalContext => ({
     hostId: HOST_ID,
@@ -104,7 +104,7 @@ function show(admin = true, expanded = true) {
   });
   vi.stubGlobal("fetch", fetch);
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const router = createMemoryRouter([{ path: "/replays", element: <PolicyRehearsal admin={admin} /> }], {
+  const router = createMemoryRouter([{ path: "/replays", element: <PolicyRehearsal /> }], {
     initialEntries: [expanded ? `/replays?hostId=${HOST_ID}#policy-rehearsal` : "/replays"],
   });
   render(
@@ -121,7 +121,7 @@ function show(admin = true, expanded = true) {
 }
 
 it("is lazy and keeps deterministic policy rehearsal separate from model replay", async () => {
-  const { fetch } = show(true, false);
+  const { fetch } = show(false);
   expect(fetch).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Rehearse recovery policy"));
   expect(await screen.findByRole("button", { name: "Run policy rehearsal" })).toBeTruthy();
@@ -185,7 +185,7 @@ it("keeps a person's choices when its data is fetched again, and fills the form 
     }),
   );
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const router = createMemoryRouter([{ path: "/replays", element: <PolicyRehearsal admin /> }], {
+  const router = createMemoryRouter([{ path: "/replays", element: <PolicyRehearsal /> }], {
     initialEntries: [`/replays?hostId=${HOST_ID}#policy-rehearsal`],
   });
   render(
@@ -224,10 +224,4 @@ it("refuses applying a stale review when the live host default changed", async (
     "This host's default changed after rehearsal. Refresh and rehearse the current policy before applying.",
   );
   expect(fetch.mock.calls.some(([, options]) => options.method === "PUT")).toBe(false);
-});
-it("does not offer viewers a runnable or applicable policy change", async () => {
-  show(false);
-  const button = await screen.findByRole("button", { name: "Run policy rehearsal" });
-  expect(button.hasAttribute("disabled")).toBe(true);
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Apply reviewed host default" })).toBeNull());
 });

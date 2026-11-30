@@ -3,7 +3,6 @@ import { z } from "zod";
 import { API_ERRORS, API_ROUTES } from "../../shared/api.js";
 import { DomainError } from "../domain-error.js";
 import {
-  ACCESS_ADMIN,
   HOST_LABEL_PATTERN,
   HTTP_STATUS,
   ROOT_COMMANDS,
@@ -18,8 +17,6 @@ import { actorOf } from "../http/request-context.js";
 import type { EmbeddedRunners } from "./embedded-runners.js";
 import type { SshHostsService } from "./ssh-hosts-service.js";
 import type { SshKeysService } from "./ssh-keys-service.js";
-
-const adminOnly = { config: { access: ACCESS_ADMIN } } as const;
 
 const keyName = z.string().trim().min(1).max(SSH_KEY.nameCharacters);
 const addKeyBody = z.object({
@@ -59,28 +56,28 @@ export function registerSshRoutes(
   sshHosts: SshHostsService,
   embeddedRunners: EmbeddedRunners,
 ) {
-  app.get(API_ROUTES.sshKeys, adminOnly, async () => keys.list());
+  app.get(API_ROUTES.sshKeys, async () => keys.list());
 
-  app.post(API_ROUTES.sshKeys, adminOnly, async (request) => {
+  app.post(API_ROUTES.sshKeys, async (request) => {
     const { name, privateKey, passphrase } = parseBody(addKeyBody, request.body);
     return keys.add(actorOf(request), name, privateKey, passphrase || null);
   });
 
-  app.post(API_ROUTES.sshKeysMake, adminOnly, async (request) => {
+  app.post(API_ROUTES.sshKeysMake, async (request) => {
     const { name, passphrase } = parseBody(makeKeyBody, request.body);
     return keys.make(actorOf(request), name, passphrase || null);
   });
 
-  app.delete(API_ROUTES.sshKey, adminOnly, async (request, reply) => {
+  app.delete(API_ROUTES.sshKey, async (request, reply) => {
     keys.remove(actorOf(request), parseBody(keyParameters, request.params).keyId);
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.post(API_ROUTES.sshHosts, adminOnly, async (request) =>
+  app.post(API_ROUTES.sshHosts, async (request) =>
     sshHosts.add(actorOf(request), parseBody(addHostBody, request.body)),
   );
 
-  app.post(API_ROUTES.sshHostSwitch, adminOnly, async (request) =>
+  app.post(API_ROUTES.sshHostSwitch, async (request) =>
     sshHosts.switchToSsh(
       actorOf(request),
       parseBody(hostParameters, request.params).hostId,
@@ -88,16 +85,16 @@ export function registerSshRoutes(
     ),
   );
 
-  app.post(API_ROUTES.sshHostConfirm, adminOnly, async (request) =>
+  app.post(API_ROUTES.sshHostConfirm, async (request) =>
     sshHosts.confirm(actorOf(request), parseBody(pendingParameters, request.params).pendingId),
   );
 
-  app.get(API_ROUTES.sshHost, adminOnly, async (request) => {
+  app.get(API_ROUTES.sshHost, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return sshHosts.detailsOf(hostId, embeddedRunners.offeredHostKeyOf(hostId));
   });
 
-  app.post(API_ROUTES.sshHostTrustHostKey, adminOnly, async (request) =>
+  app.post(API_ROUTES.sshHostTrustHostKey, async (request) =>
     sshHosts.trustHostKey(
       actorOf(request),
       parseBody(hostParameters, request.params).hostId,
@@ -105,7 +102,7 @@ export function registerSshRoutes(
     ),
   );
 
-  app.put(API_ROUTES.sshHostConnection, adminOnly, async (request) =>
+  app.put(API_ROUTES.sshHostConnection, async (request) =>
     sshHosts.changeConnection(
       actorOf(request),
       parseBody(hostParameters, request.params).hostId,
@@ -114,7 +111,7 @@ export function registerSshRoutes(
   );
 
   // Checked as root on the host before it is kept: a password that works neither way is refused.
-  app.put(API_ROUTES.sshHostRoot, adminOnly, async (request) => {
+  app.put(API_ROUTES.sshHostRoot, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { password } = parseBody(rootBody, request.body);
     const method = await embeddedRunners.rootMethodOf(hostId, password);
@@ -125,17 +122,17 @@ export function registerSshRoutes(
     return sshHosts.detailsOf(hostId, embeddedRunners.offeredHostKeyOf(hostId));
   });
 
-  app.delete(API_ROUTES.sshHostRoot, adminOnly, async (request, reply) => {
+  app.delete(API_ROUTES.sshHostRoot, async (request, reply) => {
     sshHosts.removeRootPassword(actorOf(request), parseBody(hostParameters, request.params).hostId);
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
   // Clearing what holds the host's runner back, once a person has looked: nothing is undone or run again.
-  app.delete(API_ROUTES.sshHostInterrupted, adminOnly, async (request) =>
+  app.delete(API_ROUTES.sshHostInterrupted, async (request) =>
     embeddedRunners.clearInterrupted(actorOf(request), parseBody(hostParameters, request.params).hostId),
   );
 
-  app.put(API_ROUTES.sshHostSettings, adminOnly, async (request) =>
+  app.put(API_ROUTES.sshHostSettings, async (request) =>
     sshHosts.updateSettings(
       actorOf(request),
       parseBody(hostParameters, request.params).hostId,

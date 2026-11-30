@@ -49,7 +49,7 @@ function Standing({ standing, hosts }: { standing: MemberStanding; hosts: readon
  * now, and what would be left. An operational guard over what Autoheal can see, not a claim about a cluster's own
  * view of itself.
  */
-export function AvailabilityGroups({ admin }: { admin: boolean }) {
+export function AvailabilityGroups() {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
   const groups = useQuery(availabilityGroupsQuery);
@@ -113,18 +113,16 @@ export function AvailabilityGroups({ admin }: { admin: boolean }) {
               {group.remainingDomains !== group.availableDomains &&
                 `${TEXT.separator}${text.afterWhatIsUnderWay(group.remainingDomains)}`}
             </span>
-            {admin && (
-              <button
-                className="quiet danger"
-                type="button"
-                aria-label={text.removeFor(group.name)}
-                onClick={() => {
-                  asking.confirm(text.removeConfirm(group.name), () => remove.mutate(group.id));
-                }}
-              >
-                {text.remove}
-              </button>
-            )}
+            <button
+              className="quiet danger"
+              type="button"
+              aria-label={text.removeFor(group.name)}
+              onClick={() => {
+                asking.confirm(text.removeConfirm(group.name), () => remove.mutate(group.id));
+              }}
+            >
+              {text.remove}
+            </button>
           </div>
           {group.standings.map((standing) => (
             <Standing key={`${standing.hostId}/${standing.containerName}`} standing={standing} hosts={fleet} />
@@ -133,53 +131,47 @@ export function AvailabilityGroups({ admin }: { admin: boolean }) {
       ))}
       {asking.question}
       <ErrorNotice error={add.error ?? remove.error} />
-      {admin && (
-        <form className="step-form" onSubmit={submit} aria-label={text.add}>
-          <h4>{text.add}</h4>
-          <label>
-            {text.name}
-            <input name="name" required maxLength={AVAILABILITY_GROUPS.nameLength} />
-          </label>
-          <fieldset>
-            <legend>{text.replicas}</legend>
-            <p className="small muted">{text.replicasNote}</p>
-            {replicas.map((container) => (
-              <label key={keyOf(container)}>
-                <input
-                  type="checkbox"
-                  checked={picked.has(keyOf(container))}
-                  onChange={() => toggle(keyOf(container))}
-                />{" "}
-                {container.name} {text.onHost(container.hostLabel)}
-              </label>
-            ))}
-          </fieldset>
-          {[...picked].map((key) => (
-            <label key={key}>
-              {text.domainFor(key.split("/")[1] ?? "", labelOf(fleet, key.split("/")[0] ?? ""))}
-              <input name={`domain-${key}`} maxLength={AVAILABILITY_GROUPS.domainLength} />
+      <form className="step-form" onSubmit={submit} aria-label={text.add}>
+        <h4>{text.add}</h4>
+        <label>
+          {text.name}
+          <input name="name" required maxLength={AVAILABILITY_GROUPS.nameLength} />
+        </label>
+        <fieldset>
+          <legend>{text.replicas}</legend>
+          <p className="small muted">{text.replicasNote}</p>
+          {replicas.map((container) => (
+            <label key={keyOf(container)}>
+              <input type="checkbox" checked={picked.has(keyOf(container))} onChange={() => toggle(keyOf(container))} />{" "}
+              {container.name} {text.onHost(container.hostLabel)}
             </label>
           ))}
-          <label>
-            {text.minimum}
-            <input name="minimumAvailable" type="number" min={1} defaultValue={1} required />
+        </fieldset>
+        {[...picked].map((key) => (
+          <label key={key}>
+            {text.domainFor(key.split("/")[1] ?? "", labelOf(fleet, key.split("/")[0] ?? ""))}
+            <input name={`domain-${key}`} maxLength={AVAILABILITY_GROUPS.domainLength} />
           </label>
-          <label>
-            {text.freshness}
-            <input
-              name="evidenceFreshSeconds"
-              type="number"
-              min={AVAILABILITY_GROUPS.freshSeconds.minimum}
-              max={AVAILABILITY_GROUPS.freshSeconds.maximum}
-              defaultValue={AVAILABILITY_GROUPS.freshSeconds.usual}
-              required
-            />
-          </label>
-          <button type="submit" disabled={add.isPending || picked.size === 0}>
-            {text.add}
-          </button>
-        </form>
-      )}
+        ))}
+        <label>
+          {text.minimum}
+          <input name="minimumAvailable" type="number" min={1} defaultValue={1} required />
+        </label>
+        <label>
+          {text.freshness}
+          <input
+            name="evidenceFreshSeconds"
+            type="number"
+            min={AVAILABILITY_GROUPS.freshSeconds.minimum}
+            max={AVAILABILITY_GROUPS.freshSeconds.maximum}
+            defaultValue={AVAILABILITY_GROUPS.freshSeconds.usual}
+            required
+          />
+        </label>
+        <button type="submit" disabled={add.isPending || picked.size === 0}>
+          {text.add}
+        </button>
+      </form>
     </details>
   );
 }

@@ -16,12 +16,12 @@ import { MILLISECONDS_PER_DAY } from "../../../src/shared/constants.js";
 import { MILLISECONDS_PER_HOUR, PATHS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { SettingsPage } from "../pages/settings-page.js";
 
-// The settings page in tests: what the dashboard answers for an admin or a viewer, and showing the page.
-export const sessionFor = (role: "admin" | "viewer"): SessionView => ({
-  user: { id: "u1", username: role, role, mustChangePassword: false, totpEnabled: true },
+// The settings page in tests: what the dashboard answers its owner, and showing the page.
+export const session: SessionView = {
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
-});
+};
 
 // As the test instance had it: npm reaches the dashboard through Docker's port relay, not yet trusted.
 export const RELAY = "172.19.0.1";
@@ -43,10 +43,6 @@ export const settings: SettingsView = {
   backupPassphrase: "operator",
   runnerAddress: "https://autoheal.example:9443",
 };
-
-// What a viewer is told: all but the proxies, which only an admin is.
-const { trustedProxies: _adminOnly, ...viewerSettings } = settings;
-export { viewerSettings };
 
 export const fromEnvironment = { url: "http://192.168.10.178:30271", model: "qwen3:30b-a3b", contextTokens: 16384 };
 export const ollamaSettings = (overrides: Partial<OllamaSettingsView> = {}): OllamaSettingsView => ({
@@ -99,10 +95,10 @@ export const selfUpdate: SelfUpdateView = {
 };
 
 // GET answers by path, other methods by "METHOD path".
-export function serve(role: "admin" | "viewer", extra: Record<string, unknown> = {}) {
+export function serve(extra: Record<string, unknown> = {}) {
   const answers: Record<string, unknown> = {
-    [API_ROUTES.session]: sessionFor(role),
-    [API_ROUTES.settings]: role === "admin" ? settings : viewerSettings,
+    [API_ROUTES.session]: session,
+    [API_ROUTES.settings]: settings,
     [API_ROUTES.integrations]: INTEGRATIONS,
     [API_ROUTES.ollamaSettings]: ollamaSettings(),
     [API_ROUTES.ollamaServers]: { extras: [], reviewServerId: null, defaultName: null },
@@ -148,9 +144,9 @@ export function serve(role: "admin" | "viewer", extra: Record<string, unknown> =
 }
 
 // The page opened at one of its sections, as `#backups` names it; Connections without one.
-export function renderSettings(role: "admin" | "viewer", section = "") {
+export function renderSettings(section = "") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor(role));
+  queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter([{ path: PATHS.settings, element: <SettingsPage /> }], {
     initialEntries: [PATHS.settings + section],
   });

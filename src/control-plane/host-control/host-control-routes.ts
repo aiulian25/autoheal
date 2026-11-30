@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   IGNORE_EVERY_VERSION,
   IMAGE_TAG_PATTERN,
   HOST_RESTART_CHOICES,
@@ -55,24 +54,24 @@ export function registerHostControlRoutes(app: FastifyInstance, hostControl: Hos
     hostControl.view(parseBody(hostParameters, request.params).hostId),
   );
 
-  app.put(API_ROUTES.hostControl, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.put(API_ROUTES.hostControl, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return hostControl.save(actorOf(request), hostId, parseBody(hostControlBody, request.body));
   });
 
-  app.put(API_ROUTES.containerControls, { config: { access: ACCESS_ADMIN } }, async (request, reply) => {
+  app.put(API_ROUTES.containerControls, async (request, reply) => {
     const { hostId } = parseBody(hostParameters, request.params);
     hostControl.setContainers(actorOf(request), hostId, parseBody(containerControlBody, request.body));
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.put(API_ROUTES.hostIgnoredVersions, { config: { access: ACCESS_ADMIN } }, async (request, reply) => {
+  app.put(API_ROUTES.hostIgnoredVersions, async (request, reply) => {
     const { hostId } = parseBody(hostParameters, request.params);
     hostControl.ignoreVersions(actorOf(request), hostId, parseBody(ignoredVersionsBody, request.body).changes);
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.post(API_ROUTES.restartsReset, { config: { access: ACCESS_ADMIN } }, async (request, reply) => {
+  app.post(API_ROUTES.restartsReset, async (request, reply) => {
     const { hostId, containerName } = parseBody(containerParameters, request.params);
     hostControl.resetRestarts(actorOf(request), hostId, containerName);
     return reply.code(HTTP_STATUS.noContent).send();

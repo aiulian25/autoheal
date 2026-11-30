@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TEST_BACKUP_PASSPHRASE,
   startTestControlPlane,
@@ -13,8 +13,14 @@ import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type BackupView } from "../../shared/api.js";
 import { BACKUP_RETENTION_COUNT } from "../../shared/constants.js";
 import { auditEvents } from "../database/schema.js";
-import { decryptBackup } from "./backup-crypto.js";
+import { decryptBackup, encryptBackup } from "./backup-crypto.js";
 import { backupIfDue } from "./backup-scheduler.js";
+
+// The helpers that take a whole file into memory, watched: a database backup must never go through them.
+vi.mock("./backup-crypto.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./backup-crypto.js")>();
+  return { ...actual, encryptBackup: vi.fn(actual.encryptBackup), decryptBackup: vi.fn(actual.decryptBackup) };
+});
 
 describe("backups", () => {
   let controlPlane: TestControlPlane;
@@ -52,6 +58,17 @@ describe("backups", () => {
       expect(count(copy), table).toBe(count(live) - (table === "audit_events" ? 1 : 0));
     }
     copy.close();
+  });
+
+  it("never holds a backup whole in memory, making it or preparing its restore", async () => {
+    vi.mocked(encryptBackup).mockClear();
+    vi.mocked(decryptBackup).mockClear();
+    const backup = await backups().create("manual", null);
+    const actor = { userId: "admin", username: "admin", ip: "127.0.0.1", requestId: "r" };
+    await controlPlane.services.restoreService.prepareStored(actor, backup.fileName);
+
+    expect(encryptBackup).not.toHaveBeenCalled();
+    expect(decryptBackup).not.toHaveBeenCalled();
   });
 
   it("cannot be read with the wrong passphrase", async () => {

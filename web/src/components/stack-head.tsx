@@ -78,7 +78,6 @@ export function StackHead({
   stack,
   members,
   canRestart,
-  admin = false,
   overSsh = false,
   tick,
 }: {
@@ -86,8 +85,7 @@ export function StackHead({
   stack: string;
   members: readonly ContainerView[];
   canRestart: boolean;
-  // Stop, start, update, remove and the Compose file: an admin's, and read only where the host keeps one to itself.
-  admin?: boolean;
+  // Stop, start, update, remove and the Compose file: read only where the host keeps one to itself.
   overSsh?: boolean;
   tick?: { ticked: boolean; onChange: () => void };
 }) {
@@ -119,13 +117,12 @@ export function StackHead({
   const drifts = useQuery({
     queryKey: stackDriftKey(hostId),
     queryFn: () => api<StackDriftView[]>("GET", apiPath(API_ROUTES.stackDrift, { hostId })),
-    enabled: admin,
     refetchInterval: DRIFT_REFRESH_MILLISECONDS,
   });
   const drift = drifts.data?.find(({ project }) => project === stack);
   // A member Docker keeps starting again counts: stopping the stack is the way out of its loop.
   const stoppable = members.some(isStoppable);
-  const canChange = admin && !keptByHost;
+  const canChange = !keptByHost;
   const job = stackJob.job;
   const toggle = (next: Panel) => setPanel(panel === next ? null : next);
   const panelButton = (next: Panel, label: string, aria: string, danger = false) => (
@@ -163,28 +160,24 @@ export function StackHead({
             onClose={() => setBackingUp(null)}
           />
         )}
-        {admin && (
-          <button
-            type="button"
-            className="quiet stack-restart"
-            aria-label={TEXT.containerBackup.backUpStackLabel(stack)}
-            disabled={busy}
-            onClick={() => setBackingUp(BACKUP_DIALOG.backUp)}
-          >
-            {TEXT.containerBackup.backUpStack}
-          </button>
-        )}
-        {admin && (
-          <button
-            type="button"
-            className="quiet stack-restart"
-            aria-label={TEXT.containerBackup.restoreStackLabel(stack)}
-            disabled={busy}
-            onClick={() => setBackingUp(BACKUP_DIALOG.restore)}
-          >
-            {TEXT.containerBackup.restoreStack}
-          </button>
-        )}
+        <button
+          type="button"
+          className="quiet stack-restart"
+          aria-label={TEXT.containerBackup.backUpStackLabel(stack)}
+          disabled={busy}
+          onClick={() => setBackingUp(BACKUP_DIALOG.backUp)}
+        >
+          {TEXT.containerBackup.backUpStack}
+        </button>
+        <button
+          type="button"
+          className="quiet stack-restart"
+          aria-label={TEXT.containerBackup.restoreStackLabel(stack)}
+          disabled={busy}
+          onClick={() => setBackingUp(BACKUP_DIALOG.restore)}
+        >
+          {TEXT.containerBackup.restoreStack}
+        </button>
         {canRestart && (
           <button
             type="button"
@@ -219,8 +212,8 @@ export function StackHead({
             </button>
           ))}
         {canChange && panelButton(PANEL.update, stackText.actions.update, stackText.labels.update(stack))}
-        {admin && panelButton(PANEL.logs, stackText.actions.logs, stackText.labels.logs(stack))}
-        {admin && panelButton(PANEL.compose, stackText.actions.compose, stackText.labels.compose(stack))}
+        {panelButton(PANEL.logs, stackText.actions.logs, stackText.labels.logs(stack))}
+        {panelButton(PANEL.compose, stackText.actions.compose, stackText.labels.compose(stack))}
         {drift !== undefined && panelButton(PANEL.drift, stackText.drift.badge, stackText.drift.badgeLabel(stack))}
         {canChange && panelButton(PANEL.remove, stackText.actions.remove, stackText.labels.remove(stack), true)}
         {restart.data?.stack === stack && <RestartLine restart={restart.data} members={members} />}

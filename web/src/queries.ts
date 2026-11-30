@@ -219,7 +219,7 @@ export const hostUpdatesQuery = {
   queryFn: () => api<HostUpdateSettingsView>("GET", API_ROUTES.hostUpdateSettings),
 } as const;
 
-// The database's backups, newest first; admins only.
+// The database's backups, newest first.
 export const backupsQuery = {
   queryKey: ["backups"],
   queryFn: () => api<BackupView[]>("GET", API_ROUTES.backups),

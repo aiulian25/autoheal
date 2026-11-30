@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ERRORS, API_ROUTES, hasUpdate, type WidgetView } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   ACCESS_PUBLIC,
   BEARER_PREFIX,
   CONTAINER_STATE_RUNNING,
@@ -71,14 +70,14 @@ function widgetView(services: ControlPlaneServices): WidgetView {
 export function registerWidgetRoutes(app: FastifyInstance, services: ControlPlaneServices) {
   const keys = services.widgetKeysService;
 
-  app.get(API_ROUTES.widgetKeys, { config: { access: ACCESS_ADMIN } }, async () => keys.list());
+  app.get(API_ROUTES.widgetKeys, async () => keys.list());
 
-  app.post(API_ROUTES.widgetKeys, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.widgetKeys, async (request) => {
     const { name, scope } = parseBody(createBody, request.body);
     return keys.create(actorOf(request), name, scope);
   });
 
-  app.delete(API_ROUTES.widgetKey, { config: { access: ACCESS_ADMIN } }, async (request, reply) => {
+  app.delete(API_ROUTES.widgetKey, async (request, reply) => {
     keys.revoke(actorOf(request), parseBody(keyParameters, request.params).keyId);
     return reply.code(HTTP_STATUS.noContent).send();
   });

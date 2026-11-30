@@ -1,6 +1,6 @@
 import { OperationImpactReview } from "./dependency-map.js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   API_ROUTES,
   JOB_QUERY,
@@ -123,27 +123,20 @@ export function ContainerActions({
   container,
   taskId,
   parked,
-  canAct,
   tools,
 }: {
   container: ContainerView;
   taskId?: string;
   // An update left the old container aside: it can be put back.
   parked: boolean;
-  canAct: boolean;
   // Under its row: every action with its icon, and what else opens there, its logs being a tab of their own.
   tools?: ReactNode;
 }) {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
   const inPanel = tools !== undefined;
-  const listed = inPanel ? panelActionsFor(container, parked) : actionsFor(container, parked);
-  // Autoheal is one person's: its owner acts, and nobody else signs in.
-  const actions = canAct ? listed : [];
+  const actions = inPanel ? panelActionsFor(container, parked) : actionsFor(container, parked);
   const [reviewing, setReviewing] = useState<typeof JOB_ACTION.update | typeof JOB_ACTION.rollBack | null>(null);
-  useEffect(() => {
-    if (reviewing && !canAct) setReviewing(null);
-  }, [reviewing, canAct]);
   const jobs = useQuery({
     ...jobsQuery(container.hostId, container.name),
     refetchInterval: (query) => (query.state.data?.some(isWaiting) ? JOB_REFRESH_MILLISECONDS : false),
@@ -220,7 +213,7 @@ export function ContainerActions({
           )}
         </div>
       )}
-      {canAct && container.handsOff !== null && (
+      {container.handsOff !== null && (
         <span className="muted small">{TEXT.actions.handsOff[container.handsOff](container.hostLabel)}</span>
       )}
       {latest !== undefined && <LatestJob job={latest} />}

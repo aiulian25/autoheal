@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ERRORS, API_ROUTES, type IntegrationTestView } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   HTTP_STATUS,
   INTEGRATION_KIND,
   INTEGRATION_KINDS,
@@ -20,7 +19,6 @@ import { actorOf } from "../http/request-context.js";
 import type { ControlPlaneServices } from "../services.js";
 import type { IntegrationRequest } from "./integrations-service.js";
 
-const adminOnly = { config: { access: ACCESS_ADMIN } } as const;
 const kindParameters = z.object({ kind: z.enum(INTEGRATION_KINDS) });
 const notificationParameters = z.object({ kind: z.enum(NOTIFICATION_KINDS) });
 // http is accepted, as in the .env: the dashboard says what it exposes.
@@ -52,18 +50,18 @@ export function registerIntegrationsRoutes(app: FastifyInstance, services: Contr
       ),
   );
 
-  app.put(API_ROUTES.integration, adminOnly, async (request, reply) => {
+  app.put(API_ROUTES.integration, async (request, reply) => {
     const { kind } = parseBody(kindParameters, request.params);
     integrationsService.save(actorOf(request), kind, parseBody(BODIES[kind], request.body));
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.delete(API_ROUTES.integration, adminOnly, async (request, reply) => {
+  app.delete(API_ROUTES.integration, async (request, reply) => {
     integrationsService.remove(actorOf(request), parseBody(kindParameters, request.params).kind);
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.post(API_ROUTES.integrationTest, adminOnly, async (request): Promise<IntegrationTestView> => {
+  app.post(API_ROUTES.integrationTest, async (request): Promise<IntegrationTestView> => {
     const { kind } = parseBody(notificationParameters, request.params);
     if (!integrationsService.isSet(kind)) {
       throw new DomainError(API_ERRORS.integrationNotSet);

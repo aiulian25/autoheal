@@ -269,6 +269,7 @@ export const SETTINGS_TEXT = {
       hours: (from: string, to: string) => `${from} to ${to}`,
       securityOnTheirOwn: "security fixes on their own",
       securityWaits: "security fixes wait",
+      sameTimes: "From and To must be different times: a window that ends when it starts never opens.",
     },
     always: {
       title: "Always running",

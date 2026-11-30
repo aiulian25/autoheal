@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
-import { ACCESS_ADMIN } from "../../shared/constants.js";
 import { parseBody } from "../http/errors.js";
 import { actorOf } from "../http/request-context.js";
 import { hostUpdateSettingsSchema, type HostPackagesService } from "./host-packages-service.js";
@@ -15,7 +14,7 @@ export function registerHostPackagesRoutes(app: FastifyInstance, hostPackages: H
 
   app.get(API_ROUTES.hostUpdateSettings, async () => hostPackages.settings());
 
-  app.put(API_ROUTES.hostUpdateSettings, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.put(API_ROUTES.hostUpdateSettings, async (request) =>
     hostPackages.saveSettings(actorOf(request), parseBody(hostUpdateSettingsSchema, request.body)),
   );
 }

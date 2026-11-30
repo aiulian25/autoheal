@@ -128,7 +128,7 @@ it("shows sample evidence and auditable feedback without offering an automatic a
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <AnomalyExplanation hostId="lab" admin />
+      <AnomalyExplanation hostId="lab" />
     </QueryClientProvider>,
   );
   expect(await screen.findByText(/1440 samples/)).toBeTruthy();
@@ -138,18 +138,4 @@ it("shows sample evidence and auditable feedback without offering an automatic a
   const posts = fetch.mock.calls.filter(([, options]) => options.method === "POST");
   expect(posts).toHaveLength(1);
   expect(JSON.parse(posts[0]![1].body as string)).toEqual({ assessment: "false_positive", observedAt: now });
-});
-it("keeps observational evidence readable to viewers without feedback controls", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response(JSON.stringify([view]), { status: 200 })),
-  );
-  client = new QueryClient();
-  render(
-    <QueryClientProvider client={client}>
-      <AnomalyExplanation hostId="lab" admin={false} />
-    </QueryClientProvider>,
-  );
-  await screen.findByText(/1440 samples/);
-  expect(screen.queryByRole("button")).toBeNull();
 });

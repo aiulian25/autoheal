@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES, CONTAINER_QUERY } from "../../shared/api.js";
-import { ACCESS_ADMIN, HOST_CHANGE_LIST, REPORT_LIMITS, SEARCH_TEXT_LIMIT } from "../../shared/constants.js";
+import { HOST_CHANGE_LIST, REPORT_LIMITS, SEARCH_TEXT_LIMIT } from "../../shared/constants.js";
 import { parseBody } from "../http/errors.js";
 import type { ControlPlaneServices } from "../services.js";
 
@@ -76,13 +76,12 @@ export function registerInventoryRoutes(app: FastifyInstance, services: ControlP
   app.get(API_ROUTES.homeAssistant, async () => inventoryService.homeAssistant());
 
   // A home's configuration, and what the model says of it, are for admins.
-  const adminOnly = { config: { access: ACCESS_ADMIN } } as const;
-  app.get(API_ROUTES.homeReview, adminOnly, async () => services.homeReview.view());
-  app.post(API_ROUTES.homeReviewRescan, adminOnly, async () => services.homeReview.rescan());
-  app.post(API_ROUTES.homeReviewFix, adminOnly, async (request) => ({
+  app.get(API_ROUTES.homeReview, async () => services.homeReview.view());
+  app.post(API_ROUTES.homeReviewRescan, async () => services.homeReview.rescan());
+  app.post(API_ROUTES.homeReviewFix, async (request) => ({
     started: await services.homeReview.suggestFix(parseBody(homeReviewFixBody, request.body).id),
   }));
-  app.post(API_ROUTES.homeReviewRoom, adminOnly, async (request) => ({
+  app.post(API_ROUTES.homeReviewRoom, async (request) => ({
     started: services.homeReview.suggestForRoom(parseBody(homeReviewRoomBody, request.body).areaId),
   }));
 

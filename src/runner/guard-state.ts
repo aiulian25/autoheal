@@ -24,28 +24,26 @@ const MAX_BYTES = 1024 * 1024;
 // something keeps refusing, and recovery stops while a restart can still read them.
 const MAX_RETAINED_RECORDS = 32;
 const timestamp = z.number().finite().nonnegative();
-const schema = z
-  .object({
-    version: z.literal(1),
-    revision: z.number().int().nonnegative().safe(),
-    bootId: z.string().min(1).max(64),
-    savedAt: timestamp,
-    uptime: timestamp,
-    uncertainAt: timestamp.nullable(),
-    entries: z
-      .array(
-        z
-          .object({
-            name: z.string().min(1).max(256),
-            killed: timestamp.nullable(),
-            handled: timestamp.nullable(),
-            restarts: z.array(timestamp).max(MAX_RESTARTS_PER_WINDOW),
-          })
-          .strict(),
-      )
-      .max(MAX_ENTRIES),
-  })
-  .strict();
+// What a later version adds to a record of this version is read past, and a longer list of restarts keeps its newest
+// (a budget spent stays spent): rolled back to this version, a runner still starts. Another version is refused.
+const schema = z.object({
+  version: z.literal(1),
+  revision: z.number().int().nonnegative().safe(),
+  bootId: z.string().min(1).max(64),
+  savedAt: timestamp,
+  uptime: timestamp,
+  uncertainAt: timestamp.nullable(),
+  entries: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(256),
+        killed: timestamp.nullable(),
+        handled: timestamp.nullable(),
+        restarts: z.array(timestamp).transform((times) => times.slice(-MAX_RESTARTS_PER_WINDOW)),
+      }),
+    )
+    .max(MAX_ENTRIES),
+});
 type Record = z.infer<typeof schema>;
 // More live entries than one saved record holds: a full state, not a store that refused a write.
 class GuardStateFull extends Error {

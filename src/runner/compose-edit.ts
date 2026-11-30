@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { dotenvLine } from "../shared/compose-lint.js";
 import {
   COMPOSE_EDIT_PROBLEMS,
@@ -86,6 +87,8 @@ export function settingsChange(before: ContainerSettings, after: ContainerSettin
 }
 
 const isBlank = (line: string) => line.trim() === "" || line.trim().startsWith("#");
+// Text inside a pattern as the text itself: every character a regular expression gives a meaning to taken literally.
+const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const indentOf = (line: string) => line.length - line.trimStart().length;
 const restartText = ({ policy, retries }: ContainerSettings["restart"]) =>
   policy === RESTART_POLICY_ON_FAILURE && retries > 0 ? `${policy}:${retries}` : policy;
@@ -134,9 +137,7 @@ function serviceBlock(lines: readonly string[], service: string): Block | null {
       index > top &&
       index < end &&
       indentOf(line) === indent &&
-      new RegExp(`^["']?${service.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?:\\s*(&\\S+\\s*)?(#.*)?$`).test(
-        line.trim(),
-      ),
+      new RegExp(`^["']?${literally(service)}["']?:\\s*(&\\S+\\s*)?(#.*)?$`).test(line.trim()),
   );
   if (at < 0) return null;
   const serviceEnd = blockEnd(lines, at + 1, indent);
@@ -206,10 +207,18 @@ const itemIndent = (lines: readonly string[], entry: Entry, block: Block) => {
 
 const isFlowOrAlias = (entry: Entry) => entry.inline !== "";
 
+const MERGE_KEY = /^["']?<<["']?\s*:/;
+// Compose merges a `<<:` block shallowly: a key the service writes itself replaces the block's key whole.
+const takesSharedBlock = (lines: readonly string[], block: Block) =>
+  lines
+    .slice(block.start, block.end)
+    .some((line) => indentOf(line) === block.childIndent && MERGE_KEY.test(line.trimStart()));
+
 function appended(lines: string[], service: string, key: string, line: (isList: boolean) => string): string[] | string {
   const block = serviceBlock(lines, service);
   if (block === null) return COMPOSE_EDIT_PROBLEMS.serviceNotFound(service);
   const entry = entryOf(lines, block, key);
+  if (entry === null && takesSharedBlock(lines, block)) return COMPOSE_EDIT_PROBLEMS.sharedBlock(key);
   if (entry === null) {
     const padding = " ".repeat(block.childIndent);
     const child = `${padding}${" ".repeat(INDENT_STEP)}${line(true)}`;
@@ -253,7 +262,7 @@ const pairLine = (isList: boolean, name: string, value: string) => {
 const prefixedPairLine = (isList: boolean, name: string, value: string) =>
   `${isList ? "- " : ""}${pairLine(isList, name, value)}`;
 
-const envLinePattern = (name: string) => new RegExp(`^\\s*(export\\s+)?${name}\\s*=`);
+const envLinePattern = (name: string) => new RegExp(`^\\s*(export\\s+)?${literally(name)}\\s*=`);
 
 function withEnvValue(text: string | null, name: string, value: string): string {
   const lines = text === null || text === "" ? [] : text.replace(/\n$/, "").split("\n");
@@ -627,6 +636,14 @@ export interface ResolvedService {
 
 const literal = (value: string | null | undefined) => value?.replaceAll("$$", "$");
 
+type ResolvedPort = NonNullable<ResolvedService["ports"]>[number];
+
+const samePort = (each: ResolvedPort, port: Port) =>
+  each.target === port.target &&
+  (each.protocol ?? "tcp") === port.protocol &&
+  Number(each.published) === port.published &&
+  (each.host_ip ?? "") === port.address;
+
 /** Whether Compose itself, reading the edited files, gives the service what the person asked: never taken on trust. */
 export function composeAgrees(resolved: ResolvedService | undefined, change: SettingsChange): boolean {
   if (resolved === undefined) return false;
@@ -634,14 +651,7 @@ export function composeAgrees(resolved: ResolvedService | undefined, change: Set
   const labels = resolved.labels ?? {};
   const ports = resolved.ports ?? [];
   const volumes = resolved.volumes ?? [];
-  const hasPort = (port: Port) =>
-    ports.some(
-      (each) =>
-        each.target === port.target &&
-        (each.protocol ?? "tcp") === port.protocol &&
-        Number(each.published) === port.published &&
-        (each.host_ip ?? "") === port.address,
-    );
+  const hasPort = (port: Port) => ports.some((each) => samePort(each, port));
   const hasMount = (mount: Mount) =>
     volumes.some(
       (each) =>
@@ -660,6 +670,72 @@ export function composeAgrees(resolved: ResolvedService | undefined, change: Set
     change.mounts.added.every(hasMount) &&
     (change.restart === null || resolved.restart === restartText(change.restart))
   );
+}
+
+// What an edit may move; Compose's reading of the rest of the service must stay as it was.
+const EDITED_KEYS: ReadonlySet<string> = new Set(["environment", "labels", "ports", "volumes", "restart"]);
+
+const restOf = (service: ResolvedService) =>
+  Object.fromEntries(Object.entries(service).filter(([key]) => !EDITED_KEYS.has(key)));
+
+function samePairsBesides(
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+  named: ReadonlySet<string>,
+): boolean {
+  const names = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...names].every((name) => named.has(name) || isDeepStrictEqual(before[name], after[name]));
+}
+
+// The same items in any order, each matched once.
+function sameItems(first: readonly unknown[], second: readonly unknown[]): boolean {
+  const left = [...second];
+  for (const item of first) {
+    const at = left.findIndex((other) => isDeepStrictEqual(item, other));
+    if (at < 0) return false;
+    left.splice(at, 1);
+  }
+  return left.length === 0;
+}
+
+/**
+ * Whether Compose reads the edited service as it read it before, in everything the change did not name: no variable,
+ * label, port or mount gone or new beside the asked ones, the restart policy kept unless asked, and the rest alike.
+ */
+export function changesNothingElse(
+  before: ResolvedService | undefined,
+  after: ResolvedService | undefined,
+  change: SettingsChange,
+): boolean {
+  if (before === undefined || after === undefined) return false;
+  const namedVariables = new Set([...change.environment.set.map(({ name }) => name), ...change.environment.removed]);
+  const namedLabels = new Set([...change.labels.set.map(({ name }) => name), ...change.labels.removed]);
+  const portsBefore = (before.ports ?? []).filter((each) => !change.ports.removed.some((port) => samePort(each, port)));
+  const portsAfter = (after.ports ?? []).filter((each) => !change.ports.added.some((port) => samePort(each, port)));
+  const removedTargets = new Set(change.mounts.removed.map(({ target }) => target));
+  const addedTargets = new Set(change.mounts.added.map(({ target }) => target));
+  const volumesBefore = (before.volumes ?? []).filter(({ target }) => !removedTargets.has(target ?? ""));
+  const volumesAfter = (after.volumes ?? []).filter(({ target }) => !addedTargets.has(target ?? ""));
+  const restartKept = change.restart !== null || before.restart === after.restart;
+  return (
+    samePairsBesides(before.environment ?? {}, after.environment ?? {}, namedVariables) &&
+    samePairsBesides(before.labels ?? {}, after.labels ?? {}, namedLabels) &&
+    sameItems(portsBefore, portsAfter) &&
+    sameItems(volumesBefore, volumesAfter) &&
+    restartKept &&
+    isDeepStrictEqual(restOf(before), restOf(after))
+  );
+}
+
+/** What Compose's reading of the saved files holds against the change, as it read them before; null when nothing. */
+export function howComposeDisagrees(
+  before: ResolvedService | undefined,
+  after: ResolvedService | undefined,
+  change: SettingsChange,
+): string | null {
+  if (!composeAgrees(after, change)) return COMPOSE_EDIT_PROBLEMS.disagrees;
+  if (!changesNothingElse(before, after, change)) return COMPOSE_EDIT_PROBLEMS.changedMore;
+  return null;
 }
 
 export const isEmptyChange = (change: SettingsChange) =>

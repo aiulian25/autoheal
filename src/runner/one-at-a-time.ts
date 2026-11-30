@@ -8,14 +8,17 @@ export function coalesced(work: () => Promise<void>): () => Promise<void> {
       return;
     }
     running = true;
-    try {
-      await work();
-    } finally {
-      running = false;
+    // A run that fails still owes the one asked for during it; its failure is told once that one is done.
+    const failure = await work().then(
+      () => null,
+      (error: unknown) => ({ error }),
+    );
+    running = false;
+    if (askedAgain) {
+      askedAgain = false;
+      await run();
     }
-    if (!askedAgain) return;
-    askedAgain = false;
-    await run();
+    if (failure !== null) throw failure.error;
   };
   return run;
 }

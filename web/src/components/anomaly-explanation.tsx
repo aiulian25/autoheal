@@ -120,7 +120,7 @@ export function TrendHistory({ trend, error }: { trend: MetricTrendView | undefi
     </section>
   );
 }
-function Observation({ view, admin }: { view: MetricAnomalyView; admin: boolean }) {
+function Observation({ view }: { view: MetricAnomalyView }) {
   const client = useQueryClient();
   const feedback = useMutation({
     mutationFn: (assessment: AnomalyFeedback["assessment"]) =>
@@ -147,21 +147,19 @@ function Observation({ view, admin }: { view: MetricAnomalyView; admin: boolean 
           {TEXT.sentenceEnd}
         </p>
       )}
-      {admin && (
-        <div className="card-actions">
-          {(["useful", "expected", "false_positive"] as const).map((assessment) => (
-            <button
-              key={assessment}
-              className="quiet"
-              type="button"
-              disabled={feedback.isPending}
-              onClick={() => feedback.mutate(assessment)}
-            >
-              {text.assessments[assessment]}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="card-actions">
+        {(["useful", "expected", "false_positive"] as const).map((assessment) => (
+          <button
+            key={assessment}
+            className="quiet"
+            type="button"
+            disabled={feedback.isPending}
+            onClick={() => feedback.mutate(assessment)}
+          >
+            {text.assessments[assessment]}
+          </button>
+        ))}
+      </div>
       <ErrorNotice error={feedback.error} />
     </section>
   );
@@ -170,12 +168,10 @@ export function AnomalyExplanation({
   hostId,
   containerName = null,
   metric,
-  admin,
 }: {
   hostId: string;
   containerName?: string | null;
   metric?: TrendMetric;
-  admin: boolean;
 }) {
   const query = useQuery({
     queryKey: ["metric-anomalies", hostId, containerName],
@@ -192,7 +188,7 @@ export function AnomalyExplanation({
       {query.data
         ?.filter((view) => metric === undefined || view.metric === metric)
         .map((view) => (
-          <Observation key={view.id} view={view} admin={admin} />
+          <Observation key={view.id} view={view} />
         ))}
     </div>
   );

@@ -107,12 +107,10 @@ function askLine(volumes: readonly VolumeReport[]): string {
 /** Every Docker volume on a host: what it holds, who uses it, and only what cannot hurt cleared in one click. */
 export function HostVolumes({
   host,
-  admin,
   find = "",
   leftAsked = 0,
 }: {
   host: HostView;
-  admin: boolean;
   // What Find holds while this list is the one showing.
   find?: string;
   // Goes up each time a person clicks the button while it says something was left behind.
@@ -151,7 +149,7 @@ export function HostVolumes({
       </section>
     );
   }
-  const canChange = admin && host.dryRun === false;
+  const canChange = host.dryRun === false;
   const cleanable = volumes.filter(isCleanableVolume);
   const chosen = volumes.filter((volume) => ticked.has(volume.name));
   const words = find.trim().toLowerCase();
@@ -194,7 +192,7 @@ export function HostVolumes({
           </span>
         )}
       </div>
-      {!canChange && admin && <p className="small muted">{text.watchOnly}</p>}
+      {!canChange && <p className="small muted">{text.watchOnly}</p>}
       {chosen.length > 0 && (
         <div className="bulk-bar action-bar" role="group" aria-label={text.barLabel}>
           <span>{text.ticked(chosen.length)}</span>

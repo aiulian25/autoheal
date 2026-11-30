@@ -62,14 +62,14 @@ const refreshOf = (view: HostImagesView | undefined) =>
  * The images no container on a host uses, newest first: removed one by one from their rows, the selected
  * ones, or all of them. The host's runner removes only what is still unused when the removal reaches it.
  */
-export function HostImages({ host, admin }: { host: HostView; admin: boolean }) {
+export function HostImages({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
   const query = hostImagesQuery(host.id);
   const view = useQuery({ ...query, refetchInterval: (current) => refreshOf(current.state.data) });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [askedFrom, setAskedFrom] = useState<string | null>(null);
-  const credentials = useQuery({ ...registryCredentialsQuery, enabled: admin });
+  const credentials = useQuery(registryCredentialsQuery);
   const remove = useMutation({
     mutationFn: (images: readonly UnusedImage[]) =>
       api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId: host.id }), {
@@ -88,7 +88,7 @@ export function HostImages({ host, admin }: { host: HostView; admin: boolean }) 
   const images = data.images ?? [];
   // A host that only watches removes nothing: there is nothing to pick there.
   const watching = host.dryRun !== false;
-  const canRemove = admin && !watching;
+  const canRemove = !watching;
   const chosen = images.filter((image) => selected.has(image.id));
   const allChosen = images.length > 0 && chosen.length === images.length;
   const toggle = (id: string) =>
@@ -115,7 +115,7 @@ export function HostImages({ host, admin }: { host: HostView; admin: boolean }) 
           <span className="small muted">{TEXT.hostImages.summary(images.length, sizeText(totalOf(images)))}</span>
         )}
       </div>
-      {admin && <RegistryScopeNote scopes={scopesFor(credentials.data, host.id)} />}
+      {<RegistryScopeNote scopes={scopesFor(credentials.data, host.id)} />}
       {data.images === null && <p className="muted">{TEXT.hostImages.notReported}</p>}
       {data.images?.length === 0 && <p className="muted">{TEXT.hostImages.none}</p>}
       {images.length > 0 && watching && <p className="muted small">{TEXT.hostControl.watchOnly}</p>}

@@ -23,8 +23,8 @@ describe("the settings page", () => {
   });
 
   it("connects Home Assistant with its address and a token, which is never shown again", async () => {
-    const fetch = serve("admin");
-    renderSettings("admin");
+    const fetch = serve();
+    renderSettings();
 
     const card = await fold("Home Assistant");
     fireEvent.change(within(card).getByLabelText(/^Address/), { target: { value: "http://ha.local:8123" } });
@@ -38,7 +38,7 @@ describe("the settings page", () => {
   });
 
   it("shows observed test acceptance and clears it when the channel configuration is saved again", async () => {
-    const fetch = serve("admin");
+    const fetch = serve();
     const base = fetch.getMockImplementation()!;
     let delivery = {
       status: "unknown" as "unknown" | "healthy",
@@ -59,7 +59,7 @@ describe("the settings page", () => {
         return json(INTEGRATIONS.map((row) => (row.kind === "gotify" ? { ...row, delivery } : row)));
       return base(url, init);
     });
-    renderSettings("admin", "#notifications");
+    renderSettings("#notifications");
     const row = (await screen.findByText("Gotify")).closest("li")!;
     expect(within(row).getByText("Configured; untested")).toBeTruthy();
     expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
@@ -72,7 +72,7 @@ describe("the settings page", () => {
   });
 
   it("does not apply a delayed old test result after the channel has been edited", async () => {
-    const fetch = serve("admin");
+    const fetch = serve();
     const base = fetch.getMockImplementation()!;
     const unknown = { status: "unknown", lastAttemptAt: null, lastSuccessAt: null, failureCode: null };
     let finishTest!: (response: Response) => void;
@@ -92,7 +92,7 @@ describe("the settings page", () => {
           : json(rows());
       return base(url, init);
     });
-    renderSettings("admin", "#notifications");
+    renderSettings("#notifications");
     const row = (await screen.findByText("Gotify")).closest("li")!;
     fireEvent.click(within(row).getByRole("button", { name: "Send a test" }));
     await waitFor(() => expect(finishTest).toBeDefined());
@@ -112,8 +112,8 @@ describe("the settings page", () => {
   });
 
   it("tests and removes a channel that is set up, and sets one up that is not", async () => {
-    const fetch = serve("admin");
-    renderSettings("admin", "#notifications");
+    const fetch = serve();
+    renderSettings("#notifications");
 
     const gotify = (await screen.findByText("Gotify")).closest("li")!;
     expect(within(gotify).getByText("https://gotify.example · token set")).toBeTruthy();
@@ -146,8 +146,8 @@ describe("the settings page", () => {
       url: "https://discord.com/…",
       format: "discord",
     });
-    const fetch = serve("admin", { [API_ROUTES.integrations]: [...INTEGRATIONS, webhook] });
-    renderSettings("admin", "#notifications");
+    const fetch = serve({ [API_ROUTES.integrations]: [...INTEGRATIONS, webhook] });
+    renderSettings("#notifications");
 
     const row = (await screen.findByText("Webhook")).closest("li")!;
     expect(within(row).getByText("https://discord.com/… · Discord")).toBeTruthy();
@@ -169,8 +169,8 @@ describe("the settings page", () => {
   });
 
   it("saves the package window's choice as soon as it changes", async () => {
-    const fetch = serve("admin");
-    renderSettings("admin", "#schedules");
+    const fetch = serve();
+    renderSettings("#schedules");
 
     const tick = await screen.findByRole("checkbox", { name: /Install security fixes on their own/ });
     expect((tick as HTMLInputElement).checked).toBe(true);
@@ -184,13 +184,13 @@ describe("the settings page", () => {
   });
 
   it("keeps both times when one is changed right after the other", async () => {
-    const fetch = serve("admin");
+    const fetch = serve();
     // The server keeps what it is sent, as the real one does.
     const answer = fetch.getMockImplementation()!;
     fetch.mockImplementation(async (url, init) =>
       init?.method === "PUT" ? json(JSON.parse(String(init.body))) : answer(url, init),
     );
-    renderSettings("admin", "#schedules");
+    renderSettings("#schedules");
 
     const from = await screen.findByLabelText("From");
     const to = screen.getByLabelText("To");
@@ -207,9 +207,21 @@ describe("the settings page", () => {
     );
   });
 
+  it("will not save a window that ends when it starts, and says why", async () => {
+    const fetch = serve();
+    renderSettings("#schedules");
+
+    const to = await screen.findByLabelText("To");
+    fireEvent.change(to, { target: { value: "03:00" } });
+    fireEvent.blur(to);
+
+    expect(await screen.findByText(TEXT.settingsPage.window.sameTimes)).toBeTruthy();
+    expect(sent(fetch, "PUT", API_ROUTES.hostUpdateSettings)).toEqual([]);
+  });
+
   it("says there is no off-box copy yet, and how to add one", async () => {
-    serve("admin");
-    renderSettings("admin", "#backups");
+    serve();
+    renderSettings("#backups");
 
     expect(await screen.findByText(/^No off-box copy yet\./)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add an off-box copy" }));
@@ -218,13 +230,13 @@ describe("the settings page", () => {
   });
 
   it("lists the read-only keys, and creates one", async () => {
-    const fetch = serve("admin", {
+    const fetch = serve({
       [`POST ${API_ROUTES.widgetKeys}`]: {
         key: { id: "k2", name: "phone", scope: "widget", hint: "efgh" },
         secret: "the-secret",
       },
     });
-    renderSettings("admin", "#keys");
+    renderSettings("#keys");
 
     expect(await screen.findByRole("heading", { name: "Read-only integrations", level: 2 })).toBeTruthy();
     const keys = await fold("Widget and metrics keys");
@@ -241,13 +253,13 @@ describe("the settings page", () => {
   });
 
   it("creates a metrics key, and shows how Prometheus scrapes with it", async () => {
-    const fetch = serve("admin", {
+    const fetch = serve({
       [`POST ${API_ROUTES.widgetKeys}`]: {
         key: { id: "k3", name: "prometheus", scope: "metrics", hint: "wxyz" },
         secret: "ahw_metrics-secret",
       },
     });
-    renderSettings("admin", "#keys");
+    renderSettings("#keys");
 
     const keys = await fold("Widget and metrics keys");
     fireEvent.change(within(keys).getByLabelText(/^New key name/), { target: { value: "prometheus" } });
@@ -265,26 +277,6 @@ describe("the settings page", () => {
     expect(config).not.toContain("x-api-key");
   });
 
-  it("shows a viewer what is set up, and nothing to change or only admins may see", async () => {
-    serve("viewer");
-    const router = renderSettings("viewer", "#notifications");
-
-    expect(await screen.findByText("Gotify")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Send a test" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
-    await act(() => router.navigate("#connections"));
-    await fold("Ollama");
-    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
-    await act(() => router.navigate("#system"));
-    expect(await screen.findByText(TEXT.settingsPage.systemFacts.version)).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Read-only integrations" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Backups" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Trusted proxies" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "Read-only integrations" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Your account" }).getAttribute("href")).toBe(PATHS.account);
-  });
-
   it("lets an update that stopped partway be taken up, and keeps the button off while one really runs", async () => {
     const stopped = (status: "blocked" | "updating") => ({
       ...selfUpdate,
@@ -298,20 +290,20 @@ describe("the settings page", () => {
         message: "It stopped partway.",
       },
     });
-    serve("admin", { [API_ROUTES.selfUpdate]: stopped("blocked") });
-    renderSettings("admin", "#system");
+    serve({ [API_ROUTES.selfUpdate]: stopped("blocked") });
+    renderSettings("#system");
     await screen.findByText(/It stopped partway/);
     expect((screen.getByRole("button", { name: words.update }) as HTMLButtonElement).disabled).toBe(false);
     cleanup();
 
-    serve("admin", { [API_ROUTES.selfUpdate]: stopped("updating") });
-    renderSettings("admin", "#system");
+    serve({ [API_ROUTES.selfUpdate]: stopped("updating") });
+    renderSettings("#system");
     await screen.findByText(/It stopped partway/);
     expect((screen.getByRole("button", { name: words.update }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("updates Autoheal from its System card, and says how it goes", async () => {
-    const fetch = serve("admin", {
+    const fetch = serve({
       [`POST ${API_ROUTES.selfUpdate}`]: {
         ...selfUpdate,
         last: {
@@ -325,7 +317,7 @@ describe("the settings page", () => {
         },
       } satisfies SelfUpdateView,
     });
-    renderSettings("admin", "#system");
+    renderSettings("#system");
     const card = await fold(words.title);
     expect(within(card).getByText(words.explanation(selfUpdate.reference))).toBeTruthy();
     // Started on that image 20 minutes ago, however it was updated.
@@ -339,10 +331,10 @@ describe("the settings page", () => {
   });
 
   it("says why Autoheal cannot update itself where it cannot, with nothing to press", async () => {
-    serve("admin", {
+    serve({
       [API_ROUTES.selfUpdate]: { ...selfUpdate, unavailable: SELF_UPDATE_TEXT.noSocket, runningImage: null },
     });
-    renderSettings("admin", "#system");
+    renderSettings("#system");
     const card = await fold(words.title);
     expect(await within(card).findByText(SELF_UPDATE_TEXT.noSocket)).toBeTruthy();
     expect(within(card).queryByRole("button", { name: words.update })).toBeNull();

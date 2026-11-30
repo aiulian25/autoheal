@@ -30,18 +30,18 @@ const suggestion = (overrides: Partial<RunbookSuggestionView> = {}): RunbookSugg
   ...overrides,
 });
 
-const sessionFor = (role: "admin" | "viewer"): SessionView => ({
-  user: { id: "u1", username: role, role, mustChangePassword: false, totpEnabled: true },
+const session: SessionView = {
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
-});
+};
 
 // GET answers by path, other methods by "METHOD path".
-function serve(role: "admin" | "viewer", answers: Record<string, unknown>) {
+function serve(answers: Record<string, unknown>) {
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const path = url.split("?")[0]!;
     const method = init?.method ?? "GET";
-    const served: Record<string, unknown> = { [API_ROUTES.session]: sessionFor(role), ...answers };
+    const served: Record<string, unknown> = { [API_ROUTES.session]: session, ...answers };
     const answer = method === "GET" ? served[path] : served[`${method} ${path}`];
     return new Response(JSON.stringify(answer ?? []), { headers: { "content-type": "application/json" } });
   });
@@ -49,9 +49,9 @@ function serve(role: "admin" | "viewer", answers: Record<string, unknown>) {
   return fetch;
 }
 
-function show(role: "admin" | "viewer") {
+function show() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor(role));
+  queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter([{ path: PATHS.runbooks, element: <RunbooksPage /> }], {
     initialEntries: [PATHS.runbooks],
   });
@@ -75,8 +75,8 @@ describe("suggested runbooks", () => {
       [API_ROUTES.runbookSuggestions]: [suggestion()],
       [`POST ${DRAFT}`]: drafted,
     };
-    const fetch = serve("admin", answers);
-    show("admin");
+    const fetch = serve(answers);
+    show();
     const section = await screen.findByRole("region", { name: text.title });
     expect(within(section).getByText("paperless: restart tika when it dies")).toBeTruthy();
     // Each escalation behind it, linked.
@@ -92,23 +92,16 @@ describe("suggested runbooks", () => {
     expect(within(section).getByRole("button", { name: text.tryAgain })).toBeTruthy();
   });
 
-  it("says while the draft is being tried, then how it did, and shows a viewer nothing", async () => {
+  it("says while the draft is being tried, then how it did", async () => {
     const trying = suggestion({ runbookId: "r1", replay: { id: "p1", status: "running", matched: 0, incidents: 3 } });
     const answers: Record<string, unknown> = { [API_ROUTES.runbooks]: [], [API_ROUTES.runbookSuggestions]: [trying] };
-    serve("admin", answers);
-    show("admin");
+    serve(answers);
+    show();
     expect(await screen.findByText(text.trying)).toBeTruthy();
     answers[API_ROUTES.runbookSuggestions] = [
       { ...trying, replay: { ...trying.replay!, status: "finished", matched: 1 } },
     ];
     expect(await screen.findByText(text.matched(1, 3), {}, { timeout: REPLAY_REFRESH_MILLISECONDS * 2 })).toBeTruthy();
-
-    cleanup();
-    const fetch = serve("viewer", { [API_ROUTES.runbooks]: [] });
-    show("viewer");
-    expect(await screen.findByText(TEXT.runbooks.empty)).toBeTruthy();
-    expect(screen.queryByRole("region", { name: text.title })).toBeNull();
-    expect(fetch).not.toHaveBeenCalledWith(API_ROUTES.runbookSuggestions, expect.anything());
   });
 });
 
@@ -145,7 +138,7 @@ describe("a runbook's versions", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         const path = url.split("?")[0]!;
         const answers: Record<string, unknown> = {
-          [API_ROUTES.session]: sessionFor("admin"),
+          [API_ROUTES.session]: session,
           [apiPath(API_ROUTES.runbook, { runbookId: "r1" })]: runbookOf("r1", "Runbook A", "A as it was."),
           [apiPath(API_ROUTES.runbook, { runbookId: "r2" })]: runbookOf("r2", "Runbook B", "B as it is."),
         };
@@ -159,7 +152,7 @@ describe("a runbook's versions", () => {
       }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor("admin"));
+    queryClient.setQueryData(SESSION_QUERY_KEY, session);
     const router = createMemoryRouter([{ path: PATHS.runbook, element: <RunbookDetailPage /> }], {
       initialEntries: [apiPath(PATHS.runbook, { runbookId: "r1" })],
     });
@@ -188,7 +181,7 @@ describe("a runbook's versions", () => {
   });
 
   it("says a published version stays as written, and starts a new draft from any version", async () => {
-    serve("admin", {
+    serve({
       [apiPath(API_ROUTES.runbook, { runbookId: "r1" })]: {
         id: "r1",
         scope: "global",
@@ -201,7 +194,7 @@ describe("a runbook's versions", () => {
       },
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor("admin"));
+    queryClient.setQueryData(SESSION_QUERY_KEY, session);
     const router = createMemoryRouter([{ path: PATHS.runbook, element: <RunbookDetailPage /> }], {
       initialEntries: [apiPath(PATHS.runbook, { runbookId: "r1" })],
     });

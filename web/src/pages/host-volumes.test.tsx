@@ -15,7 +15,7 @@ import { SESSION_QUERY_KEY } from "../constants.js";
 import { HostVolumes, VolumesChip, VolumesHeading, VolumesLeftOffer } from "./host-volumes.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -91,7 +91,7 @@ afterEach(() => {
 const headed = (
   <>
     <VolumesHeading host={host} />
-    <HostVolumes host={host} admin />
+    <HostVolumes host={host} />
   </>
 );
 
@@ -242,7 +242,7 @@ describe("a host's volumes", () => {
     show(
       <>
         <VolumesHeading host={host} />
-        <HostVolumes host={{ ...host, dryRun: true }} admin />
+        <HostVolumes host={{ ...host, dryRun: true }} />
       </>,
     );
     await screen.findByText("This host only watches, so its volumes can be seen but not changed.");
@@ -315,13 +315,13 @@ describe("the button beside the containers' filters", () => {
 
 describe("opened from the button", () => {
   it("goes straight to what is not used when asked", async () => {
-    show(<HostVolumes host={host} admin leftAsked={1} />);
+    show(<HostVolumes host={host} leftAsked={1} />);
     const chosen = await screen.findByRole("button", { name: /^Not used/ });
     expect(chosen.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("shows only what Find holds, and says when that is nothing", async () => {
-    show(<HostVolumes host={host} admin find="no such volume" />);
+    show(<HostVolumes host={host} find="no such volume" />);
     expect(await screen.findByText(TEXT.hostVolumes.nothingFound)).toBeTruthy();
   });
 });

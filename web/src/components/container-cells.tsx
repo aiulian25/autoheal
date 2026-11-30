@@ -81,7 +81,7 @@ function restartLine(used: number, againAt: number | null, looksAgainAt: number 
 }
 // Autoheal's own restarts this hour, not Docker's, and when it may act again: once all are used, its next failure goes
 // to a person, unless an admin resets them. Only a runner that reports its waits takes a reset.
-export function RestartsUsed({ host, name, admin }: { host: HostView; name: string; admin: boolean }) {
+export function RestartsUsed({ host, name }: { host: HostView; name: string }) {
   const queryClient = useQueryClient();
   const reset = useMutation({
     mutationFn: () => api<void>("POST", apiPath(API_ROUTES.restartsReset, { hostId: host.id, containerName: name })),
@@ -96,7 +96,7 @@ export function RestartsUsed({ host, name, admin }: { host: HostView; name: stri
   const spent = used >= MAX_RESTARTS_PER_WINDOW;
   const askedAt = Math.max(host.restartResets?.[name] ?? 0, reset.isSuccess ? reset.submittedAt : 0);
   const asked = Date.now() - askedAt < RESET_HEARD_MILLISECONDS;
-  const canReset = admin && spent && Boolean(host.restartWait);
+  const canReset = spent && Boolean(host.restartWait);
   return (
     <div className={spent ? "restarts-used text-warning" : "restarts-used muted"}>
       {line.join(TEXT.separator)}
@@ -123,15 +123,7 @@ export const isPersonsUpdate = (task: TaskSummaryView) =>
   task.labels.includes(TASK_LABEL.update) &&
   task.resource?.kind === TASK_RESOURCE.container &&
   task.assignee?.kind === ASSIGNEE_KINDS.user;
-export function ImageCell({
-  container,
-  held,
-  admin,
-}: {
-  container: ContainerView;
-  held: TaskSummaryView | undefined;
-  admin: boolean;
-}) {
+export function ImageCell({ container, held }: { container: ContainerView; held: TaskSummaryView | undefined }) {
   const { status, policy, reason } = container.update;
   const text = TEXT.hostContainers;
   // The runner's own container updates itself, protected as it is: the one action that reaches it.
@@ -139,7 +131,7 @@ export function ImageCell({
     return (
       <span className="row">
         <span className="muted">{text.updateReady}</span>
-        {admin && <UpdateRunnerButton hostId={container.hostId} asked={text.runnerUpdating} />}
+        {<UpdateRunnerButton hostId={container.hostId} asked={text.runnerUpdating} />}
       </span>
     );
   }
@@ -227,11 +219,9 @@ function WhyHeld({ held }: { held: TaskSummaryView | undefined }) {
 const SPANNING_LOCKS: ReadonlySet<string> = new Set([CONTROL_LOCK.protected, CONTROL_LOCK.parked]);
 export function ChoiceCells({
   container,
-  canAct,
   onChange,
 }: {
   container: ContainerView;
-  canAct: boolean;
   onChange: (change: Omit<ContainerControlChange, "names">) => void;
 }) {
   const text = TEXT.hostContainers;
@@ -250,7 +240,7 @@ export function ChoiceCells({
         <select
           aria-label={text.restartOf(container.name)}
           value={container.byItself.restart}
-          disabled={!canAct}
+
           onChange={(event) => onChange({ restart: event.target.value as RestartChoice })}
         >
           {RESTART_CHOICES.map((choice) => (
@@ -265,7 +255,7 @@ export function ChoiceCells({
           <select
             aria-label={text.updateOf(container.name)}
             value={container.byItself.update}
-            disabled={!canAct}
+
             onChange={(event) => onChange({ update: event.target.value as UpdateChoice })}
           >
             {UPDATE_CHOICES.map((choice) => (
@@ -361,10 +351,10 @@ export function WorkingState({ job }: { job: WorkingJob }) {
   );
 }
 // A container just removed, as it was, fading out for a moment so the change is seen.
-export function GoneRow({ container, admin, actions }: { container: ContainerView; admin: boolean; actions: boolean }) {
+export function GoneRow({ container }: { container: ContainerView }) {
   return (
     <tr className={`motion-${MOTION.removed}`}>
-      {admin && <td className="tick-column" />}
+      <td className="tick-column" />
       <td>
         <span className="name-cell">
           <span className="name-text mono" title={container.name}>
@@ -378,7 +368,7 @@ export function GoneRow({ container, admin, actions }: { container: ContainerVie
       <td />
       <td colSpan={2} />
       <td colSpan={2} />
-      {actions && <td />}
+      <td />
     </tr>
   );
 }

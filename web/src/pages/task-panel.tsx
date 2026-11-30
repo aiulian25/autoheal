@@ -38,7 +38,6 @@ import {
 } from "../constants.js";
 import { liveAware } from "../live-health.js";
 import { dateTime } from "../format.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { HostPackages, RebootWarning } from "./host-packages.js";
 import { listQuery, taskLink } from "./task-queries.js";
 
@@ -119,15 +118,7 @@ function CommentForm({ taskId, onDone }: { taskId: string; onDone: (task: TaskDe
   );
 }
 
-function Labels({
-  task,
-  canEdit,
-  onChange,
-}: {
-  task: TaskDetailView;
-  canEdit: boolean;
-  onChange: (labels: string[]) => void;
-}) {
+function Labels({ task, onChange }: { task: TaskDetailView; onChange: (labels: string[]) => void }) {
   const [adding, setAdding] = useState("");
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -142,29 +133,25 @@ function Labels({
       {task.labels.map((label) => (
         <span key={label} className="chip">
           {label}
-          {canEdit && (
-            <button
-              type="button"
-              className="link"
-              aria-label={TEXT.tasks.removeLabel(label)}
-              onClick={() => onChange(task.labels.filter((existing) => existing !== label))}
-            >
-              {TEXT.tasks.removeMark}
-            </button>
-          )}
+          <button
+            type="button"
+            className="link"
+            aria-label={TEXT.tasks.removeLabel(label)}
+            onClick={() => onChange(task.labels.filter((existing) => existing !== label))}
+          >
+            {TEXT.tasks.removeMark}
+          </button>
         </span>
       ))}
-      {canEdit && (
-        <form onSubmit={submit}>
-          <input
-            className="label-input"
-            aria-label={TEXT.tasks.addLabel}
-            placeholder={TEXT.tasks.addLabel}
-            value={adding}
-            onChange={(event) => setAdding(event.target.value)}
-          />
-        </form>
-      )}
+      <form onSubmit={submit}>
+        <input
+          className="label-input"
+          aria-label={TEXT.tasks.addLabel}
+          placeholder={TEXT.tasks.addLabel}
+          value={adding}
+          onChange={(event) => setAdding(event.target.value)}
+        />
+      </form>
     </div>
   );
 }
@@ -215,15 +202,7 @@ function WaitsOn({ task, onChange }: { task: TaskDetailView; onChange: (task: Ta
   );
 }
 
-function Related({
-  task,
-  admin,
-  onChange,
-}: {
-  task: TaskDetailView;
-  admin: boolean;
-  onChange: (task: TaskDetailView) => void;
-}) {
+function Related({ task, onChange }: { task: TaskDetailView; onChange: (task: TaskDetailView) => void }) {
   const remove = useMutation({
     mutationFn: (blockerId: string) =>
       api<TaskDetailView>("DELETE", apiPath(API_ROUTES.taskBlocker, { taskId: task.id, blockerId })),
@@ -231,7 +210,7 @@ function Related({
   });
   const groups = [
     { label: TEXT.tasks.subtasks, tasks: task.subtasks, removable: false },
-    { label: TEXT.tasks.waitingOn, tasks: task.blockedBy, removable: admin },
+    { label: TEXT.tasks.waitingOn, tasks: task.blockedBy, removable: true },
     { label: TEXT.tasks.holdsUp, tasks: task.blocking, removable: false },
   ].filter((group) => group.tasks.length > 0);
   return (
@@ -259,13 +238,13 @@ function Related({
           ))}
         </div>
       ))}
-      {admin && <WaitsOn task={task} onChange={onChange} />}
+      {<WaitsOn task={task} onChange={onChange} />}
       <ErrorNotice error={remove.error} />
     </>
   );
 }
 
-function TaskContainer({ task, canAct }: { task: TaskDetailView; canAct: boolean }) {
+function TaskContainer({ task }: { task: TaskDetailView }) {
   const container = task.container!;
   const siblings = useQuery({
     queryKey: ["containers", "host", container.hostId],
@@ -287,19 +266,12 @@ function TaskContainer({ task, canAct }: { task: TaskDetailView; canAct: boolean
         {container.update.status === UPDATE_STATUS.available && <Badge value={TEXT.updates.available} tone="warning" />}
         <span className="mono small muted">{container.image}</span>
       </div>
-      <ContainerActions
-        container={container}
-        taskId={task.id}
-        parked={hasParked(container, siblings.data ?? [])}
-        canAct={canAct}
-      />
+      <ContainerActions container={container} taskId={task.id} parked={hasParked(container, siblings.data ?? [])} />
     </div>
   );
 }
 
 export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => void }) {
-  const session = useSignedInSession();
-  const admin = isAdmin(session);
   const queryClient = useQueryClient();
   const anchor = useRef<HTMLElement>(null);
   const detail = useQuery({
@@ -343,7 +315,7 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
           {TEXT.tasks.status}
           <select
             value={task.status}
-            disabled={!admin}
+
             onChange={(event) => change.mutate({ status: event.target.value as TaskStatus })}
           >
             {TASK_STATUSES.map((status) => (
@@ -357,7 +329,7 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
           {TEXT.tasks.priority}
           <select
             value={task.priority}
-            disabled={!admin}
+
             onChange={(event) => change.mutate({ priority: event.target.value as TaskDetailView["priority"] })}
           >
             {TASK_PRIORITIES.map((priority) => (
@@ -371,7 +343,7 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
           {TEXT.tasks.assignee}
           <select
             value={assigneeValue(task.assignee)}
-            disabled={!admin}
+
             onChange={(event) => change.mutate({ assignee: assigneeOf(event.target.value) })}
           >
             <option value="">{TEXT.tasks.nobody}</option>
@@ -408,25 +380,23 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
       {task.snoozedUntil !== null && (
         <p className="row small muted">
           {TEXT.tasks.snoozedUntil(dateTime(task.snoozedUntil))}
-          {admin && (
-            <button type="button" className="link" onClick={() => change.mutate({ snoozed: false })}>
-              {TEXT.tasks.wake}
-            </button>
-          )}
+          <button type="button" className="link" onClick={() => change.mutate({ snoozed: false })}>
+            {TEXT.tasks.wake}
+          </button>
         </p>
       )}
-      <Labels task={task} canEdit={admin} onChange={(labels) => change.mutate({ labels })} />
+      <Labels task={task} onChange={(labels) => change.mutate({ labels })} />
       {task.description !== "" && <p className="pre-wrap">{task.description}</p>}
-      {task.container !== null && <TaskContainer task={task} canAct={admin} />}
+      {task.container !== null && <TaskContainer task={task} />}
       {task.labels.includes(TASK_LABEL.packages) && task.hostId !== null && (
         <>
-          <RebootWarning hostId={task.hostId} hostLabel={task.hostLabel ?? ""} admin={admin} />
-          <HostPackages hostId={task.hostId} admin={admin} />
+          <RebootWarning hostId={task.hostId} hostLabel={task.hostLabel ?? ""} />
+          <HostPackages hostId={task.hostId} />
         </>
       )}
-      <Related task={task} admin={admin} onChange={updated} />
+      <Related task={task} onChange={updated} />
       <Timeline task={task} />
-      {admin && <CommentForm taskId={taskId} onDone={updated} />}
+      {<CommentForm taskId={taskId} onDone={updated} />}
       <ErrorNotice error={change.error ?? assignees.error} />
     </section>
   );

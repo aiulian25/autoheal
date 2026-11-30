@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PROVENANCE_MESSAGES, STACK_OUTCOMES } from "../shared/constants.js";
+import { COMPOSE_EDIT_PROBLEMS, PROVENANCE_MESSAGES, STACK_OUTCOMES } from "../shared/constants.js";
 import type { StackAnswer } from "../shared/stacks.js";
 import type { ContainerSummary } from "./docker-client.js";
 import { settingsOf } from "./container-settings.js";
@@ -1079,7 +1079,14 @@ describe("saving several files as one", () => {
     agreeingCompose = false,
     membersAfterUp,
     details = WIKI_DETAILS,
-  }: { agreeingCompose?: boolean; membersAfterUp?: ContainerSummary[]; details?: never } = {}) {
+    droppedBySave = {},
+  }: {
+    agreeingCompose?: boolean;
+    membersAfterUp?: ContainerSummary[];
+    details?: never;
+    // Variables Compose reads before the save that the saved file no longer gives the service.
+    droppedBySave?: Record<string, string>;
+  } = {}) {
     let composeRan = false;
     const composeCommands: string[] = [];
     const root = mkdtempSync(join(tmpdir(), "autoheal-stack-save-"));
@@ -1131,8 +1138,10 @@ exec /usr/bin/mv "$@"
         const [command] = /\bup (?:-d|--no-start)[^\n]*/.exec(script) ?? [];
         if (command !== undefined) composeCommands.push(command);
         const marker = /echo "(AUTOHEAL-[0-9a-f-]+)"/.exec(script)?.[1];
-        // The service with whatever the settings wanted: Compose reads it as it was asked to.
-        const config = { services: { wiki: { image: "wiki:2", environment: { ADDED: "1" } } } };
+        // The service with whatever the settings wanted once they are saved: Compose reads it as it was asked to.
+        const saved = readFileSync(composeFile, "utf8").includes("ADDED");
+        const environment = saved ? { ADDED: "1" } : droppedBySave;
+        const config = { services: { wiki: { image: "wiki:2", environment } } };
         return agreeingCompose && marker !== undefined
           ? { exitCode: 0, output: `${marker}\n${encoded(JSON.stringify(config))}` }
           : { exitCode: 0, output: "" };
@@ -1473,6 +1482,15 @@ exec /usr/bin/mv "$@"
       expect((await host.ask({ kind: "restore" })).error).toBeNull();
       expect(readFileSync(host.composeFile, "utf8")).toBe(FILE_TEXT);
       expect(host.composeCommands).toHaveLength(1);
+    });
+
+    it("puts the files back when Compose reads them as losing what nobody asked to change", async () => {
+      const host = onDisk({ agreeingCompose: true, droppedBySave: { TZ: "Etc/UTC" } });
+      const applied = await host.stacks.applySettings("Wiki", withAdded());
+
+      expect(applied).toEqual({ written: false, reason: COMPOSE_EDIT_PROBLEMS.changedMore });
+      expect(host.contents()).toEqual(OLD);
+      expect(host.composeCommands).toEqual([]);
     });
 
     it("leaves a stopped container stopped", async () => {

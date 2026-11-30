@@ -6,10 +6,8 @@ import {
   BACKUP_PASSPHRASE_BYTES,
   BACKUP_PASSPHRASE_ENCODING,
   BACKUP_PASSPHRASE_FILE_NAME,
-  ROLE_ADMIN,
   SECRET_FILE_MODE,
   SETTING_KEYS,
-  type Role,
 } from "../../shared/constants.js";
 import type { SettingsStore } from "../settings/settings-store.js";
 
@@ -48,7 +46,7 @@ export function ensureBackupPassphrase(settings: PassphraseSettings): BackupPass
   return { passphrase, generated: true, madeNow: true };
 }
 
-/** Shows the passphrase Autoheal made to the first admin who finishes setting up, and never again. */
+/** Shows the passphrase Autoheal made to its owner when they finish setting up, and never again. */
 export class BackupPassphraseNotice {
   constructor(
     private readonly store: SettingsStore,
@@ -57,8 +55,8 @@ export class BackupPassphraseNotice {
     private readonly clock: () => number = Date.now,
   ) {}
 
-  takeFor(role: Role): string | null {
-    if (this.generated === null || role !== ROLE_ADMIN) {
+  takeFor(): string | null {
+    if (this.generated === null) {
       return null;
     }
     if (this.store.read(SETTING_KEYS.passphraseShownAt, z.number()) !== null) {

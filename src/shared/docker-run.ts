@@ -1,3 +1,4 @@
+import { dotenvLine } from "./compose-lint.js";
 import { DOCKER_RUN_TEXT } from "./constants.js";
 import { SECRET_NAME } from "./install.js";
 
@@ -16,6 +17,9 @@ const IN_ENV = /^(PUID|PGID)$/;
 const SECRET_LIKE = (name: string) => IN_ENV.test(name) || SECRET_NAME.test(name);
 const SLUG_CHARACTERS = /[^a-z0-9_-]+/g;
 
+// Between double quotes a backslash escapes only these, as in any POSIX shell; before anything else it stays.
+const ESCAPED_IN_DOUBLE_QUOTES: ReadonlySet<string> = new Set(["$", "`", '"', "\\", "\n"]);
+
 /** The words of a shell command, as a shell would split them: quotes and line continuations, nothing expanded. */
 export function shellWords(command: string): string[] {
   const words: string[] = [];
@@ -26,7 +30,7 @@ export function shellWords(command: string): string[] {
     const character = source[at]!;
     if (quote !== null) {
       if (character === quote) quote = null;
-      else if (character === "\\" && quote === '"' && source[at + 1] !== undefined) {
+      else if (character === "\\" && quote === '"' && ESCAPED_IN_DOUBLE_QUOTES.has(source[at + 1] ?? "")) {
         at += 1;
         word = `${word ?? ""}${source[at]}`;
       } else word = `${word ?? ""}${character}`;
@@ -55,10 +59,6 @@ export function shellWords(command: string): string[] {
 
 const yamlText = (value: string) => (PLAIN.test(value) && !/^[\d.]+$/.test(value) ? value : JSON.stringify(value));
 const composeText = (value: string) => value.replaceAll("$", "$$$$");
-const envLineOf = (name: string, value: string) => {
-  if (PLAIN.test(value) || value === "") return `${name}=${value}`;
-  return value.includes("'") ? `${name}=${JSON.stringify(value)}` : `${name}='${value}'`;
-};
 
 // Flags with a value, by each spelling, and the Compose key each becomes.
 const LIST_KEYS: Record<string, string> = {
@@ -235,7 +235,7 @@ export function dockerRunToCompose(command: string): ConvertedRun | { problem: s
       return `\${${name}}`;
     }
     if (SECRET_LIKE(name)) {
-      envLines.push(envLineOf(name, value));
+      envLines.push(dotenvLine(name, value));
       return `\${${name}}`;
     }
     return composeText(value);

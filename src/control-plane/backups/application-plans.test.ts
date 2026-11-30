@@ -16,13 +16,7 @@ import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { heartbeatWith, containerSnapshot } from "../../../test/support/inventory.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView } from "../../shared/api.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
-import {
-  APPLICATION_BACKUP_FILES,
-  HTTP_STATUS,
-  ROLE_VIEWER,
-  TAR,
-  USER_STATUS_DEACTIVATED,
-} from "../../shared/constants.js";
+import { APPLICATION_BACKUP_FILES, HTTP_STATUS, TAR, USER_STATUS_DEACTIVATED } from "../../shared/constants.js";
 import { singleEntryArchive } from "../../runner/tar.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import {
@@ -414,7 +408,6 @@ describe("durable application backup plans", () => {
   it.each([
     ["must change their password", "must_change_password=1", HTTP_STATUS.forbidden, API_ERRORS.passwordChangeRequired],
     ["has no two-step sign-in", "totp_enabled=0", HTTP_STATUS.forbidden, API_ERRORS.totpSetupRequired],
-    ["is no longer an admin", `role='${ROLE_VIEWER}'`, HTTP_STATUS.forbidden, API_ERRORS.adminOnly],
     ["was deactivated", `status='${USER_STATUS_DEACTIVATED}'`, HTTP_STATUS.unauthorized, API_ERRORS.notSignedIn],
   ])("refuses a run asked for by an admin who %s, before any run exists", async (_case, change, status, error) => {
     const id = await plan();

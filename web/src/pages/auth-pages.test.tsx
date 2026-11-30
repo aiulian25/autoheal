@@ -28,7 +28,7 @@ const AROUND_THE_PAGE = [
   { query: integrationsQuery, route: API_ROUTES.integrations, answer: [] },
 ];
 const sessionWith = (totpEnabled: boolean): SessionView => ({
-  user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled },
+  user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled },
   csrfToken: "csrf",
   secondFactorDone: totpEnabled,
 });

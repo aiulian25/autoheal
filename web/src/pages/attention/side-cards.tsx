@@ -95,11 +95,10 @@ function imageCheckWords(containers: readonly ContainerView[] | undefined): stri
   return text.imageCheckIn(Math.ceil(checkIn / MILLISECONDS_PER_MINUTE));
 }
 
-export function ComingUp({ admin }: { admin: boolean }) {
+export function ComingUp() {
   const updates = useQuery(hostUpdatesQuery);
   const containers = useQuery(containersQuery);
-  // Only admins may list backups: everyone else sees the schedule alone.
-  const backups = useQuery({ ...backupsQuery, enabled: admin });
+  const backups = useQuery(backupsQuery);
   const verified = backups.data?.[0]?.integrityCheck === INTEGRITY_OK;
   const text = TEXT.attention;
   return (

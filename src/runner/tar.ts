@@ -57,12 +57,64 @@ export function singleEntryArchive(entry: Omit<TarHeader, "size" | "linkName">, 
   return Buffer.concat([extended, header, content, ZEROS.subarray(0, padding(content.length)), ZEROS, ZEROS]);
 }
 
-function readOctal(block: Buffer, field: { offset: number; length: number }): number {
-  const text = block.toString("ascii", field.offset, field.offset + field.length).replace(/[\0 ]+$/u, "");
-  return text === "" ? 0 : parseInt(text, TAR.octal);
+type Field = { offset: number; length: number };
+
+const OCTAL_DIGITS = /^[0-7]+$/;
+const DECIMAL_DIGITS = /^\d+$/;
+
+// Only octal digits are a number: a field anything else fills reads as no number at all.
+function readOctal(block: Buffer, field: Field): number {
+  const text = block
+    .toString("ascii", field.offset, field.offset + field.length)
+    .replace(/[\0 ]+$/u, "")
+    .replace(/^ +/u, "");
+  if (text === "") return 0;
+  return OCTAL_DIGITS.test(text) ? parseInt(text, TAR.octal) : Number.NaN;
 }
 
-function readText(block: Buffer, field: { offset: number; length: number }): string {
+function readNumber(block: Buffer, field: Field): number {
+  const { mark, negative, valueBits, radix } = TAR.base256;
+  const first = block[field.offset]!;
+  if ((first & mark) === 0) return readOctal(block, field);
+  if ((first & negative) !== 0) return Number.NaN;
+  const bytes = [first & valueBits, ...block.subarray(field.offset + 1, field.offset + field.length)];
+  return Number(bytes.reduce((value, byte) => value * BigInt(radix) + BigInt(byte), 0n));
+}
+
+/** Whether a size can be skipped over: a whole number of bytes, none past what a number holds exactly. */
+export const isReadableSize = (size: number) => Number.isSafeInteger(size) && size >= 0;
+
+/** The records of a PAX extended header, each read by its own length: "<length> <key>=<value>\n". */
+export function paxRecords(body: Buffer): Map<string, string> {
+  const records = new Map<string, string>();
+  for (let at = 0; at < body.length;) {
+    const space = body.indexOf(" ", at);
+    const length = space < 0 ? Number.NaN : Number(body.toString("ascii", at, space));
+    if (!Number.isInteger(length) || length <= 0 || at + length > body.length) break;
+    const record = body.toString("utf8", space + 1, at + length - 1);
+    const equals = record.indexOf("=");
+    if (equals > 0) records.set(record.slice(0, equals), record.slice(equals + 1));
+    at += length;
+  }
+  return records;
+}
+
+/** What a PAX header says of the entry after it: the name or the size its USTAR header could not hold. */
+export interface PaxOverride {
+  path: string | null;
+  size: number | null;
+}
+
+export const NO_PAX_OVERRIDE: PaxOverride = { path: null, size: null };
+
+export function paxOverride(body: Buffer): PaxOverride {
+  const records = paxRecords(body);
+  const size = records.get(TAR.paxSizeKey);
+  const readSize = size === undefined || !DECIMAL_DIGITS.test(size) ? Number.NaN : Number(size);
+  return { path: records.get(TAR.paxPathKey) ?? null, size: size === undefined ? null : readSize };
+}
+
+function readText(block: Buffer, field: Field): string {
   const bytes = block.subarray(field.offset, field.offset + field.length);
   const end = bytes.indexOf(0);
   return bytes.subarray(0, end < 0 ? bytes.length : end).toString("utf8");
@@ -77,15 +129,15 @@ function fullName(block: Buffer): string {
 export const parseHeader = (block: Buffer): TarHeader => ({
   name: fullName(block),
   type: readText(block, TAR.fields.type) || TAR.types.file,
-  mode: readOctal(block, TAR.fields.mode),
-  uid: readOctal(block, TAR.fields.uid),
-  gid: readOctal(block, TAR.fields.gid),
-  size: readOctal(block, TAR.fields.size),
+  mode: readNumber(block, TAR.fields.mode),
+  uid: readNumber(block, TAR.fields.uid),
+  gid: readNumber(block, TAR.fields.gid),
+  size: readNumber(block, TAR.fields.size),
   linkName: readText(block, TAR.fields.linkName),
 });
 
 /** When an entry last changed, in seconds since 1970, as the archive holds it. */
-export const modifiedOf = (block: Buffer) => readOctal(block, TAR.fields.modified);
+export const modifiedOf = (block: Buffer) => readNumber(block, TAR.fields.modified);
 
 /**
  * Reads an archive as it streams in, to its first real entry: its header, and its content when it is a file
@@ -97,6 +149,8 @@ export async function readFirstEntry(
 ): Promise<{ header: TarHeader; content: Buffer | null } | null> {
   let buffered = Buffer.alloc(0);
   let header: TarHeader | null = null;
+  let override = NO_PAX_OVERRIDE;
+  let longName: string | null = null;
   for await (const chunk of stream) {
     buffered = Buffer.concat([buffered, chunk]);
     while (header === null && buffered.length >= TAR.blockBytes) {
@@ -105,21 +159,28 @@ export async function readFirstEntry(
         return null;
       }
       const parsed = parseHeader(block);
-      const skipped = TAR.blockBytes + parsed.size + padding(parsed.size);
       if (!TAR.extendedTypes.has(parsed.type)) {
-        header = parsed;
+        header = { ...parsed, name: override.path ?? longName ?? parsed.name, size: override.size ?? parsed.size };
         buffered = buffered.subarray(TAR.blockBytes);
         break;
       }
+      // An extended header nobody can measure: nothing after it can be found.
+      if (!isReadableSize(parsed.size)) {
+        return null;
+      }
+      const skipped = TAR.blockBytes + parsed.size + padding(parsed.size);
       if (buffered.length < skipped) {
         break;
       }
+      const body = buffered.subarray(TAR.blockBytes, TAR.blockBytes + parsed.size);
+      if (parsed.type === TAR.types.pax) override = paxOverride(body);
+      if (parsed.type === TAR.types.gnuLongName) longName = body.toString("utf8").replace(/\0+$/u, "");
       buffered = buffered.subarray(skipped);
     }
     if (header === null) {
       continue;
     }
-    const wanted = header.type === TAR.types.file && header.size <= limitBytes;
+    const wanted = header.type === TAR.types.file && isReadableSize(header.size) && header.size <= limitBytes;
     if (!wanted) {
       return { header, content: null };
     }

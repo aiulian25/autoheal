@@ -207,6 +207,29 @@ describe("durable action results", () => {
   });
 });
 
+it("keeps an entry of a kind a later version wrote, sends none of it, and blocks its container while unfinished", async () => {
+  const RECORD = "autoheal.result.record";
+  const { store, volumes } = guardStateFixture();
+  const journal = await ResultJournal.open(store);
+  const id = randomUUID();
+  await journal.reserve("job", id, "app");
+  await journal.complete(reportFor("job", id));
+  const later = { id: "later-1", target: "web", kind: "rollout", report: null, step: 3 };
+  const [volume] = [...volumes.values()];
+  const record = JSON.parse(volume!.Labels![RECORD]!) as { entries: unknown[] };
+  record.entries.push(later);
+  volume!.Labels = { ...volume!.Labels, [RECORD]: JSON.stringify(record) };
+
+  const reopened = await ResultJournal.open(store);
+  const send = vi.fn(async () => undefined);
+  await reopened.flush(kinds, send);
+
+  expect(send).toHaveBeenCalledTimes(1);
+  await expect(reopened.reserve("job", randomUUID(), "web")).rejects.toThrow("requires reconciliation");
+  const saved = JSON.parse([...volumes.values()].at(-1)!.Labels![RECORD]!) as { entries: unknown[] };
+  expect(saved.entries).toEqual([later]);
+});
+
 it("does not deliver a result while its durable publication is still pending", async () => {
   const f = guardStateFixture();
   const journal = await ResultJournal.open(f.store);

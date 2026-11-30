@@ -12,7 +12,6 @@ export function ChoiceCard<Value extends string>({
   name,
   choices,
   chosen,
-  disabled,
   onChoose,
   children,
 }: {
@@ -20,7 +19,6 @@ export function ChoiceCard<Value extends string>({
   name: string;
   choices: readonly Choice<Value>[];
   chosen: Value;
-  disabled: boolean;
   onChoose: (value: Value) => void;
   children?: ReactNode;
 }) {
@@ -36,7 +34,6 @@ export function ChoiceCard<Value extends string>({
               name={name}
               value={choice.value}
               checked={chosen === choice.value}
-              disabled={disabled}
               onChange={() => onChoose(choice.value)}
             />
             <span className="choice-words">

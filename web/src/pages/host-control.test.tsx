@@ -24,7 +24,7 @@ describe("what Autoheal may do on a host", () => {
       [CONTROL]: controlView(),
       [`PUT ${CONTROL}`]: controlView({ restartDefault: "restart" }),
     });
-    show(<HostControl host={alder(true)} admin />);
+    show(<HostControl host={alder(true)} />);
 
     expect(await screen.findByText(/This host's .env keeps DRY_RUN on/)).toBeTruthy();
     const dies = screen.getByRole("radiogroup", { name: "When a container dies" });
@@ -49,20 +49,10 @@ describe("what Autoheal may do on a host", () => {
     const last = { status: "succeeded", outcome: "Removed 3 images (24 MB).", createdAt: Date.now() } as JobView;
     const inTwoDays = Date.now() + 2 * 24 * 60 * 60 * 1000;
     serve({ [CONTROL]: controlView({ imageCleanup: "weekly", nextCleanupAt: inTwoDays, lastCleanup: last }) });
-    show(<HostControl host={alder(false)} admin />);
+    show(<HostControl host={alder(false)} />);
 
     expect(await screen.findByText(/^Next run \w+day\. Images still in use are always kept\.$/)).toBeTruthy();
     expect(screen.getByLabelText(/Also clear Docker's build cache/)).toBeTruthy();
     expect(screen.getByText(/Removed 3 images \(24 MB\)\./)).toBeTruthy();
-  });
-
-  it("lets a viewer read it and change nothing", async () => {
-    serve({ [CONTROL]: controlView() });
-    show(<HostControl host={alder(false)} admin={false} />);
-
-    expect(((await screen.findByLabelText(/How often/)) as HTMLSelectElement).disabled).toBe(true);
-    for (const radio of screen.getAllByRole("radio")) {
-      expect((radio as HTMLInputElement).disabled).toBe(true);
-    }
   });
 });

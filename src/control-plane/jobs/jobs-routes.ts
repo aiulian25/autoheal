@@ -8,7 +8,6 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ERRORS, API_ROUTES, JOB_QUERY } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
   COMPOSE_PROJECT_PATTERN,
   DIGEST_PATTERN,
   HOST_PACKAGE_ACTIONS,
@@ -96,7 +95,7 @@ export function registerJobsRoutes(
   stackDrift: StackDriftService,
   topology?: Pick<TopologyService, "consume" | "consumeImpact">,
 ) {
-  app.post(API_ROUTES.containerActions, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.containerActions, async (request) => {
     const { hostId, containerName } = parseBody(containerParameters, request.params);
     const { action, taskId, previewId } = parseBody(containerActionBody, request.body);
     if (previewId && !topology) throw new DomainError(API_ERRORS.topologyUnavailable);
@@ -114,7 +113,7 @@ export function registerJobsRoutes(
   });
 
   // About the host as a whole: its images, or its own packages. There is no one container to name.
-  app.post(API_ROUTES.hostActions, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.hostActions, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const body = parseBody(hostActionBody, request.body);
     const author = { kind: "user", actor: actorOf(request) } as const;
@@ -143,7 +142,7 @@ export function registerJobsRoutes(
   });
 
   // Several containers' new images, one at a time; and the host's latest such run, going or ended.
-  app.post(API_ROUTES.containerUpdates, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.containerUpdates, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { names, previews } = parseBody(updateRunBody, request.body);
     if (
@@ -172,12 +171,12 @@ export function registerJobsRoutes(
     updateRuns.latest(parseBody(hostParameters, request.params).hostId),
   );
 
-  app.post(API_ROUTES.stackRestart, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.post(API_ROUTES.stackRestart, async (request) => {
     const { hostId, stack } = parseBody(stackParameters, request.params);
     return stackRestarts.start(actorOf(request), hostId, stack);
   });
 
-  app.get(API_ROUTES.stackDrift, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.get(API_ROUTES.stackDrift, async (request) =>
     stackDrift.ofHost(parseBody(hostParameters, request.params).hostId),
   );
 

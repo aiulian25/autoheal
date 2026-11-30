@@ -9,11 +9,11 @@ import { settingsQuery } from "../queries.js";
 import { RunnerBehind } from "./runner-behind.js";
 
 const text = TEXT.ssh;
-const sessionAs = (role: "admin" | "viewer"): SessionView => ({
-  user: { id: "u1", username: "admin", role, mustChangePassword: false, totpEnabled: true },
+const session: SessionView = {
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
-});
+};
 const host = (runnerVersion: string | null, runnerUpdate: HostView["runnerUpdate"]) =>
   ({ id: "h1", label: "Alder", kind: "runner", runnerVersion, runnerUpdate }) as HostView;
 
@@ -42,13 +42,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function show(
-  runnerVersion: string | null,
-  role: "admin" | "viewer" = "admin",
-  runnerUpdate: HostView["runnerUpdate"] = null,
-) {
+function show(runnerVersion: string | null, runnerUpdate: HostView["runnerUpdate"] = null) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } } });
-  client.setQueryData(SESSION_QUERY_KEY, sessionAs(role));
+  client.setQueryData(SESSION_QUERY_KEY, session);
   client.setQueryData(settingsQuery.queryKey, { version: "1.2.0+new" } as never);
   render(
     <QueryClientProvider client={client}>
@@ -79,15 +75,8 @@ it("asks that runner to update itself, naming no image, and says what happens ne
   expect(screen.queryByRole("button", { name: text.updateRunner })).toBeNull();
 });
 
-it("offers the button to admins only; anyone still sees the runner is behind", () => {
-  show("1.0.0+old", "viewer");
-
-  expect(screen.getByText(text.runnerBehind("1.0.0+old", "1.2.0+new"))).toBeTruthy();
-  expect(screen.queryByRole("button", { name: text.updateRunner })).toBeNull();
-});
-
 it("keeps an update's watch, then how it went, once the runner is level, offering no other update", () => {
-  show("1.2.0+new", "admin", { state: RUNNER_UPDATE_REPORT.state.running, finishedAt: null, message: null });
+  show("1.2.0+new", { state: RUNNER_UPDATE_REPORT.state.running, finishedAt: null, message: null });
   expect(screen.getByText(text.runnerUpdating)).toBeTruthy();
   expect(screen.queryByRole("button", { name: text.updateRunner })).toBeNull();
   expect(screen.queryByText(text.runnerBehind("1.2.0+new", "1.2.0+new"))).toBeNull();
@@ -95,18 +84,18 @@ it("keeps an update's watch, then how it went, once the runner is level, offerin
 
   const finishedAt = Date.now() - 5 * 60_000;
   const said = "The new version started, but its health check did not pass in time.";
-  show("1.2.0+new", "admin", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: said });
+  show("1.2.0+new", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: said });
   expect(screen.getByText(text.runnerUpdateFailed(said))).toBeTruthy();
   expect(screen.queryByRole("button", { name: text.updateRunner })).toBeNull();
   cleanup();
 
-  show("1.2.0+new", "admin", { state: RUNNER_UPDATE_REPORT.state.succeeded, finishedAt, message: "Updated." });
+  show("1.2.0+new", { state: RUNNER_UPDATE_REPORT.state.succeeded, finishedAt, message: "Updated." });
   expect(screen.queryByRole("status")).toBeNull();
 });
 
 it("lets a level runner's failed update from long ago go", () => {
   const finishedAt = Date.now() - RUNNER_UPDATE_SHOWN_MILLISECONDS - 60_000;
-  show("1.2.0+new", "admin", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: "Long ago." });
+  show("1.2.0+new", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: "Long ago." });
   expect(screen.queryByRole("status")).toBeNull();
 });
 
@@ -119,7 +108,7 @@ it("says nothing when the runner already runs Autoheal's release", () => {
 it("says why the runner's last update from here did not go through, and when, beside the button to try again", () => {
   const finishedAt = Date.now() - 5 * 60_000;
   const said = "The new version did not become healthy, so the old one was started again.";
-  show("1.0.0+old", "admin", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: said });
+  show("1.0.0+old", { state: RUNNER_UPDATE_REPORT.state.failed, finishedAt, message: said });
 
   expect(screen.getByText(text.runnerUpdateFailed(said))).toBeTruthy();
   expect(screen.getByText(timeAgo(finishedAt))).toBeTruthy();
@@ -127,11 +116,11 @@ it("says why the runner's last update from here did not go through, and when, be
 });
 
 it("says an update is under way while its helper works, and nothing more of one that went through", () => {
-  show("1.0.0+old", "admin", { state: RUNNER_UPDATE_REPORT.state.running, finishedAt: null, message: null });
+  show("1.0.0+old", { state: RUNNER_UPDATE_REPORT.state.running, finishedAt: null, message: null });
   expect(screen.getByText(text.runnerUpdating)).toBeTruthy();
   cleanup();
 
-  show("1.0.0+old", "admin", { state: RUNNER_UPDATE_REPORT.state.succeeded, finishedAt: 1, message: "Updated." });
+  show("1.0.0+old", { state: RUNNER_UPDATE_REPORT.state.succeeded, finishedAt: 1, message: "Updated." });
   expect(screen.queryByText(text.runnerUpdating)).toBeNull();
   expect(screen.queryByText(/did not go through/)).toBeNull();
   expect(screen.queryByText("Updated.")).toBeNull();

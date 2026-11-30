@@ -1,13 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
-import {
-  ACCESS_ADMIN,
-  AGENT_DISPATCH_LIMIT,
-  HOST_PACKAGE_LIMIT,
-  IMAGE_TAG_PATTERN,
-  REPORT_LIMITS,
-} from "../../shared/constants.js";
+import { AGENT_DISPATCH_LIMIT, HOST_PACKAGE_LIMIT, IMAGE_TAG_PATTERN, REPORT_LIMITS } from "../../shared/constants.js";
 import { packageNameSchema } from "../../shared/protocol.js";
 import { parseBody } from "../http/errors.js";
 import { actorOf } from "../http/request-context.js";
@@ -42,7 +36,7 @@ const dispatchBody = z
   );
 
 export function registerAgentRoutes(app: FastifyInstance, dispatch: DispatchService) {
-  app.post(API_ROUTES.agentDispatch, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.post(API_ROUTES.agentDispatch, async (request) =>
     dispatch.dispatch(actorOf(request), parseBody(dispatchBody, request.body)),
   );
 }

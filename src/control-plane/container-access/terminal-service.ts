@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { API_ERRORS, type TerminalView } from "../../shared/api.js";
 import {
-  ACCESS_ADMIN,
+  ACCESS_FULL,
   AUDIT_ACTIONS,
   CONTAINER_STATE_RUNNING,
   TARGET_CONTAINER,
@@ -92,7 +92,7 @@ export class TerminalService {
     containerName: string,
     start: TerminalSize,
   ): TerminalView {
-    if (!this.sessions.isLive(session.tokenHash, ACCESS_ADMIN)) {
+    if (!this.sessions.isLive(session.tokenHash, ACCESS_FULL)) {
       throw new DomainError(API_ERRORS.terminalNotFound);
     }
     const container = this.access.require(hostId, containerName, actor.userId);
@@ -104,7 +104,7 @@ export class TerminalService {
 
   /** A shell on the host itself, for the owner, on a host whose .env lets one open: as whom it runs there. */
   openHost(actor: Actor, session: ResolvedSession, hostId: string, start: TerminalSize): TerminalView {
-    if (!this.sessions.isLive(session.tokenHash, ACCESS_ADMIN) || this.access.requireHostShell === undefined) {
+    if (!this.sessions.isLive(session.tokenHash, ACCESS_FULL) || this.access.requireHostShell === undefined) {
       throw new DomainError(API_ERRORS.terminalNotFound);
     }
     const { user } = this.access.requireHostShell(hostId, actor.userId);
@@ -310,7 +310,7 @@ export class TerminalService {
   }
 
   private checkOwner(terminal: Terminal) {
-    if (terminal.end !== null || this.sessions.isLive(terminal.ownerTokenHash, ACCESS_ADMIN)) return;
+    if (terminal.end !== null || this.sessions.isLive(terminal.ownerTokenHash, ACCESS_FULL)) return;
     // Nothing queued before revocation may reach the shell, nor may its output be replayed.
     terminal.typed = [];
     terminal.size = null;

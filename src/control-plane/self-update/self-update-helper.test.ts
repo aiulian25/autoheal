@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -476,6 +476,16 @@ describe("Autoheal's update helper", () => {
       expect(copy.prepare("SELECT count(*) AS rows FROM kept").get()).toEqual({ rows: 1 });
       copy.close();
       expect(readFileSync(snapshot.path).length).toBeGreaterThan(0);
+    });
+
+    it("leaves no side file of its working copies behind, taking the copy or putting it back", async () => {
+      const files = new SelfUpdateDatabaseFiles(data);
+      const snapshot = await files.snapshot();
+      schema(NEW_SCHEMA);
+
+      expect(files.restoreIfNeeded(snapshot)).toBe(true);
+
+      expect(readdirSync(data).filter((name) => name.includes(".next"))).toEqual([]);
     });
   });
 

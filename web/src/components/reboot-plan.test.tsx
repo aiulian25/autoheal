@@ -14,7 +14,7 @@ import { RebootPlanPanel } from "./reboot-plan.js";
 
 const text = TEXT.rebootPlans;
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };

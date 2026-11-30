@@ -69,13 +69,11 @@ export function DecisionRow({
   incident,
   host,
   container,
-  admin,
   onHandOver,
 }: {
   incident: IncidentSummaryView;
   host: HostView | undefined;
   container: ContainerView | undefined;
-  admin: boolean;
   onHandOver: HandOver;
 }) {
   const detail = useQuery(incidentQuery(incident.id));
@@ -86,7 +84,7 @@ export function DecisionRow({
   const nameId = useId();
   const text = TEXT.attention;
   const escalated = incident.action === ACTION_ESCALATE;
-  const decidable = admin && incident.status === INCIDENT_STATUS.awaitingApproval;
+  const decidable = incident.status === INCIDENT_STATUS.awaitingApproval;
   const handable = decidable && incidentHandable(host, container);
   const item = incidentItem(incident.id);
   const used = host?.restartBudget[incident.containerName] ?? 0;

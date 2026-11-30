@@ -340,7 +340,7 @@ describe("reaching inside containers", () => {
       expect(controlPlane.stdout.join("")).not.toContain("SyntheticRevokedOutput");
     });
 
-    it.each(["logout", "idle expiry", "absolute expiry", "deactivated", "demoted", "password reset", "second factor"])(
+    it.each(["logout", "idle expiry", "absolute expiry", "deactivated", "password reset", "second factor"])(
       "closes quiet shells and waiting runner polls after %s without extending session lifetime",
       async (change) => {
         const owner = controlPlane.services.sessions.resolve(admin.sessionToken!)!;
@@ -364,8 +364,6 @@ describe("reaching inside containers", () => {
             .run();
         if (change === "deactivated")
           database.update(users).set({ status: "deactivated" }).where(eq(users.id, owner.user.id)).run();
-        if (change === "demoted")
-          database.update(users).set({ role: "viewer" }).where(eq(users.id, owner.user.id)).run();
         if (change === "password reset")
           database.update(users).set({ mustChangePassword: true }).where(eq(users.id, owner.user.id)).run();
         if (change === "second factor")

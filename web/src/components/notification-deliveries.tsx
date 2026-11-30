@@ -20,7 +20,7 @@ import { ErrorNotice, Loading, TimeAgo } from "./common.js";
 const inbox = TEXT.notificationInbox;
 const routing = TEXT.notificationRouting;
 
-export function NotificationDeliveryInbox({ admin, incidentId }: { admin: boolean; incidentId?: string }) {
+export function NotificationDeliveryInbox({ incidentId }: { incidentId?: string }) {
   const [open, setOpen] = useState(false);
   const client = useQueryClient();
   const query = useQuery({
@@ -85,7 +85,7 @@ export function NotificationDeliveryInbox({ admin, incidentId }: { admin: boolea
                         {inbox.open(event.resourceKind)}
                       </Link>
                     )}
-                    {admin && event.acknowledgedAt === null && (
+                    {event.acknowledgedAt === null && (
                       <button type="button" disabled={busy} onClick={() => acknowledge.mutate(event.id)}>
                         {inbox.acknowledge}
                       </button>
@@ -101,7 +101,7 @@ export function NotificationDeliveryInbox({ admin, incidentId }: { admin: boolea
                   {event.deliveries.length === 0 ? (
                     <div>
                       <p className="muted">{inbox.noChannel}</p>
-                      {admin && event.acknowledgedAt === null && (
+                      {event.acknowledgedAt === null && (
                         <button type="button" disabled={busy} onClick={() => route.mutate(event.id)}>
                           {inbox.queue}
                         </button>
@@ -118,7 +118,7 @@ export function NotificationDeliveryInbox({ admin, incidentId }: { admin: boolea
                             <th>{inbox.columns.lastAttempt}</th>
                             <th>{inbox.columns.accepted}</th>
                             <th>{inbox.columns.nextAttempt}</th>
-                            {admin && <th>{inbox.columns.recovery}</th>}
+                            {<th>{inbox.columns.recovery}</th>}
                           </tr>
                         </thead>
                         <tbody>
@@ -147,15 +147,13 @@ export function NotificationDeliveryInbox({ admin, incidentId }: { admin: boolea
                               <td>
                                 <TimeAgo timestamp={delivery.nextAttemptAt} />
                               </td>
-                              {admin && (
-                                <td>
-                                  {delivery.status === "failed" && event.acknowledgedAt === null && (
-                                    <button type="button" disabled={busy} onClick={() => retry.mutate(delivery.id)}>
-                                      {inbox.retry}
-                                    </button>
-                                  )}
-                                </td>
-                              )}
+                              <td>
+                                {delivery.status === "failed" && event.acknowledgedAt === null && (
+                                  <button type="button" disabled={busy} onClick={() => retry.mutate(delivery.id)}>
+                                    {inbox.retry}
+                                  </button>
+                                )}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -185,7 +183,7 @@ const minuteValue = (value: string) => {
 };
 const toggle = <Value,>(values: Value[], value: Value, checked: boolean) =>
   checked ? [...values, value] : values.filter((item) => item !== value);
-export function NotificationRoutingEditor({ admin }: { admin: boolean }) {
+export function NotificationRoutingEditor() {
   const [draft, setDraft] = useState<NotificationRule[] | null>(null);
   const client = useQueryClient();
   const current = useQuery({
@@ -208,7 +206,7 @@ export function NotificationRoutingEditor({ admin }: { admin: boolean }) {
     <SettingsFold title={routing.title} state={countState(current.data?.rules, routing.count)}>
       <p className="small muted">{routing.explanation}</p>
       {!current.data && !current.error && <Loading />}
-      <fieldset disabled={!admin || save.isPending}>
+      <fieldset disabled={save.isPending}>
         <legend>{routing.rules}</legend>
         {rules.map((rule, index) => (
           <section className="section" key={rule.id}>
@@ -361,35 +359,33 @@ export function NotificationRoutingEditor({ admin }: { admin: boolean }) {
             </div>
           </section>
         ))}
-        {admin && (
-          <div className="row">
-            <button
-              type="button"
-              disabled={rules.length >= NOTIFICATION_ROUTING_LIMITS.rules}
-              onClick={() =>
-                setDraft([
-                  ...rules,
-                  {
-                    id: crypto.randomUUID(),
-                    hostId: null,
-                    priorities: ["urgent", "high"],
-                    channels: [...NOTIFICATION_KINDS],
-                    quietStartMinute: null,
-                    quietEndMinute: null,
-                    urgentOverride: true,
-                    escalateAfterMinutes: null,
-                    escalationChannels: [],
-                  },
-                ])
-              }
-            >
-              {routing.add}
-            </button>
-            <button type="button" className="primary" disabled={invalid || !current.data} onClick={() => save.mutate()}>
-              {routing.save}
-            </button>
-          </div>
-        )}
+        <div className="row">
+          <button
+            type="button"
+            disabled={rules.length >= NOTIFICATION_ROUTING_LIMITS.rules}
+            onClick={() =>
+              setDraft([
+                ...rules,
+                {
+                  id: crypto.randomUUID(),
+                  hostId: null,
+                  priorities: ["urgent", "high"],
+                  channels: [...NOTIFICATION_KINDS],
+                  quietStartMinute: null,
+                  quietEndMinute: null,
+                  urgentOverride: true,
+                  escalateAfterMinutes: null,
+                  escalationChannels: [],
+                },
+              ])
+            }
+          >
+            {routing.add}
+          </button>
+          <button type="button" className="primary" disabled={invalid || !current.data} onClick={() => save.mutate()}>
+            {routing.save}
+          </button>
+        </div>
       </fieldset>
       {invalid && <p className="notice warning">{routing.invalid}</p>}
       <ErrorNotice error={current.error ?? hosts.error ?? save.error} />

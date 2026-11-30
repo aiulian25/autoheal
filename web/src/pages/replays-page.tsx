@@ -15,7 +15,6 @@ import { RulesTabs } from "../components/section-tabs.js";
 import { PATHS, REPLAY_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { actionText } from "../format.js";
 import { ollamaQuery, ollamaServersQuery, ollamaSettingsQuery } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { replayLink } from "./management-links.js";
 
 /**
@@ -79,16 +78,15 @@ function StartReplay() {
 }
 
 export function ReplaysPage() {
-  const session = useSignedInSession();
   const navigate = useNavigate();
   const replays = useQuery({ queryKey: ["replays"], queryFn: () => api<ReplayRunView[]>("GET", API_ROUTES.replays) });
   return (
     <div className="page">
       <PageHeader title={TEXT.nav.rules} lede={TEXT.replays.explanation}>
-        {isAdmin(session) && <StartReplay />}
+        <StartReplay />
       </PageHeader>
       <RulesTabs />
-      <PolicyRehearsal admin={isAdmin(session)} />
+      <PolicyRehearsal />
       {replays.data === undefined && <Loading />}
       {replays.data?.length === 0 && <p className="muted">{TEXT.replays.empty}</p>}
       {replays.data !== undefined && replays.data.length > 0 && (
@@ -164,7 +162,6 @@ function UseThisModel({ modelName }: { modelName: string }) {
 
 export function ReplayDetailPage() {
   const { replayId = "" } = useParams();
-  const admin = isAdmin(useSignedInSession());
   const replay = useQuery({
     queryKey: ["replays", replayId],
     queryFn: () => api<ReplayRunView>("GET", apiPath(API_ROUTES.replay, { replayId })),
@@ -196,7 +193,7 @@ export function ReplayDetailPage() {
         <Badge value={run.status} />
       </PageHeader>
       {run.status === REPLAY_RUNNING && <p className="muted">{TEXT.replays.running}</p>}
-      {admin && run.status === REPLAY_FINISHED && <UseThisModel modelName={run.modelName} />}
+      {run.status === REPLAY_FINISHED && <UseThisModel modelName={run.modelName} />}
       <div className="table-wrap">
         <table>
           <thead>

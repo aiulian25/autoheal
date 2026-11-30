@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { sha256Hex } from "../../shared/hash.js";
+import { fileSha256Hex } from "../../shared/hash.js";
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { API_ERRORS, type BackupView } from "../../shared/api.js";
@@ -32,7 +32,7 @@ import type { Actor, AuditLog } from "../audit/audit-log.js";
 import { openReadOnly, type DatabaseHandle } from "../database/connection.js";
 import { schemaVersionOf } from "../database/migrations/index.js";
 import { DomainError } from "../domain-error.js";
-import { decryptBackup, encryptBackup } from "./backup-crypto.js";
+import { decryptToFile, encryptFile } from "./backup-crypto.js";
 
 export interface BackupSettings {
   dataDirectory: string;
@@ -85,13 +85,13 @@ export class BackupService {
     const uniqueId = randomBytes(BACKUP_ID_LENGTH / HEX_CHARACTERS_PER_BYTE).toString("hex");
     const fileName = `${BACKUP_FILE_PREFIX}${fileStamp(new Date(createdAt))}-${uniqueId}${BACKUP_EXTENSION}`;
     const snapshot = join(this.temporaryDirectory, `${fileName}${SNAPSHOT_SUFFIX}`);
+    const target = join(this.backupsDirectory, fileName);
+    const partial = `${target}${PARTIAL_EXTENSION}`;
     try {
       this.databaseHandle.sqlite.prepare("VACUUM INTO ?").run(snapshot);
-      const encrypted = await encryptBackup(await readFile(snapshot), this.settings.backupPassphrase);
-      const verified = await this.verify(encrypted, snapshot);
-      const target = join(this.backupsDirectory, fileName);
-      await writeFile(`${target}${PARTIAL_EXTENSION}`, encrypted);
-      await rename(`${target}${PARTIAL_EXTENSION}`, target);
+      await encryptFile(snapshot, partial, this.settings.backupPassphrase);
+      const verified = await this.verify(partial, snapshot);
+      await rename(partial, target);
       const manifest: BackupView = {
         fileName,
         createdAt,
@@ -99,8 +99,8 @@ export class BackupService {
         origin,
         schemaVersion: verified.schemaVersion,
         appVersion: APP_VERSION,
-        sha256: sha256Hex(encrypted),
-        sizeBytes: encrypted.length,
+        sha256: await fileSha256Hex(target),
+        sizeBytes: (await stat(target)).size,
         integrityCheck: verified.integrity,
         offboxCopied: false,
       };
@@ -115,6 +115,7 @@ export class BackupService {
       return manifest;
     } finally {
       await rm(snapshot, { force: true });
+      await rm(partial, { force: true });
     }
   }
 
@@ -152,10 +153,10 @@ export class BackupService {
     return path;
   }
 
-  private async verify(encrypted: Uint8Array, snapshot: string) {
+  private async verify(encryptedPath: string, snapshot: string) {
     const check = `${snapshot}${CHECK_SUFFIX}`;
     try {
-      await writeFile(check, await decryptBackup(encrypted, this.settings.backupPassphrase));
+      await decryptToFile(encryptedPath, check, this.settings.backupPassphrase);
       const result = inspectSnapshot(check);
       if (result.integrity !== INTEGRITY_OK) {
         throw new Error(BACKUP_MESSAGES.integrityFailed(result.integrity));

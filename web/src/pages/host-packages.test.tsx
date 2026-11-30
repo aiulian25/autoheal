@@ -111,13 +111,11 @@ function serve(packages: HostPackagesView, hosts: readonly Partial<HostView>[] =
   return { fetch, served };
 }
 
-function show(packages: HostPackagesView, admin = true, element?: ReactNode, hosts: readonly Partial<HostView>[] = []) {
+function show(packages: HostPackagesView, element?: ReactNode, hosts: readonly Partial<HostView>[] = []) {
   const answers = serve(packages, hosts);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      {element ?? <HostPackages hostId="h1" admin={admin} />}
-    </QueryClientProvider>,
+    <QueryClientProvider client={queryClient}>{element ?? <HostPackages hostId="h1" />}</QueryClientProvider>,
   );
   // The host's packages as they are now, as the page's next refresh would bring them.
   const refresh = async (changed: HostPackagesView) => {
@@ -162,10 +160,10 @@ describe("a host's packages, as drawn, with the details a click away", () => {
 
   it("tells an SSH host's admin to choose its setting on its own card, where a runner host's says its .env", async () => {
     const off = view({ facts: facts({ setting: "off" }) });
-    show(off, true, undefined, [{ id: "h1", kind: "ssh" }]);
+    show(off, undefined, [{ id: "h1", kind: "ssh" }]);
     expect(await screen.findByText(TEXT.hostPackages.allowedOverSsh.off)).toBeTruthy();
     cleanup();
-    show(off, true, undefined, [{ id: "h1", kind: "runner" }]);
+    show(off, undefined, [{ id: "h1", kind: "runner" }]);
     expect(await screen.findByText(TEXT.hostPackages.allowed.off)).toBeTruthy();
   });
 
@@ -183,11 +181,11 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       return (
         <>
           <div ref={setBar} data-testid="bar" />
-          <HostPackages hostId="h1" admin actionsIn={bar} />
+          <HostPackages hostId="h1" actionsIn={bar} />
         </>
       );
     }
-    const { fetch } = show(view(), true, <InABar />);
+    const { fetch } = show(view(), <InABar />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
 
@@ -213,10 +211,9 @@ describe("a host's packages, as drawn, with the details a click away", () => {
   it("disables every host package mutation immediately, through acceptance and the running job", async () => {
     const { fetch } = show(
       view({ needsRepair: true, rebootRequired: true, removable: [{ name: "old-library", installed: "1" }] }),
-      true,
       <>
-        <RebootWarning hostId="h1" hostLabel="Alder" admin />
-        <HostPackages hostId="h1" admin />
+        <RebootWarning hostId="h1" hostLabel="Alder" />
+        <HostPackages hostId="h1" />
       </>,
     );
     const respond = fetch.getMockImplementation()!;
@@ -257,7 +254,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     });
     const page = (visible: boolean) => (
       <QueryClientProvider client={queryClient}>
-        {visible ? <HostPackages hostId="h1" admin /> : <p>Another page</p>}
+        {visible ? <HostPackages hostId="h1" /> : <p>Another page</p>}
       </QueryClientProvider>
     );
     fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
@@ -403,19 +400,13 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(await screen.findByText(/^\.\. It failed: E: Sub-process/)).toBeTruthy();
   });
 
-  it("lets an admin tick and install where the host lists its updates, and offers nothing to a viewer", async () => {
+  it("lets a person tick and install where the host lists its updates", async () => {
     const { fetch } = show(view({ facts: facts({ setting: "check" }), automatic: [] }));
     expect(await screen.findByText(/Tick what to install and install it from here/)).toBeTruthy();
     expect(screen.getAllByRole("checkbox").length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole("button", { name: /Install now/ }));
     await waitFor(() => expect(posted(fetch)).toHaveLength(1));
     expect(posted(fetch)[0]).toMatchObject({ action: "upgrade_packages" });
-    cleanup();
-
-    show(view(), false);
-    expect(await screen.findByRole("button", { name: "openssl" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Install/ })).toBeNull();
-    expect(screen.queryByRole("checkbox")).toBeNull();
   });
 
   it("offers to remove what nothing needs any more, naming it first", async () => {
@@ -504,10 +495,10 @@ describe("the reboot warning", () => {
     vi.unstubAllGlobals();
   });
 
-  const warning = (admin: boolean) => <RebootWarning hostId="h1" hostLabel="Alder" admin={admin} />;
+  const warning = () => <RebootWarning hostId="h1" hostLabel="Alder" />;
 
   it("says a reboot waits, and reboots once asked twice", async () => {
-    const { fetch } = show(view({ facts: facts({ rebootPackages: ["libc6"] }) }), true, warning(true));
+    const { fetch } = show(view({ facts: facts({ rebootPackages: ["libc6"] }) }), warning());
 
     expect(await screen.findByText(/^Warning! Recent package updates/)).toBeTruthy();
     expect(screen.getByText("It waits for libc6. Kernel 6.8.0-90-generic starts at the next boot.")).toBeTruthy();
@@ -519,11 +510,10 @@ describe("the reboot warning", () => {
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "reboot", packages: [] }]));
   });
 
-  it("shows whenever the host says one is needed, hides when asked, and offers no reboot to a viewer", async () => {
-    show(view({ rebootRequired: true, facts: facts({ kernelWaiting: null }) }), false, warning(false));
+  it("shows whenever the host says one is needed, and hides when asked", async () => {
+    show(view({ rebootRequired: true, facts: facts({ kernelWaiting: null }) }), warning());
 
     expect(await screen.findByText(/^Warning! Recent package updates/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Reboot now" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Hide alert" }));
     expect(screen.queryByText(/^Warning!/)).toBeNull();
   });
@@ -544,17 +534,17 @@ describe("the reboot warning", () => {
       createdAt: checkedAt - 1,
       outcome: "Rebooting the host now.",
     });
-    show(view({ rebootRequired: true, checkedAt, recent: [refused, older] }), true, warning(true));
+    show(view({ rebootRequired: true, checkedAt, recent: [refused, older] }), warning());
     expect(await screen.findByText("Not rebooting: a Proxmox backup is running on this node.")).toBeTruthy();
     cleanup();
 
-    show(view({ rebootRequired: true, checkedAt, recent: [older] }), true, warning(true));
+    show(view({ rebootRequired: true, checkedAt, recent: [older] }), warning());
     expect(await screen.findByText(/^Warning! Recent package updates/)).toBeTruthy();
     expect(screen.queryByText("Rebooting the host now.")).toBeNull();
   });
 
   it("says nothing while no reboot waits", async () => {
-    const { fetch } = show(view({ facts: facts({ kernelWaiting: null }) }), true, warning(true));
+    const { fetch } = show(view({ facts: facts({ kernelWaiting: null }) }), warning());
     await waitFor(() => expect(fetch).toHaveBeenCalled());
     expect(screen.queryByText(/^Warning!/)).toBeNull();
   });

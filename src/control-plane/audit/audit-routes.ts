@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES, AUDIT_QUERY } from "../../shared/api.js";
-import { ACCESS_ADMIN, AUDIT_LIST_LIMIT } from "../../shared/constants.js";
+import { AUDIT_LIST_LIMIT } from "../../shared/constants.js";
 import { parseBody } from "../http/errors.js";
 import type { AuditLog } from "./audit-log.js";
 
@@ -14,7 +14,7 @@ const listQuery = z
   .refine((query) => (query.before === undefined) === (query.beforeId === undefined));
 
 export function registerAuditRoutes(app: FastifyInstance, auditLog: AuditLog) {
-  app.get(API_ROUTES.audit, { config: { access: ACCESS_ADMIN } }, async (request) => {
+  app.get(API_ROUTES.audit, async (request) => {
     const { limit, before, beforeId } = parseBody(listQuery, request.query);
     const cursor = before === undefined || beforeId === undefined ? undefined : { occurredAt: before, id: beforeId };
     return auditLog.recent(limit, cursor);

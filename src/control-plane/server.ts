@@ -10,14 +10,7 @@ import { registerMaintenanceRoutes } from "./maintenance/maintenance-routes.js";
 import { registerRestoreMaintenance } from "./http/restore-maintenance.js";
 import cookie from "@fastify/cookie";
 import Fastify, { type FastifyInstance } from "fastify";
-import {
-  ACCESS_ADMIN,
-  HEALTH_PATH,
-  HTTP_STATUS,
-  SSH_SESSIONS_PATH,
-  ROLE_ADMIN,
-  USER_INTERFACE_BODY_LIMIT_BYTES,
-} from "../shared/constants.js";
+import { HEALTH_PATH, HTTP_STATUS, SSH_SESSIONS_PATH, USER_INTERFACE_BODY_LIMIT_BYTES } from "../shared/constants.js";
 import type { SettingsView, SshSessionReport } from "../shared/api.js";
 import { API_ROUTES } from "../shared/api.js";
 import { registerApprovalsRoutes } from "./approvals/approvals-routes.js";
@@ -169,17 +162,16 @@ export async function buildUserInterfaceServer(options: UserInterfaceServerOptio
   registerAvailabilityGroupRoutes(app, options.services);
   registerTrustedProxiesRoutes(app, options.services.trustedProxies);
   app.get(API_ROUTES.settings, async (request): Promise<SettingsView> => {
-    const view: SettingsView = { ...options.settings, runnerAddress: options.services.hostsService.runnerAddress() };
-    if (request.authSession!.user.role === ROLE_ADMIN) {
-      view.trustedProxies = options.services.trustedProxies.view(arrivalOf(request));
-      const invalid = options.services.settingsStore.invalidKeys();
-      if (invalid.length > 0) view.invalidSettings = invalid;
-    }
+    const view: SettingsView = {
+      ...options.settings,
+      runnerAddress: options.services.hostsService.runnerAddress(),
+      trustedProxies: options.services.trustedProxies.view(arrivalOf(request)),
+    };
+    const invalid = options.services.settingsStore.invalidKeys();
+    if (invalid.length > 0) view.invalidSettings = invalid;
     return view;
   });
-  app.get(API_ROUTES.dataHousekeeping, { config: { access: ACCESS_ADMIN } }, async () =>
-    options.services.retentionSweep.view(),
-  );
+  app.get(API_ROUTES.dataHousekeeping, async () => options.services.retentionSweep.view());
   await registerWebAssets(app, options.webAssetsDirectory);
   return app;
 }

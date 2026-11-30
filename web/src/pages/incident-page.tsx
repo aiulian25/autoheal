@@ -11,7 +11,6 @@ import { incidentQuery } from "../components/incident-parts.js";
 import { PATHS, TEXT } from "../constants.js";
 import { timeAgo } from "../format.js";
 import { hostContainersQuery, hostsQuery } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { DecisionPanel } from "./incident/decision-panel.js";
 import { Timeline } from "./incident/timeline.js";
 import { LastHalfHour, ContainerCard, EarlierIncidents, RunbookCard } from "./incident/incident-cards.js";
@@ -20,7 +19,6 @@ const text = TEXT.incidentPage;
 
 /** One incident: Ollama's call and the guard's checks, the decision if it waits for one, and every step. */
 export function IncidentDetailPage() {
-  const admin = isAdmin(useSignedInSession());
   const { incidentId = "" } = useParams();
   const incident = useQuery(incidentQuery(incidentId));
   const hosts = useQuery(hostsQuery);
@@ -64,8 +62,8 @@ export function IncidentDetailPage() {
         )}
       </header>
       <DiagnosticsPreview incidentId={view.id} />
-      <NotificationDeliveryInbox incidentId={view.id} admin={admin} />
-      <DecisionPanel incident={view} host={host} container={container} admin={admin} />
+      <NotificationDeliveryInbox incidentId={view.id} />
+      <DecisionPanel incident={view} host={host} container={container} />
       <div className="incident-layout">
         <div className="incident-main">
           <section className="incident-steps" aria-labelledby="incident-steps-title">
@@ -77,7 +75,7 @@ export function IncidentDetailPage() {
         <aside className="attention-side">
           <ContainerCard incident={view} container={container} />
           <EarlierIncidents incident={view} />
-          <RunbookCard incident={view} admin={admin} />
+          <RunbookCard incident={view} />
         </aside>
       </div>
     </div>

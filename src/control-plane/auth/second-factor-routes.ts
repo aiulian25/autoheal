@@ -75,7 +75,7 @@ export function registerSecondFactorRoutes(
         throw sessionEnded();
       }
       reply.setCookie(SESSION_COOKIE_NAME, result.token, sessionCookie);
-      return { ...result.codes, backupPassphrase: passphraseNotice.takeFor(request.authSession!.user.role) };
+      return { ...result.codes, backupPassphrase: passphraseNotice.takeFor() };
     },
   );
 

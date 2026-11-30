@@ -15,7 +15,7 @@ import { SESSION_QUERY_KEY } from "../constants.js";
 
 // The host page's container table and control card in tests: one host, its containers, and what the dashboard answers.
 export const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -142,9 +142,9 @@ export function serve(routes: Record<string, unknown>) {
   return fetch;
 }
 
-export function show(element: ReactNode, currentSession: SessionView = session) {
+export function show(element: ReactNode) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(SESSION_QUERY_KEY, currentSession);
+  queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter([{ path: "/", element }]);
   render(
     <QueryClientProvider client={queryClient}>

@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { proxyAddress } from "../../config/control-plane-config.js";
 import { API_ERRORS, API_ROUTES, type TrustedProxiesView } from "../../shared/api.js";
-import { ACCESS_ADMIN, TRUSTED_PROXY_MAXIMUM_ENTRIES, TRUSTED_PROXY_WIDEST_PREFIX } from "../../shared/constants.js";
+import { TRUSTED_PROXY_MAXIMUM_ENTRIES, TRUSTED_PROXY_WIDEST_PREFIX } from "../../shared/constants.js";
 import { DomainError } from "../domain-error.js";
 import { actorOf, arrivalOf } from "../http/request-context.js";
 import { partsOf, type TrustedProxiesService } from "./trusted-proxies-service.js";
@@ -18,17 +18,13 @@ const trustedProxiesBody = z.object({
 });
 
 export function registerTrustedProxiesRoutes(app: FastifyInstance, trustedProxies: TrustedProxiesService) {
-  app.put(
-    API_ROUTES.trustedProxies,
-    { config: { access: ACCESS_ADMIN } },
-    async (request): Promise<TrustedProxiesView> => {
-      // One answer for any entry it refuses, which the dashboard can say in plain words.
-      const parsed = trustedProxiesBody.safeParse(request.body);
-      if (!parsed.success) {
-        throw new DomainError(API_ERRORS.trustedProxyInvalid);
-      }
-      trustedProxies.save(actorOf(request), [...new Set(parsed.data.addresses)]);
-      return trustedProxies.view(arrivalOf(request));
-    },
-  );
+  app.put(API_ROUTES.trustedProxies, async (request): Promise<TrustedProxiesView> => {
+    // One answer for any entry it refuses, which the dashboard can say in plain words.
+    const parsed = trustedProxiesBody.safeParse(request.body);
+    if (!parsed.success) {
+      throw new DomainError(API_ERRORS.trustedProxyInvalid);
+    }
+    trustedProxies.save(actorOf(request), [...new Set(parsed.data.addresses)]);
+    return trustedProxies.view(arrivalOf(request));
+  });
 }

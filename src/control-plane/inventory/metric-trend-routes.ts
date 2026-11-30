@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
-import { ACCESS_ADMIN } from "../../shared/constants.js";
 import { anomalyFeedbackSchema } from "../../shared/metric-trends.js";
 import { parseBody } from "../http/errors.js";
 import { actorOf } from "../http/request-context.js";
@@ -21,7 +20,7 @@ export function registerMetricTrendRoutes(app: FastifyInstance, rollups: MetricR
     );
     return rollups.anomalies(hostId, containerName ?? null);
   });
-  app.post(API_ROUTES.metricAnomalyFeedback, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.post(API_ROUTES.metricAnomalyFeedback, async (request) =>
     rollups.feedback(
       actorOf(request),
       parseBody(z.object({ anomalyId: z.uuid() }), request.params).anomalyId,

@@ -48,7 +48,6 @@ import {
   type RestartChoice,
   type RESTORE_SOURCE,
   type RestoreSource,
-  type Role,
   type RunbookScope,
   type SafetyProblem,
   type TaskActivityKind,
@@ -579,7 +578,6 @@ export const API_ERRORS = {
   restoreMaintenance: "restore_maintenance",
   restoreNotFound: "restore_not_found",
   payloadTooLarge: "payload_too_large",
-  adminOnly: "admin_only",
   wrongCredentials: "wrong_credentials",
   tooManyAttempts: "too_many_attempts",
   wrongPassword: "wrong_password",
@@ -597,7 +595,6 @@ export const CSRF_HEADER = "x-csrf-token";
 export interface UserView {
   id: string;
   username: string;
-  role: Role;
   mustChangePassword: boolean;
   totpEnabled: boolean;
 }
@@ -635,7 +632,6 @@ export interface AccountSessionView {
 /** The signed-in person's own account, as the account page shows it. */
 export interface OwnAccountView {
   username: string;
-  role: Role;
   // The entry's name in the authenticator app, as it was set up.
   authenticatorName: string;
   recoveryCodesLeft: number;
@@ -1529,12 +1525,12 @@ export interface DataView {
 }
 
 export interface SettingsView {
-  // Admin-only repair notice: known setting keys, never stored values or parser diagnostics.
+  // A repair notice: known setting keys, never stored values or parser diagnostics.
   invalidSettings?: SettingKey[];
   version: string;
   publicBaseUrl: string;
-  // Admin-only: whose word on a client counts, and how the request asking arrived.
-  trustedProxies?: TrustedProxiesView;
+  // Whose word on a client counts, and how the request asking arrived.
+  trustedProxies: TrustedProxiesView;
   offboxBackupsConfigured: boolean;
   // Whether Autoheal made its certificate, or the .env names the operator's own.
   certificate: SecretSource;

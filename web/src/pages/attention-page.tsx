@@ -24,7 +24,7 @@ import {
   ollamaServersQuery,
   overviewQuery,
 } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
+import { useSignedInSession } from "../session.js";
 import { type HandOver, SectionLabel } from "./attention/attention-parts.js";
 import { FleetLine } from "./attention/fleet-line.js";
 import { AllClear, LookAt, SnoozedFold } from "./attention/look-at.js";
@@ -38,7 +38,6 @@ import { SideCard, CardList, AgentPill, ComingUp } from "./attention/side-cards.
  */
 export function AttentionPage() {
   const session = useSignedInSession();
-  const admin = isAdmin(session);
   const board = useQuery(boardQuery);
   const hosts = useQuery(enrolledHostsQuery);
   const containers = useQuery(containersQuery);
@@ -118,7 +117,7 @@ export function AttentionPage() {
         </SideCard>
       ),
     },
-    { id: ATTENTION_CARDS.comingUp, title: text.comingUp, node: <ComingUp admin={admin} /> },
+    { id: ATTENTION_CARDS.comingUp, title: text.comingUp, node: <ComingUp /> },
   ];
   return (
     <div
@@ -151,7 +150,7 @@ export function AttentionPage() {
                   place={place}
                   containers={containers.data ?? []}
                   viewerId={session.user.id}
-                  admin={admin}
+
                   selection={selection}
                   onHandOver={give}
                   handing={handOver.isPending}
@@ -159,16 +158,16 @@ export function AttentionPage() {
               ))}
             </section>
           )}
-          <LookAt places={lookAt} admin={admin} />
+          <LookAt places={lookAt} />
           {places.length === 0 && lookAt.length === 0 && (
             <AllClear board={board.data} containers={containers.data ?? []} />
           )}
-          <SnoozedFold tasks={snoozedTasks(board.data)} admin={admin} />
+          <SnoozedFold tasks={snoozedTasks(board.data)} />
         </div>
         <aside className="attention-side">
           <OllamaCard
             hosts={hosts.data}
-            onHandOver={admin ? give : undefined}
+            onHandOver={give}
             draggingHosts={draggingHosts}
             working={autoheal.length > 0}
           />

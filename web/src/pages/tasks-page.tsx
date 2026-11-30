@@ -14,7 +14,6 @@ import {
   TEXT,
 } from "../constants.js";
 import { liveAware } from "../live-health.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { type Show, taskLink, listQuery } from "./task-queries.js";
 import { TaskPanel } from "./task-panel.js";
 
@@ -172,7 +171,6 @@ function TaskBoard({
  * with its container's actions right there. The address keeps the choice and the filter.
  */
 export function TasksPage() {
-  const session = useSignedInSession();
   const { taskId } = useParams();
   const navigate = useNavigate();
   const [parameters, setParameters] = useSearchParams();
@@ -205,7 +203,9 @@ export function TasksPage() {
   const items = tasks.data ?? [];
   return (
     <div className="page">
-      <PageHeader title={TEXT.tasks.title}>{isAdmin(session) && <NewTask />}</PageHeader>
+      <PageHeader title={TEXT.tasks.title}>
+        <NewTask />
+      </PageHeader>
       <div className="filters">
         <div className="row" role="group" aria-label={TEXT.tasks.showLabel}>
           {Object.values(TASK_SHOW).map((value) => (

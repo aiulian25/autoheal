@@ -245,7 +245,7 @@ it("cuts off a non-reading local HTTP client through Fastify and releases its su
       tokenHash: "owner",
       csrfToken: "csrf",
       secondFactorDone: true,
-      user: { id: "user", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+      user: { id: "user", username: "admin", mustChangePassword: false, totpEnabled: true },
     };
   });
   app.addHook("onSend", (_request, reply, body, done) => {

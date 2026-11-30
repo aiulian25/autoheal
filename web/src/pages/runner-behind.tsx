@@ -6,7 +6,6 @@ import { ErrorNotice } from "../components/common.js";
 import { RUNNER_UPDATE_COMMAND, RUNNER_UPDATE_SHOWN_MILLISECONDS, TEXT } from "../constants.js";
 import { timeAgo } from "../format.js";
 import { settingsQuery } from "../queries.js";
-import { isAdmin, useSession } from "../session.js";
 import { CommandBlock } from "./ssh-setup.js";
 
 export const isRunnerHost = (host: HostView) => (host.kind ?? HOST_KIND.runner) === HOST_KIND.runner;
@@ -64,7 +63,6 @@ function LevelRunnerUpdate({ update }: { update: HostView["runnerUpdate"] }) {
  */
 export function RunnerBehind({ host, warning }: { host: HostView; warning?: string }) {
   const autoheal = useQuery(settingsQuery).data?.version;
-  const admin = isAdmin(useSession().data);
   const runner = host.runnerVersion;
   const lastUpdate = host.runnerUpdate ?? null;
   if (autoheal === undefined || runner === null) {
@@ -76,11 +74,9 @@ export function RunnerBehind({ host, warning }: { host: HostView; warning?: stri
       {warning !== undefined && <strong>{warning}</strong>}
       <p>{TEXT.ssh.runnerBehind(runner, autoheal)}</p>
       {lastUpdate !== null && <LastRunnerUpdate update={lastUpdate} />}
-      {admin && (
-        <div className="card-actions">
-          <UpdateRunnerButton hostId={host.id} asked={TEXT.ssh.updateRunnerAsked} />
-        </div>
-      )}
+      <div className="card-actions">
+        <UpdateRunnerButton hostId={host.id} asked={TEXT.ssh.updateRunnerAsked} />
+      </div>
       <p className="muted">{TEXT.ssh.orOnHost}</p>
       <CommandBlock command={RUNNER_UPDATE_COMMAND} />
     </div>

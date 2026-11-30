@@ -18,7 +18,6 @@ import {
   routerSettingsQuery,
   overviewQuery,
 } from "../../queries.js";
-import { isAdmin, useSignedInSession } from "../../session.js";
 import { healingPaused, hostStateText } from "../fleet-page.js";
 import { homeAssistantProblems } from "../home-assistant-system.js";
 import { diskUsedPercent, fullestDisk } from "../host-dial-values.js";
@@ -234,9 +233,8 @@ export function OllamaCard({
 
 // With a router set up: how the network is doing, a click from its page. Its details are for admins.
 function NetworkCard() {
-  const admin = isAdmin(useSignedInSession());
-  const router = useQuery({ ...routerSettingsQuery, enabled: admin });
-  const overview = useQuery({ ...networkOverviewQuery, enabled: admin && router.data?.configured === true });
+  const router = useQuery(routerSettingsQuery);
+  const overview = useQuery({ ...networkOverviewQuery, enabled: router.data?.configured === true });
   const view = overview.data;
   if (view === undefined) return null;
   const text = TEXT.network.card;

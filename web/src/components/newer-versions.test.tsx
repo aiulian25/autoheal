@@ -13,7 +13,7 @@ import { SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { NewerVersions } from "./newer-versions.js";
 
 const session: SessionView = {
-  user: { id: "u1", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };
@@ -70,12 +70,12 @@ function serve(answers: { jobs: JobView[] } = { jobs: [] }) {
   return fetch;
 }
 
-function show(containers: ContainerView[], host = alder(), admin = true) {
+function show(containers: ContainerView[], host = alder()) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(SESSION_QUERY_KEY, session);
   render(
     <QueryClientProvider client={queryClient}>
-      <NewerVersions host={host} admin={admin} containers={containers} />
+      <NewerVersions host={host} containers={containers} />
     </QueryClientProvider>,
   );
   return queryClient;
@@ -224,14 +224,5 @@ describe("newer versions on a host's page", () => {
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     // The tool's image names no source: its row has no link.
     expect(screen.getAllByRole("link")).toEqual([link]);
-  });
-
-  it("shows a viewer the versions, with nothing to tick, hand over or ignore", () => {
-    serve();
-    show([APP], alder(), false);
-    expect(screen.getByText("immich-server")).toBeTruthy();
-    expect(screen.queryByRole("checkbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Hand/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Ignore/ })).toBeNull();
   });
 });

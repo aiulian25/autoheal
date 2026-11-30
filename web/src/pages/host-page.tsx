@@ -43,7 +43,6 @@ import {
 import { dateTime, duration, timeAgo } from "../format.js";
 import { hostContainersQuery, hostTasksQuery, hostsQuery } from "../queries.js";
 import { useScrollToHash } from "../components/section-tabs.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { RecoveryHoldBadge, StateBadge, waitingUpdates } from "./fleet-page.js";
 import { HostChanges } from "./host-changes.js";
 import { HostControl } from "./host-control.js";
@@ -208,7 +207,7 @@ function RenameHost({ host, onClose }: { host: HostView; onClose: () => void }) 
   );
 }
 
-function HostTitle({ host, admin }: { host: HostView; admin: boolean }) {
+function HostTitle({ host }: { host: HostView }) {
   const [renaming, setRenaming] = useState(false);
   if (renaming) {
     return <RenameHost host={host} onClose={() => setRenaming(false)} />;
@@ -219,11 +218,9 @@ function HostTitle({ host, admin }: { host: HostView; admin: boolean }) {
       <StateBadge host={host} />
       <RecoveryHoldBadge host={host} />
       {host.dryRun === true && <span className="badge neutral">{TEXT.hosts.dryRun}</span>}
-      {admin && (
-        <button type="button" className="link" onClick={() => setRenaming(true)}>
-          {TEXT.hosts.rename}
-        </button>
-      )}
+      <button type="button" className="link" onClick={() => setRenaming(true)}>
+        {TEXT.hosts.rename}
+      </button>
     </div>
   );
 }
@@ -235,13 +232,11 @@ function HostTitle({ host, admin }: { host: HostView; admin: boolean }) {
  */
 function hostCards({
   host,
-  admin,
   enrolled,
   hasDocker,
   linkedTo,
 }: {
   host: HostView;
-  admin: boolean;
   enrolled: boolean;
   hasDocker: boolean;
   linkedTo: string;
@@ -261,20 +256,20 @@ function hostCards({
         ),
     },
     fixedCard(HOST_CARDS.ollama, <HostOllamaFact hostId={host.id} />),
-    ...(admin && hasDocker
+    ...(hasDocker
       ? [{ id: HOST_CARDS.profile, title: TEXT.hostProfile.title, node: <HostProfileFold hostId={host.id} /> }]
       : []),
-    ...(admin ? [{ id: HOST_CARDS.probes, title: TEXT.probes.title, node: <ServiceProbes hostId={host.id} /> }] : []),
+    { id: HOST_CARDS.probes, title: TEXT.probes.title, node: <ServiceProbes hostId={host.id} /> },
   ];
   const images: MovableCard[] = enrolled
-    ? [{ id: HOST_CARDS.images, title: TEXT.hostImages.title, node: <HostImages host={host} admin={admin} /> }]
+    ? [{ id: HOST_CARDS.images, title: TEXT.hostImages.title, node: <HostImages host={host} /> }]
     : [];
   const updates: MovableCard[] = [
     {
       id: HOST_CARDS.updates,
       title: TEXT.containerImages.heading,
       pressing: linkedTo === HOST_SECTIONS.updates,
-      node: <HostUpdates host={host} admin={admin} />,
+      node: <HostUpdates host={host} />,
     },
   ];
   const dependencies: MovableCard[] = [
@@ -285,11 +280,9 @@ function hostCards({
       node: (
         <>
           <DependencyMap host={host} />
-          {admin && (
-            <p>
-              <Link to={`${PATHS.backups}#application-plans`}>Application backup coverage and restore drills</Link>
-            </p>
-          )}
+          <p>
+            <Link to={`${PATHS.backups}#application-plans`}>Application backup coverage and restore drills</Link>
+          </p>
         </>
       ),
     },
@@ -300,7 +293,7 @@ function hostCards({
           id: HOST_CARDS.control,
           title: TEXT.hostControl.title(host.label),
           pressing: linkedTo === HOST_SECTIONS.control,
-          node: <HostControl host={host} admin={admin} />,
+          node: <HostControl host={host} />,
         },
       ]
     : [];
@@ -318,7 +311,6 @@ function hostCards({
 /** One host: how it runs, its containers, what waits to be updated, and what Autoheal may do there. */
 export function HostPage() {
   const { hostId = "" } = useParams();
-  const admin = isAdmin(useSignedInSession());
   // The host whose terminal is open: another host's page opens with none.
   const [terminalHost, setTerminalHost] = useState<string | null>(null);
   const [containersAsked, setContainersAsked] = useState(0);
@@ -344,10 +336,9 @@ export function HostPage() {
   const enrolled = host.state !== HOST_STATE.revoked;
   // Its containers' sections show while it reports Docker, and come back by themselves once Docker is installed.
   const hasDocker = host.docker !== false;
-  const terminalOpen = admin && terminalHost === host.id;
+  const terminalOpen = terminalHost === host.id;
   const { overview, images, updates, dependencies, control, changes } = hostCards({
     host,
-    admin,
     enrolled,
     hasDocker,
     linkedTo,
@@ -378,10 +369,10 @@ export function HostPage() {
       </nav>
       <header className="page-header">
         <div>
-          <HostTitle host={host} admin={admin} />
+          <HostTitle host={host} />
           <p className="lede">{aboutHost(host)}</p>
         </div>
-        {admin && enrolled && (
+        {enrolled && (
           <div className="header-actions">
             <CheckUpdates hostId={host.id} docker={hasDocker} />
             <TerminalButton
@@ -400,8 +391,8 @@ export function HostPage() {
       )}
       <PowerStrip host={host} />
       <DockerLost host={host} />
-      <DiskWarning host={host} admin={admin} />
-      <RebootWarning hostId={host.id} hostLabel={host.label} admin={admin} />
+      <DiskWarning host={host} />
+      <RebootWarning hostId={host.id} hostLabel={host.label} />
       <InPlaceWaiting host={host} />
       <ContainersStale host={host} />
       <ReportTrimmed host={host} />
@@ -418,7 +409,7 @@ export function HostPage() {
       </section>
       {hasDocker && (
         <section id={HOST_SECTIONS.containers} className="host-section">
-          <HostContainers host={host} admin={admin} containersAsked={containersAsked} />
+          <HostContainers host={host} containersAsked={containersAsked} />
           <CardGroup cards={images} page={page} />
         </section>
       )}
@@ -443,10 +434,10 @@ export function HostPage() {
           <HostIncidents hostId={host.id} />
         </div>
         <CardGroup cards={changes} page={page} />
-        {admin && enrolled && host.kind === HOST_KIND.ssh && <SshHostCard host={host} />}
-        {admin && enrolled && isRunnerHost(host) && <SwitchToSsh host={host} />}
-        {admin && enrolled && isRunnerHost(host) && host.lastHeartbeatAt !== null && <JoinCodeCard host={host} />}
-        {admin && enrolled && <RevokeHost host={host} />}
+        {enrolled && host.kind === HOST_KIND.ssh && <SshHostCard host={host} />}
+        {enrolled && isRunnerHost(host) && <SwitchToSsh host={host} />}
+        {enrolled && isRunnerHost(host) && host.lastHeartbeatAt !== null && <JoinCodeCard host={host} />}
+        {enrolled && <RevokeHost host={host} />}
       </div>
       <ArrangeLine cards={arrangeable} page={page} hint={TEXT.arrange.hostHint(host.label)} />
     </div>

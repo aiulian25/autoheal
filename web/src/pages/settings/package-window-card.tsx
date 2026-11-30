@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { API_ROUTES, type HostUpdateSettingsView } from "../../../../src/shared/api.js";
 import { api } from "../../api-client.js";
 import { ErrorNotice, Loading } from "../../components/common.js";
@@ -14,7 +15,7 @@ const text = TEXT.settingsPage;
 const WINDOW_FIELDS = { start: "windowStart", end: "windowEnd", security: "securityInWindow" } as const;
 
 /** Each host's nightly window, and whether security fixes go in on their own: saved as soon as changed. */
-export function PackageWindowCard({ admin }: { admin: boolean }) {
+export function PackageWindowCard() {
   const queryClient = useQueryClient();
   const settings = useQuery(hostUpdatesQuery);
   const save = useMutation({
@@ -30,7 +31,16 @@ export function PackageWindowCard({ admin }: { admin: boolean }) {
       void refreshSettingsNotice(queryClient);
     },
   });
+  const [sameTimes, setSameTimes] = useState(false);
   const current = settings.data;
+  // A window that ends when it starts never opens: it is not sent, and the card says why.
+  const choose = (field: typeof WINDOW_FIELDS.start | typeof WINDOW_FIELDS.end, value: string) => {
+    if (current === undefined) return;
+    const other = field === WINDOW_FIELDS.start ? current.windowEnd : current.windowStart;
+    setSameTimes(value === other);
+    if (value === other || value === current[field]) return;
+    save.mutate({ [field]: value });
+  };
   const state =
     current === undefined
       ? null
@@ -51,11 +61,9 @@ export function PackageWindowCard({ admin }: { admin: boolean }) {
                 type="time"
                 name={WINDOW_FIELDS.start}
                 defaultValue={current.windowStart}
-                disabled={!admin}
+
                 required
-                onBlur={(event) =>
-                  event.target.value !== current.windowStart && save.mutate({ windowStart: event.target.value })
-                }
+                onBlur={(event) => choose(WINDOW_FIELDS.start, event.target.value)}
               />
             </label>
             <label>
@@ -64,11 +72,9 @@ export function PackageWindowCard({ admin }: { admin: boolean }) {
                 type="time"
                 name={WINDOW_FIELDS.end}
                 defaultValue={current.windowEnd}
-                disabled={!admin}
+
                 required
-                onBlur={(event) =>
-                  event.target.value !== current.windowEnd && save.mutate({ windowEnd: event.target.value })
-                }
+                onBlur={(event) => choose(WINDOW_FIELDS.end, event.target.value)}
               />
             </label>
           </div>
@@ -77,12 +83,17 @@ export function PackageWindowCard({ admin }: { admin: boolean }) {
               type="checkbox"
               name={WINDOW_FIELDS.security}
               defaultChecked={current.securityInWindow}
-              disabled={!admin}
+
               onChange={(event) => save.mutate({ securityInWindow: event.target.checked })}
             />
             <span className="choice-words">{text.window.securityFixes}</span>
           </label>
         </>
+      )}
+      {sameTimes && (
+        <p className="notice error small" role="alert">
+          {text.window.sameTimes}
+        </p>
       )}
       {save.isSuccess && <span className="small saved-note">{TEXT.hostControl.saved}</span>}
       <ErrorNotice error={save.error ?? settings.error} />

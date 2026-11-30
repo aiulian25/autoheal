@@ -37,15 +37,7 @@ function CheckSummary({ containers }: { containers: readonly ContainerView[] }) 
  * New images for the host's containers, each ticked to begin with, and the way to apply the ticked ones:
  * one at a time, the rest waiting if one does not come back healthy.
  */
-function ContainerImages({
-  host,
-  admin,
-  actionsIn,
-}: {
-  host: HostView;
-  admin: boolean;
-  actionsIn: HTMLElement | null;
-}) {
+function ContainerImages({ host, actionsIn }: { host: HostView; actionsIn: HTMLElement | null }) {
   const containers = useQuery(hostContainersQuery(host.id));
   const { run: latest, review, impact, busy, error } = useUpdateRun(host.id);
   const [unticked, setUnticked] = useState<ReadonlySet<string>>(new Set());
@@ -73,17 +65,13 @@ function ContainerImages({
               const state = stateIn(latest, container.name);
               return (
                 <li key={container.name} className="update-row">
-                  {admin ? (
-                    <input
-                      type="checkbox"
-                      checked={!unticked.has(container.name)}
-                      disabled={busy}
-                      onChange={() => toggle(container.name)}
-                      aria-label={text.selectOne(container.name)}
-                    />
-                  ) : (
-                    <span className="tick-space" />
-                  )}
+                  <input
+                    type="checkbox"
+                    checked={!unticked.has(container.name)}
+                    disabled={busy}
+                    onChange={() => toggle(container.name)}
+                    aria-label={text.selectOne(container.name)}
+                  />
                   <span className="update-what">
                     <span className="mono">{container.name}</span>
                     <ImageVersions container={container} />
@@ -95,9 +83,9 @@ function ContainerImages({
           </ul>
         )}
         {latest !== null && <p className="small muted">{runLine(latest)}</p>}
-        <NewerVersions host={host} admin={admin} containers={containers.data ?? []} />
+        <NewerVersions host={host} containers={containers.data ?? []} />
       </div>
-      {admin && waiting.length > 0 && (
+      {waiting.length > 0 && (
         <footer className="update-card-foot">
           <UpdateActions into={actionsIn} title={text.title} ticked={selected.length}>
             <button
@@ -121,7 +109,7 @@ function ContainerImages({
 const reportsNoPackages = (host: HostView) => host.health !== null && (host.health.packages ?? null) === null;
 
 /** What waits to be updated on a host: its containers' images, and its own packages where it reports them. */
-export function HostUpdates({ host, admin }: { host: HostView; admin: boolean }) {
+export function HostUpdates({ host }: { host: HostView }) {
   const [imageActions, setImageActions] = useState<HTMLElement | null>(null);
   const [packageActions, setPackageActions] = useState<HTMLElement | null>(null);
   return (
@@ -131,10 +119,10 @@ export function HostUpdates({ host, admin }: { host: HostView; admin: boolean })
         <span ref={setImageActions} />
         <span ref={setPackageActions} />
       </div>
-      {admin && host.docker !== false && <RolloutPlan hostId={host.id} />}
+      {host.docker !== false && <RolloutPlan hostId={host.id} />}
       <div className="update-cards">
-        {host.docker !== false && <ContainerImages host={host} admin={admin} actionsIn={imageActions} />}
-        {!reportsNoPackages(host) && <HostPackages hostId={host.id} admin={admin} actionsIn={packageActions} />}
+        {host.docker !== false && <ContainerImages host={host} actionsIn={imageActions} />}
+        {!reportsNoPackages(host) && <HostPackages hostId={host.id} actionsIn={packageActions} />}
       </div>
     </section>
   );

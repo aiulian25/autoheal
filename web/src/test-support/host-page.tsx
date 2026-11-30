@@ -18,7 +18,7 @@ import { HostPage } from "../pages/host-page.js";
 
 // The host page in tests: one host, what the dashboard answers about it, and showing the page.
 export const session: SessionView = {
-  user: { id: "u", username: "admin", role: "admin", mustChangePassword: false, totpEnabled: true },
+  user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
 };

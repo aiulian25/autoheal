@@ -8,14 +8,7 @@ import type { ContainerBackupService } from "./container-backup-service.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
-import {
-  ACCESS_ADMIN,
-  HTTP_STATUS,
-  NETWORK_NAME,
-  REPORT_LIMITS,
-  STACK_LIMITS,
-  VOLUME_NAME,
-} from "../../shared/constants.js";
+import { HTTP_STATUS, NETWORK_NAME, REPORT_LIMITS, STACK_LIMITS, VOLUME_NAME } from "../../shared/constants.js";
 import { STACK_PROJECT, stackAskSchema } from "../../shared/stacks.js";
 import { ownCheckBodySchema, ownFilesSchema } from "../../shared/own-compose.js";
 import { containerSettingsSchema } from "../../shared/protocol.js";
@@ -40,26 +33,25 @@ const networkBody = z.object({
 const stackParameters = z.object({ hostId: z.uuid(), project: z.string().regex(STACK_PROJECT) });
 const volumeLookBody = z.object({ name: z.string().regex(VOLUME_NAME) });
 const readQuery = z.object({ details: z.literal("true").optional() });
-const adminOnly = { config: { access: ACCESS_ADMIN } } as const;
 
 const installBody = z.object({ spec: installSpecSchema });
 const undoBody = z.object({ name: z.string().min(1).max(REPORT_LIMITS.nameCharacters), removeData: z.boolean() });
 
 /** Putting a new app on a host: what it would be, whether it can, then doing it, and taking it back. */
 export function registerInstallRoutes(app: FastifyInstance, installs: InstallService) {
-  app.post(API_ROUTES.hostInstallDraft, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostInstallDraft, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return installs.draft(actorOf(request), hostId, parseBody(installDraftBodySchema, request.body));
   });
-  app.post(API_ROUTES.hostInstallCheck, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostInstallCheck, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return installs.check(actorOf(request), hostId, parseBody(installBody, request.body).spec);
   });
-  app.post(API_ROUTES.hostInstall, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostInstall, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return installs.install(actorOf(request), hostId, parseBody(installBody, request.body).spec);
   });
-  const ownRoute = { ...adminOnly, bodyLimit: STACK_LIMITS.bodyBytes } as const;
+  const ownRoute = { bodyLimit: STACK_LIMITS.bodyBytes } as const;
   app.post(API_ROUTES.hostInstallOwnCheck, ownRoute, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return installs.checkOwn(actorOf(request), hostId, parseBody(ownCheckBodySchema, request.body));
@@ -68,7 +60,7 @@ export function registerInstallRoutes(app: FastifyInstance, installs: InstallSer
     const { hostId } = parseBody(hostParameters, request.params);
     return installs.installOwn(actorOf(request), hostId, parseBody(ownFilesSchema, request.body));
   });
-  app.post(API_ROUTES.hostInstallUndo, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostInstallUndo, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { name, removeData } = parseBody(undoBody, request.body);
     return installs.undo(actorOf(request), hostId, name, removeData);
@@ -77,7 +69,7 @@ export function registerInstallRoutes(app: FastifyInstance, installs: InstallSer
 
 /** A stack's Compose file and settings: read, checked and written by its runner, kept nowhere on the way. */
 export function registerStackRoutes(app: FastifyInstance, stacks: StackService) {
-  const route = { ...adminOnly, bodyLimit: STACK_LIMITS.bodyBytes } as const;
+  const route = { bodyLimit: STACK_LIMITS.bodyBytes } as const;
   app.post(API_ROUTES.hostStackAsk, route, async (request) => {
     const { hostId, project } = parseBody(stackParameters, request.params);
     return stacks.ask(actorOf(request), hostId, project, parseBody(stackAskSchema, request.body));
@@ -86,23 +78,23 @@ export function registerStackRoutes(app: FastifyInstance, stacks: StackService) 
 
 /** A container's backups, listed and made by its runner, in a plain folder on its host. */
 export function registerContainerBackupRoutes(app: FastifyInstance, backups: ContainerBackupService) {
-  app.post(API_ROUTES.hostBackupAsk, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostBackupAsk, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { kind, target } = parseBody(backupAskBodySchema, request.body);
     return backups.ask(actorOf(request), hostId, kind, target);
   });
-  app.post(API_ROUTES.hostBackupStart, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostBackupStart, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { target, include } = parseBody(backupStartBodySchema, request.body);
     return backups.backUp(actorOf(request), hostId, target, include);
   });
-  app.post(API_ROUTES.hostBackupRestore, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostBackupRestore, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { target, id } = parseBody(backupRestoreBodySchema, request.body);
     return backups.restore(actorOf(request), hostId, target, id);
   });
-  app.get(API_ROUTES.containerBackupSettings, adminOnly, async () => backups.settings());
-  app.put(API_ROUTES.containerBackupSettings, adminOnly, async (request, reply) => {
+  app.get(API_ROUTES.containerBackupSettings, async () => backups.settings());
+  app.put(API_ROUTES.containerBackupSettings, async (request, reply) => {
     backups.saveSettings(actorOf(request), parseBody(backupSettingsSchema, request.body));
     return reply.code(HTTP_STATUS.noContent).send();
   });
@@ -110,7 +102,7 @@ export function registerContainerBackupRoutes(app: FastifyInstance, backups: Con
 
 /** What a volume holds, as its runner reads it when an admin looks. */
 export function registerVolumeLookRoutes(app: FastifyInstance, looks: VolumeLookService) {
-  app.post(API_ROUTES.hostVolumeLook, adminOnly, async (request) => {
+  app.post(API_ROUTES.hostVolumeLook, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     const { name } = parseBody(volumeLookBody, request.body);
     return looks.read(actorOf(request), hostId, name);
@@ -119,7 +111,7 @@ export function registerVolumeLookRoutes(app: FastifyInstance, looks: VolumeLook
 
 /** How a host is set up, as its runner works it out when an admin looks. */
 export function registerHostProfileRoutes(app: FastifyInstance, profiles: HostProfileService) {
-  app.get(API_ROUTES.hostProfile, adminOnly, async (request) => {
+  app.get(API_ROUTES.hostProfile, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
     return profiles.read(actorOf(request), hostId);
   });
@@ -127,20 +119,20 @@ export function registerHostProfileRoutes(app: FastifyInstance, profiles: HostPr
 
 /** A container's own settings: read through its runner, and changed by recreating it. */
 export function registerSettingsRoutes(app: FastifyInstance, settings: SettingsService) {
-  app.get(API_ROUTES.containerSettings, adminOnly, async (request) => {
+  app.get(API_ROUTES.containerSettings, async (request) => {
     const { hostId, containerName } = parseBody(containerParameters, request.params);
     const { details } = parseBody(readQuery, request.query);
     return settings.read(actorOf(request), hostId, containerName, details === "true");
   });
 
   // One click on a network: joined or left live. It answers with the container's details, as they are now.
-  app.post(API_ROUTES.containerNetwork, adminOnly, async (request) => {
+  app.post(API_ROUTES.containerNetwork, async (request) => {
     const { hostId, containerName } = parseBody(containerParameters, request.params);
     const network = parseBody(networkBody, request.body);
     return settings.read(actorOf(request), hostId, containerName, true, network);
   });
 
-  app.put(API_ROUTES.containerSettings, adminOnly, async (request) => {
+  app.put(API_ROUTES.containerSettings, async (request) => {
     const { hostId, containerName } = parseBody(containerParameters, request.params);
     const changed = parseBody(containerSettingsSchema, request.body);
     return settings.apply(actorOf(request), hostId, containerName, changed);

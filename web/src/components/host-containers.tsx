@@ -46,7 +46,6 @@ import { StackHead } from "./stack-head.js";
 import { UpdateConfirm } from "./update-confirm.js";
 import { UpdateStream, FinishedLine } from "./update-stream.js";
 import {
-  ADMIN_COLUMN_COUNT,
   COLUMN_COUNT,
   groupsOf,
   HOST_PANEL,
@@ -66,11 +65,9 @@ import {
 
 export function HostContainers({
   host,
-  admin,
   containersAsked = 0,
 }: {
   host: HostView;
-  admin: boolean;
   // Goes up each time a person clicks the page's Containers tab, which leads back to this list.
   containersAsked?: number;
 }) {
@@ -119,7 +116,6 @@ export function HostContainers({
   const bulk = useBulkAction(host.id, clearTicks);
   const { updateAsked, setUpdateAsked, canUpdate, ask, updateConfirmed, choose } = useContainerActions({
     hostId: host.id,
-    admin,
     bulk,
     asking,
     onSaved: saved.show,
@@ -150,8 +146,7 @@ export function HostContainers({
   // A stack's score counts all its containers, whatever the list is filtered to.
   const membersOf = (stack: string) => (list ?? []).filter((container) => container.composeProject === stack);
   // Restart stack restarts the ones Autoheal may change: the person must be let restart every one of them.
-  const mayRestart = (stack: string) => admin && membersOf(stack).some((container) => container.handsOff === null);
-  const columns = admin ? ADMIN_COLUMN_COUNT : COLUMN_COUNT;
+  const mayRestart = (stack: string) => membersOf(stack).some((container) => container.handsOff === null);
   const address = host.health?.address ?? null;
   // Only what the host lets Autoheal change can be ticked; ticks on containers gone since are left out.
   const tickable = groups
@@ -221,7 +216,7 @@ export function HostContainers({
             }}
           />
           <span className="chip-divider" aria-hidden="true" />
-          {admin && host.hostDeploy === true && !host.dryRun && <AddContainer host={host} />}
+          {host.hostDeploy === true && !host.dryRun && <AddContainer host={host} />}
           {backingUp !== null && (
             <BackupDialog
               hostId={host.id}
@@ -235,7 +230,7 @@ export function HostContainers({
       <div hidden={panel !== HOST_PANEL.networks}>
         <HostNetworks
           host={host}
-          admin={admin}
+
           find={panel === HOST_PANEL.networks ? find : ""}
           leftAsked={networksLeftAsked}
         />
@@ -243,22 +238,20 @@ export function HostContainers({
       <div hidden={panel !== HOST_PANEL.volumes}>
         <HostVolumes
           host={host}
-          admin={admin}
+
           find={panel === HOST_PANEL.volumes ? find : ""}
           leftAsked={volumesLeftAsked}
         />
       </div>
       <div hidden={!showingContainers}>
-        {admin && (
-          <BulkBar
-            hostId={host.id}
-            ticked={tickedContainers}
-            bulk={bulk}
-            ask={ask}
-            onClear={clearTicks}
-            onLookAtVolumes={() => openPanel(HOST_PANEL.volumes)}
-          />
-        )}
+        <BulkBar
+          hostId={host.id}
+          ticked={tickedContainers}
+          bulk={bulk}
+          ask={ask}
+          onClear={clearTicks}
+          onLookAtVolumes={() => openPanel(HOST_PANEL.volumes)}
+        />
         {list === undefined && (containers.error ? <ErrorNotice error={containers.error} /> : <Loading />)}
         {list !== undefined && (
           <div className="table-wrap container-table">
@@ -266,19 +259,17 @@ export function HostContainers({
               <table>
                 <thead>
                   <tr>
-                    {admin && (
-                      <th className="tick-column">
-                        <input
-                          type="checkbox"
-                          checked={allTicked}
-                          disabled={tickable.length === 0}
-                          aria-label={BULK_TEXT.tickAll}
-                          onChange={() =>
-                            setTicked(allTicked ? new Set() : new Set(tickable.map((container) => container.name)))
-                          }
-                        />
-                      </th>
-                    )}
+                    <th className="tick-column">
+                      <input
+                        type="checkbox"
+                        checked={allTicked}
+                        disabled={tickable.length === 0}
+                        aria-label={BULK_TEXT.tickAll}
+                        onChange={() =>
+                          setTicked(allTicked ? new Set() : new Set(tickable.map((container) => container.name)))
+                        }
+                      />
+                    </th>
                     <th className="name-column">{text.container}</th>
                     <th className="state-column">{text.state}</th>
                     <th className="up-column">{text.upFor}</th>
@@ -288,13 +279,13 @@ export function HostContainers({
                     <th className="memory-column usage-cell">{text.ram}</th>
                     <th className="choice-column">{text.ifItFails}</th>
                     <th className="choice-column">{text.newImage}</th>
-                    {admin && <th className="actions-column">{text.actions}</th>}
+                    {<th className="actions-column">{text.actions}</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {found.length === 0 && (
                     <tr>
-                      <td colSpan={columns} className="muted">
+                      <td colSpan={COLUMN_COUNT} className="muted">
                         {list.length === 0 ? TEXT.containers.empty : text.nothingFound}
                       </td>
                     </tr>
@@ -303,7 +294,7 @@ export function HostContainers({
                     <Fragment key={group.stack ?? ""}>
                       {(group.stack !== null || groups.length > 1) && (
                         <tr className="group-row">
-                          <th scope="rowgroup" colSpan={columns}>
+                          <th scope="rowgroup" colSpan={COLUMN_COUNT}>
                             {group.stack === null ? (
                               text.single
                             ) : (
@@ -312,18 +303,14 @@ export function HostContainers({
                                 stack={group.stack}
                                 members={membersOf(group.stack)}
                                 canRestart={mayRestart(group.stack)}
-                                admin={admin}
+
                                 overSsh={host.kind === HOST_KIND.ssh}
-                                tick={
-                                  admin
-                                    ? {
-                                        ticked:
-                                          tickableIn(group.stack).length > 0 &&
-                                          tickableIn(group.stack).every(({ name }) => ticked.has(name)),
-                                        onChange: () => tickStack(group.stack!),
-                                      }
-                                    : undefined
-                                }
+                                tick={{
+                                  ticked:
+                                    tickableIn(group.stack).length > 0 &&
+                                    tickableIn(group.stack).every(({ name }) => ticked.has(name)),
+                                  onChange: () => tickStack(group.stack!),
+                                }}
                               />
                             )}
                           </th>
@@ -331,7 +318,7 @@ export function HostContainers({
                       )}
                       {group.stack !== null && stackLine(group.stack) !== null && (
                         <tr className="update-stream-row">
-                          <td colSpan={columns}>
+                          <td colSpan={COLUMN_COUNT}>
                             <UpdateStream
                               name={group.stack}
                               image={group.stack}
@@ -344,14 +331,14 @@ export function HostContainers({
                         stackLine(group.stack) === null &&
                         endedForStack(group.stack) !== null && (
                           <tr className="update-stream-row">
-                            <td colSpan={columns}>
+                            <td colSpan={COLUMN_COUNT}>
                               <FinishedLine job={endedForStack(group.stack)!} image={group.stack} />
                             </td>
                           </tr>
                         )}
                       {group.containers.map((container) => {
                         if (gone.has(container.name)) {
-                          return <GoneRow key={container.name} container={container} admin={admin} actions={admin} />;
+                          return <GoneRow key={container.name} container={container} />;
                         }
                         const open = selection.open === container.name;
                         const job = working.get(container.name) ?? null;
@@ -368,18 +355,16 @@ export function HostContainers({
                               )}
                               aria-busy={job !== null}
                             >
-                              {admin && (
-                                <td className="tick-column">
-                                  {container.handsOff === null && (
-                                    <input
-                                      type="checkbox"
-                                      checked={ticked.has(container.name)}
-                                      aria-label={BULK_TEXT.tickOne(container.name)}
-                                      onChange={() => setTicked((names) => toggled(names, container.name))}
-                                    />
-                                  )}
-                                </td>
-                              )}
+                              <td className="tick-column">
+                                {container.handsOff === null && (
+                                  <input
+                                    type="checkbox"
+                                    checked={ticked.has(container.name)}
+                                    aria-label={BULK_TEXT.tickOne(container.name)}
+                                    onChange={() => setTicked((names) => toggled(names, container.name))}
+                                  />
+                                )}
+                              </td>
                               <td>
                                 <span className="name-cell">
                                   <button
@@ -413,11 +398,11 @@ export function HostContainers({
                               <td className={job === null ? stateTone(container) : undefined}>
                                 {job === null ? stateOf(container) : <WorkingState job={job} />}
                                 {waits !== null && <div className="state-note muted">{waits}</div>}
-                                <RestartsUsed host={host} name={container.name} admin={admin} />
+                                <RestartsUsed host={host} name={container.name} />
                               </td>
                               <UpForCell container={container} />
                               <td>
-                                <ImageCell container={container} held={heldUpdates.get(container.name)} admin={admin} />
+                                <ImageCell container={container} held={heldUpdates.get(container.name)} />
                               </td>
                               <td>
                                 <PortsCell container={container} address={address} />
@@ -425,53 +410,48 @@ export function HostContainers({
                               <UsageCells container={container} />
                               <ChoiceCells
                                 container={container}
-                                canAct={admin}
                                 onChange={(change) => choose.mutate({ names: [container.name], ...change })}
                               />
-                              {admin && (
-                                <td>
-                                  <RowActions
-                                    admin={admin}
-                                    onBackup={(mode) => setBackingUp({ name: container.name, mode })}
-                                    host={host}
-                                    container={container}
-                                    open={open}
-                                    reaching={reachingOf(container.name)}
-                                    busy={bulk.run.isPending}
-                                    ask={ask}
-                                    onToggle={() => selection.toggle(container.name)}
-                                    onLogs={() =>
-                                      setLogsAsked({
-                                        name: container.name,
-                                        request: { tab: "logs", count: (logsAsked?.request.count ?? 0) + 1 },
-                                      })
-                                    }
-                                    onReach={(kind) => toggleReach(container.name, kind)}
-                                  />
-                                </td>
-                              )}
+                              <td>
+                                <RowActions
+                                  onBackup={(mode) => setBackingUp({ name: container.name, mode })}
+                                  host={host}
+                                  container={container}
+                                  open={open}
+                                  reaching={reachingOf(container.name)}
+                                  busy={bulk.run.isPending}
+                                  ask={ask}
+                                  onToggle={() => selection.toggle(container.name)}
+                                  onLogs={() =>
+                                    setLogsAsked({
+                                      name: container.name,
+                                      request: { tab: "logs", count: (logsAsked?.request.count ?? 0) + 1 },
+                                    })
+                                  }
+                                  onReach={(kind) => toggleReach(container.name, kind)}
+                                />
+                              </td>
                             </tr>
                             {job !== null && job.progress !== null && lineOwner(job, group.stack) && (
                               <tr className="update-stream-row">
-                                <td colSpan={columns}>
+                                <td colSpan={COLUMN_COUNT}>
                                   <UpdateStream name={container.name} image={container.image} progress={job.progress} />
                                 </td>
                               </tr>
                             )}
                             {job === null && endedForRow(container, group.stack) !== null && (
                               <tr className="update-stream-row">
-                                <td colSpan={columns}>
+                                <td colSpan={COLUMN_COUNT}>
                                   <FinishedLine job={endedForRow(container, group.stack)!} image={container.image} />
                                 </td>
                               </tr>
                             )}
                             {open && (
                               <tr className="inspector-row">
-                                <td colSpan={columns}>
+                                <td colSpan={COLUMN_COUNT}>
                                   <ContainerInspector
                                     container={container}
                                     siblings={list}
-                                    canAct={admin}
                                     arrived={selection.arrived === container.name}
                                     tabRequest={logsAsked?.name === container.name ? logsAsked.request : null}
                                     tools={(files) => (
@@ -480,7 +460,6 @@ export function HostContainers({
                                         container={container}
                                         reaching={reachingOf(container.name)}
                                         onReach={(kind) => toggleReach(container.name, kind)}
-                                        canAct={admin}
                                         files={files}
                                       />
                                     )}
@@ -488,9 +467,9 @@ export function HostContainers({
                                 </td>
                               </tr>
                             )}
-                            {reach?.name === container.name && admin && (
+                            {reach?.name === container.name && (
                               <tr className="reach-row">
-                                <td colSpan={columns}>
+                                <td colSpan={COLUMN_COUNT}>
                                   <ReachPanel
                                     reach={reach.kind}
                                     hostId={host.id}

@@ -21,7 +21,6 @@ import { incidentLink } from "../components/incident-parts.js";
 import { RulesTabs } from "../components/section-tabs.js";
 import { PATHS, REPLAY_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { dateTime } from "../format.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { runbookLink, replayLink } from "./management-links.js";
 
 const scopeOf = (runbook: RunbookView) =>
@@ -129,7 +128,6 @@ function SuggestedRunbooks() {
 }
 
 export function RunbooksPage() {
-  const session = useSignedInSession();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [body, setBody] = useState("");
@@ -167,41 +165,39 @@ export function RunbooksPage() {
           ))}
         </ul>
       )}
-      {isAdmin(session) && <SuggestedRunbooks />}
-      {isAdmin(session) && (
-        <form className="card" onSubmit={submit}>
-          <h2>{TEXT.runbooks.create}</h2>
+      <SuggestedRunbooks />
+      <form className="card" onSubmit={submit}>
+        <h2>{TEXT.runbooks.create}</h2>
+        <label>
+          {TEXT.runbooks.titleLabel}
+          <input name="title" required />
+        </label>
+        <label>
+          {TEXT.runbooks.scope}
+          <select value={scope} onChange={(event) => setScope(event.target.value)}>
+            {RUNBOOK_SCOPES.map((value) => (
+              <option key={value} value={value}>
+                {TEXT.runbooks.scopes[value]}
+              </option>
+            ))}
+          </select>
+        </label>
+        {scope !== RUNBOOK_SCOPE_GLOBAL && (
           <label>
-            {TEXT.runbooks.titleLabel}
-            <input name="title" required />
+            {TEXT.runbooks.pattern}
+            <input name="pattern" required />
           </label>
-          <label>
-            {TEXT.runbooks.scope}
-            <select value={scope} onChange={(event) => setScope(event.target.value)}>
-              {RUNBOOK_SCOPES.map((value) => (
-                <option key={value} value={value}>
-                  {TEXT.runbooks.scopes[value]}
-                </option>
-              ))}
-            </select>
-          </label>
-          {scope !== RUNBOOK_SCOPE_GLOBAL && (
-            <label>
-              {TEXT.runbooks.pattern}
-              <input name="pattern" required />
-            </label>
-          )}
-          <label>
-            {TEXT.runbooks.body}
-            <textarea value={body} onChange={(event) => setBody(event.target.value)} required />
-          </label>
-          <CharacterCount text={body} />
-          <ErrorNotice error={create.error} />
-          <button className="primary" type="submit" disabled={create.isPending}>
-            {TEXT.runbooks.create}
-          </button>
-        </form>
-      )}
+        )}
+        <label>
+          {TEXT.runbooks.body}
+          <textarea value={body} onChange={(event) => setBody(event.target.value)} required />
+        </label>
+        <CharacterCount text={body} />
+        <ErrorNotice error={create.error} />
+        <button className="primary" type="submit" disabled={create.isPending}>
+          {TEXT.runbooks.create}
+        </button>
+      </form>
       <ErrorNotice error={runbooks.error} />
     </div>
   );
@@ -214,7 +210,6 @@ export function RunbookDetailPage() {
 }
 
 function RunbookDetail({ runbookId }: { runbookId: string }) {
-  const session = useSignedInSession();
   const asking = useAskInPlace();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -253,7 +248,6 @@ function RunbookDetail({ runbookId }: { runbookId: string }) {
   }
   const view = runbook.data;
   const latest = view.versions[view.versions.length - 1];
-  const admin = isAdmin(session);
   const editing = draft ?? latest?.body ?? "";
   return (
     <div className="page">
@@ -279,7 +273,7 @@ function RunbookDetail({ runbookId }: { runbookId: string }) {
               {version.publishedAt !== null && <Badge value={TEXT.runbooks.published(version.version)} />}
             </div>
             <PlainText text={version.body} />
-            {admin && !view.archived && (
+            {!view.archived && (
               <div className="row">
                 {version.publishedAt === null && (
                   <button type="button" className="primary" onClick={() => publish.mutate(version.id)}>
@@ -297,7 +291,7 @@ function RunbookDetail({ runbookId }: { runbookId: string }) {
           </div>
         ))}
       </section>
-      {admin && !view.archived && (
+      {!view.archived && (
         <section className="card">
           <h2>{TEXT.runbooks.newVersion}</h2>
           <p className="small muted">{TEXT.runbooks.keptAsWritten}</p>

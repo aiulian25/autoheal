@@ -38,7 +38,6 @@ import {
   localHostQuery,
   overviewQuery,
 } from "../queries.js";
-import { isAdmin, useSignedInSession } from "../session.js";
 import { ConnectHostTile } from "./connect-host.js";
 import { powerBadge } from "./host-power.js";
 import { HomeAssistantFleetCard } from "./home-assistant-system.js";
@@ -205,7 +204,7 @@ function aboutHost(host: HostView): string {
     .join(TEXT.separator);
 }
 
-function HostCard({ host, facts, admin }: { host: HostView; facts: HostFacts; admin: boolean }) {
+function HostCard({ host, facts }: { host: HostView; facts: HostFacts }) {
   const titleId = useId();
   return (
     <article className="card host-card" aria-labelledby={titleId}>
@@ -216,7 +215,7 @@ function HostCard({ host, facts, admin }: { host: HostView; facts: HostFacts; ad
         <MaintenanceBadge hostId={host.id} />
       </header>
       <p className="host-card-about">{aboutHost(host)}</p>
-      <HeldBack host={host} admin={admin} />
+      <HeldBack host={host} />
       {host.metrics === null ? (
         <p className="host-card-empty muted">{TEXT.hosts.noStats}</p>
       ) : (
@@ -304,12 +303,11 @@ function StoppedBanner({ host, count }: { host: HostView; count: number }) {
 
 /** Every host at a glance, Home Assistant's box beside them, what is stopped and counted, and how to add another. */
 export function FleetPage() {
-  const admin = isAdmin(useSignedInSession());
   const hosts = useQuery(enrolledHostsQuery);
   const containers = useQuery(containersQuery);
   const board = useQuery(boardQuery);
   const overview = useQuery(overviewQuery);
-  const local = useQuery({ ...localHostQuery, enabled: admin });
+  const local = useQuery(localHostQuery);
   if (hosts.data === undefined) {
     return (
       <div className="page">
@@ -330,19 +328,17 @@ export function FleetPage() {
   return (
     <div className="page fleet">
       <PageHeader title={TEXT.hosts.title} lede={TEXT.hosts.lede(online, running, total)} />
-      {admin && local.data?.revoked === true && <LocalRunnerRevoked />}
+      {local.data?.revoked === true && <LocalRunnerRevoked />}
       {hosts.data.length === 0 && <p className="card muted">{TEXT.hosts.empty}</p>}
-      {(hosts.data.length > 0 || home !== null || admin) && (
-        <div className="host-grid">
-          {hosts.data.map((host) => (
-            <HostCard key={host.id} host={host} facts={factsOf(host, list, board.data)} admin={admin} />
-          ))}
-          {home !== null && <HomeAssistantFleetCard home={home} />}
-          {admin && <ConnectHostTile hosts={hosts.data} />}
-        </div>
-      )}
-      {hosts.data.length > 0 && <AvailabilityGroups admin={admin} />}
-      {admin && <RebootPlanPanel hosts={hosts.data} />}
+      <div className="host-grid">
+        {hosts.data.map((host) => (
+          <HostCard key={host.id} host={host} facts={factsOf(host, list, board.data)} />
+        ))}
+        {home !== null && <HomeAssistantFleetCard home={home} />}
+        {<ConnectHostTile hosts={hosts.data} />}
+      </div>
+      {hosts.data.length > 0 && <AvailabilityGroups />}
+      {<RebootPlanPanel hosts={hosts.data} />}
       {stopped.map((entry) => (
         <StoppedBanner key={entry.host.id} host={entry.host} count={entry.count} />
       ))}

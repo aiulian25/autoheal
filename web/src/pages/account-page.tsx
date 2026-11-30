@@ -506,14 +506,7 @@ function Appearance() {
   };
   return (
     <div className="appearance">
-      <ChoiceCard
-        title={TEXT.account.appearance}
-        name="theme"
-        choices={THEME_CHOICES}
-        chosen={theme}
-        disabled={false}
-        onChoose={choose}
-      >
+      <ChoiceCard title={TEXT.account.appearance} name="theme" choices={THEME_CHOICES} chosen={theme} onChoose={choose}>
         <p className="small muted">{TEXT.account.themeKept}</p>
       </ChoiceCard>
     </div>
@@ -548,7 +541,7 @@ function AskFirst() {
 /** The signed-in person's own look, name, password, second step, passkeys and sessions. */
 export function AccountPage() {
   const account = useQuery(accountQuery);
-  const lede = account.data === undefined ? null : TEXT.account.signedInAs(account.data.username, account.data.role);
+  const lede = account.data === undefined ? null : TEXT.account.signedInAs(account.data.username);
   return (
     <SettingsSubpage current={SETTINGS_SECTIONS.account} title={TEXT.account.title} lede={lede}>
       <Appearance />

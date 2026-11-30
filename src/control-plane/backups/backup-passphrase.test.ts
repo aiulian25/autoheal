@@ -39,12 +39,12 @@ describe("the backup passphrase", () => {
     expect(readBackupPassphrase({ dataDirectory, backupPassphrase: null })).toBeNull();
   });
 
-  it("is shown to the first admin who finishes setting up, next to the recovery codes, and never again", async () => {
+  it("is shown to its owner when they finish setting up, next to the recovery codes, and never again", async () => {
     const controlPlane = await startTestControlPlane({ generatedBackupPassphrase: FROM_ENVIRONMENT });
     const first = await fullySignedInAdmin(controlPlane);
     expect(first.backupPassphrase).toBe(FROM_ENVIRONMENT);
     expect(first.recoveryCodes).toHaveLength(10);
-    expect(controlPlane.services.backupPassphraseNotice.takeFor("admin")).toBeNull();
+    expect(controlPlane.services.backupPassphraseNotice.takeFor()).toBeNull();
     await controlPlane.app.close();
     await controlPlane.runnerApp.close();
   });

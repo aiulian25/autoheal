@@ -200,7 +200,7 @@ function ContractForm({ view, onSaved }: { view: RouterSettingsView; onSaved: ()
   );
 }
 
-/** The router, beside what else Autoheal leans on. Admins only: its details are a home's own. */
+/** The router, beside what else Autoheal leans on: its details are a home's own. */
 export function RouterCard() {
   const queryClient = useQueryClient();
   const asking = useAskInPlace();

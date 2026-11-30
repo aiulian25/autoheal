@@ -11,7 +11,7 @@ import { SEPARATOR } from "./basics.js";
 export const ACCOUNT_TEXT = {
   account: {
     title: "Your account",
-    signedInAs: (username: string, role: string) => `Signed in as ${username} (${role}).`,
+    signedInAs: (username: string) => `Signed in as ${username}.`,
     appearance: "Appearance",
     themes: {
       device: { label: "As this device is set", note: "Light or dark, switching when the device does" },

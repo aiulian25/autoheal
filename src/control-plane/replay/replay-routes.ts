@@ -1,12 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { API_ROUTES } from "../../shared/api.js";
-import {
-  ACCESS_ADMIN,
-  OLLAMA_MODEL_NAME_LIMIT,
-  REPLAY_DEFAULT_INCIDENTS,
-  REPLAY_MAXIMUM_INCIDENTS,
-} from "../../shared/constants.js";
+import { OLLAMA_MODEL_NAME_LIMIT, REPLAY_DEFAULT_INCIDENTS, REPLAY_MAXIMUM_INCIDENTS } from "../../shared/constants.js";
 import { parseBody } from "../http/errors.js";
 import { actorOf } from "../http/request-context.js";
 import type { ReplayService } from "./replay-service.js";
@@ -24,7 +19,7 @@ const replayParameters = z.object({ replayId: z.uuid() });
 export function registerReplayRoutes(app: FastifyInstance, replayService: ReplayService) {
   app.get(API_ROUTES.replays, async () => replayService.list());
 
-  app.post(API_ROUTES.replays, { config: { access: ACCESS_ADMIN } }, async (request) =>
+  app.post(API_ROUTES.replays, async (request) =>
     replayService.start(actorOf(request), parseBody(startBody, request.body)),
   );
 

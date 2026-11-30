@@ -17,13 +17,11 @@ import type { Ask } from "./host-bulk-bar.js";
  */
 export function useContainerActions({
   hostId,
-  admin,
   bulk,
   asking,
   onSaved,
 }: {
   hostId: string;
-  admin: boolean;
   bulk: ReturnType<typeof useBulkAction>;
   asking: Pick<ReturnType<typeof useAskInPlace>, "confirm">;
   onSaved: () => void;
@@ -31,7 +29,7 @@ export function useContainerActions({
   const queryClient = useQueryClient();
   // The update asked for by a row's icon, and the icon its small box opens from.
   const [updateAsked, setUpdateAsked] = useState<{ target: ContainerView; anchor: HTMLElement } | null>(null);
-  const canUpdate = (container: ContainerView) => admin && targetsOf(JOB_ACTION.update, [container]).length > 0;
+  const canUpdate = (container: ContainerView) => targetsOf(JOB_ACTION.update, [container]).length > 0;
   const proceed: Ask = (action, targets) => {
     if (action === JOB_ACTION.update || action === JOB_ACTION.rollBack) bulk.review(action, targets);
     else bulk.run.mutate({ action, targets });

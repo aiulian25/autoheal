@@ -2183,6 +2183,9 @@ export const OWN_COMPOSE_TEXT = {
 export const COMPOSE_EDIT_PROBLEMS = {
   serviceNotFound: (service: string) => `the file does not define ${service} in a way that can be edited here`,
   inlineBlock: (key: string) => `its ${key} are written on one line or borrowed from elsewhere in the file`,
+  sharedBlock: (key: string) =>
+    `it takes its settings from a shared block of the file (<<:), and a ${key} key written here would replace whatever that block gives`,
+  changedMore: "Compose read the edited file as changing more than was asked, so it was put back",
   variableInside: (name: string) => `${name} has a variable inside a longer value`,
   portNotFound: (port: number) => `port ${port} is not written in the short form, such as "8080:80"`,
   mountNotFound: (target: string) => `${target} is not written in the short form, such as "./data:/data"`,
@@ -2472,6 +2475,9 @@ export const JOB_OUTCOMES = {
   noLongerAllowed: "Refused: by the time it could begin, this change was no longer allowed to go ahead.",
   permissionRevoked: "Requesting account no longer has permission for this action.",
   permissionRevokedBeforeDelivery: "Permission revoked before delivery.",
+  // A job saved by another version of Autoheal, or damaged, whose details this one cannot read: never sent.
+  unreadable:
+    "Not sent: this version of Autoheal could not read what the job was to do. Ask again if it is still needed.",
 } as const;
 // Why an update waits for a person, where a short line can say it: one that keeps its data first could not.
 export const HELD_REASON = { dataNotKept: "data_not_kept" } as const;
@@ -3817,14 +3823,12 @@ export const NO_STORE = "no-store";
 export const UNSAFE_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 // public: anyone. signed-in: any session, even before its second factor. verified: second factor
-// done when the account has one. full: password changed and TOTP set up too. admin: full and admin.
+// done when the account has one. full: password changed and TOTP set up too.
 export const ACCESS_PUBLIC = "public";
 export const ACCESS_SIGNED_IN = "signed-in";
 export const ACCESS_VERIFIED = "verified";
 export const ACCESS_FULL = "full";
-export const ACCESS_ADMIN = "admin";
-export type Access =
-  typeof ACCESS_PUBLIC | typeof ACCESS_SIGNED_IN | typeof ACCESS_VERIFIED | typeof ACCESS_FULL | typeof ACCESS_ADMIN;
+export type Access = typeof ACCESS_PUBLIC | typeof ACCESS_SIGNED_IN | typeof ACCESS_VERIFIED | typeof ACCESS_FULL;
 
 // --- second factor (TOTP, RFC 6238) --------------------------------------------------------------
 
@@ -4213,7 +4217,7 @@ export const TERMINAL_SWEEP_INTERVAL_MILLISECONDS = 10 * 1000;
 // A quiet shell's event stream says something this often, so a proxy keeps its connection open.
 export const TERMINAL_KEEPALIVE_MILLISECONDS = 15 * 1000;
 export const TERMINAL_ENDINGS = {
-  sessionEnded: "The owning session ended or no longer has administrator access, so the shell was closed.",
+  sessionEnded: "The owning session ended, so the shell was closed.",
   notStarted: "The host's runner did not start the shell.",
   runnerSilent: "The host's runner stopped answering, so the shell was closed.",
   hostRevoked: "The host was revoked, so the shell was closed.",
@@ -4509,6 +4513,10 @@ export const TAR = {
   magic: "ustar\u000000",
   paxName: "PaxHeader",
   paxPathKey: "path",
+  // Go moves a size USTAR cannot hold (8 GiB or more) into this PAX record, leaving 0 in the header.
+  paxSizeKey: "size",
+  // GNU's binary form of a number too big for octal: the first byte's top bit set, a negative one's next bit too.
+  base256: { mark: 0x80, negative: 0x40, valueBits: 0x7f, radix: 256 },
   paxMode: 0o644,
   types: { file: "0", folder: "5", link: "2", pax: "x", gnuLongName: "L" },
   // PAX records for one entry or all, and GNU's long names and link targets: none is an entry itself.
@@ -5110,6 +5118,9 @@ export const BOOT_FILESYSTEM = "/boot";
 export const ROOT_FILESYSTEM = "/";
 // Each host's nightly window, in its own time zone: a check, then the security fixes it may take.
 export const HOST_UPDATE_DEFAULTS = { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" } as const;
+// A window that ends the minute it starts holds no minute at all.
+export const HOST_UPDATE_WINDOW_SAME_TIMES =
+  "A window that ends when it starts never opens: choose two different times.";
 export const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 export const MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR;
 // Security fixes waiting this long for a person make the task medium.

@@ -32,7 +32,6 @@ export class AccountService {
       .get();
     return {
       username: user.username,
-      role: user.role,
       authenticatorName: totpAccountName(user.username, this.accountHost),
       recoveryCodesLeft: unused?.left ?? 0,
       sessions: this.sessions

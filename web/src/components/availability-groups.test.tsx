@@ -75,11 +75,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function show(admin = true) {
+function show() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <AvailabilityGroups admin={admin} />
+      <AvailabilityGroups />
     </QueryClientProvider>,
   );
 }
@@ -130,14 +130,6 @@ it("asks before removing a group", async () => {
 
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toMatchObject({ url: apiPath(API_ROUTES.availabilityGroup, { groupId: "g1" }), method: "DELETE" });
-});
-
-it("lets a viewer read the groups and change nothing", async () => {
-  show(false);
-
-  expect(await screen.findByText("Wiki")).toBeTruthy();
-  expect(screen.queryByLabelText(text.add)).toBeNull();
-  expect(screen.queryByRole("button", { name: text.removeFor("Wiki") })).toBeNull();
 });
 
 it("stays folded away under one line that says how many there are, and opens in place", async () => {

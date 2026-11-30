@@ -47,7 +47,6 @@ describe("your own account", () => {
     const view = await account();
     expect(view).toMatchObject({
       username: "admin",
-      role: "admin",
       authenticatorName: "admin@localhost",
       recoveryCodesLeft: 10,
     });

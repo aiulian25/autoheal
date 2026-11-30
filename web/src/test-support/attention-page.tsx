@@ -17,11 +17,11 @@ import { PATHS, SESSION_QUERY_KEY } from "../constants.js";
 import { AttentionPage } from "../pages/attention-page.js";
 
 // The Attention page in tests: a host with updates waiting, what the dashboard answers, and dragging work to Ollama.
-export const sessionFor = (role: "admin" | "viewer"): SessionView => ({
-  user: { id: "u1", username: role, role, mustChangePassword: false, totpEnabled: true },
+export const session: SessionView = {
+  user: { id: "u1", username: "admin", mustChangePassword: false, totpEnabled: true },
   csrfToken: "csrf",
   secondFactorDone: true,
-});
+};
 
 export const alder: HostView = {
   id: "h1",
@@ -192,7 +192,6 @@ export const TIKA = waitingImage("tika", {
 });
 
 export function serve(
-  role: "admin" | "viewer",
   shown: BoardView = board,
   overview: unknown = { homeAssistant: null },
   packages: unknown = { facts: null, packages: [], automatic: [], recent: [] },
@@ -200,7 +199,7 @@ export function serve(
 ) {
   const answers: Record<string, unknown> = {
     [API_ROUTES.overview]: overview,
-    [API_ROUTES.session]: sessionFor(role),
+    [API_ROUTES.session]: session,
     [API_ROUTES.board]: shown,
     [API_ROUTES.hosts]: [alder],
     [API_ROUTES.containers]: [QUANTUM, waitingImage("radicale"), TIKA],
@@ -248,9 +247,9 @@ export function serve(
   return fetch;
 }
 
-export function renderAttention(role: "admin" | "viewer") {
+export function renderAttention() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(SESSION_QUERY_KEY, sessionFor(role));
+  queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter([{ path: PATHS.home, element: <AttentionPage /> }], {
     initialEntries: [PATHS.home],
   });
