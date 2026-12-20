@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  appendFile,
   chmod,
   link,
   lstat,
@@ -7,6 +9,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -118,6 +121,16 @@ describe("the helper's copying", () => {
 
   const data = (...parts: string[]) => join(roots.data, "0", ...parts);
   const captured = () => capture(roots, { folder: FOLDER, file: "data-0.tar.age", index: 0, recipient });
+  // What a sealed file on disk must read as later: its checksum, which its backup's sealed manifest gives, and its
+  // first block's, as the check before a restore says it.
+  const checksumsOf = async (file = "data-0.tar.age") => {
+    const sha256 = createHash("sha256")
+      .update(await readFile(join(roots.backups, FOLDER, file)))
+      .digest("hex");
+    const files = [{ file, sha256, isTar: file.startsWith("data-") }];
+    const { firstBlocks } = await verify(roots, { folder: FOLDER, identity, files });
+    return { sha256, firstBlockSha256: firstBlocks[0]!.sha256 };
+  };
 
   it("brings a folder back whole: contents, modes, links and an empty folder", async () => {
     await writeFile(data("a.txt"), "hello");
@@ -131,7 +144,14 @@ describe("the helper's copying", () => {
 
     await writeFile(data("a.txt"), "changed since");
     await writeFile(data("new"), "should go");
-    await restore(roots, { folder: FOLDER, file: "data-0.tar.age", index: 0, identity, singleFile: false });
+    await restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...(await checksumsOf()),
+      index: 0,
+      identity,
+      singleFile: false,
+    });
 
     expect(await readFile(data("a.txt"), "utf8")).toBe("hello");
     expect((await stat(data("a.txt"))).mode & 0o777).toBe(0o640);
@@ -148,8 +168,83 @@ describe("the helper's copying", () => {
     const padded = Buffer.concat([made.stdout, Buffer.alloc(1 << 24)]);
     await store(roots, FOLDER, "data-0.tar.age", recipient, Readable.from([padded]));
     await rm(data("a.txt"));
-    await restore(roots, { folder: FOLDER, file: "data-0.tar.age", index: 0, identity, singleFile: false });
+    await restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...(await checksumsOf()),
+      index: 0,
+      identity,
+      singleFile: false,
+    });
     expect(await readFile(data("a.txt"), "utf8")).toBe("hello");
+  });
+
+  // Another mount of the same backup, sealed with the same key, put where `file` was after its checksum was taken.
+  const swapIn = async (file: string) => {
+    await capture(roots, { folder: FOLDER, file: "data-9.tar.age", index: 0, recipient });
+    await rename(join(roots.backups, FOLDER, "data-9.tar.age"), join(roots.backups, FOLDER, file));
+  };
+
+  it("empties nothing for any file but the one it was checked as, though another of the same backup opens with its key", async () => {
+    await writeFile(data("a.txt"), "the first mount's");
+    await captured();
+    const named = await checksumsOf();
+    await writeFile(data("a.txt"), "another mount's");
+    // Longer than a first block, so its first block alone reaches what reads it.
+    await writeFile(data("big"), Buffer.alloc(100 * 1024, 1));
+    await swapIn("data-0.tar.age");
+    await writeFile(data("a.txt"), "as it is now");
+
+    const restoring = restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...named,
+      index: 0,
+      identity,
+      singleFile: false,
+    });
+
+    await expect(restoring).rejects.toThrow("data-0.tar.age does not match its checksum.");
+    expect(await readFile(data("a.txt"), "utf8")).toBe("as it is now");
+  });
+
+  it("refuses one changed past its first block once all of it is read, though tar stopped before then", async () => {
+    await writeFile(data("a.txt"), "hello");
+    const made = spawnSync("tar", ["-cf", "-", "-C", join(roots.data, "0"), "."], { maxBuffer: 1 << 24 });
+    const padded = Buffer.concat([made.stdout, Buffer.alloc(1 << 24)]);
+    await store(roots, FOLDER, "data-0.tar.age", recipient, Readable.from([padded]));
+    const named = await checksumsOf();
+    await appendFile(join(roots.backups, FOLDER, "data-0.tar.age"), "x");
+
+    const restoring = restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...named,
+      index: 0,
+      identity,
+      singleFile: false,
+    });
+
+    await expect(restoring).rejects.toThrow("data-0.tar.age does not match its checksum.");
+  });
+
+  it("tells tar there is no more, rather than leave it waiting, when a file fails before tar has it all", async () => {
+    // Far past its first block, so most of it reaches tar before its last chunk, which tar still waits for.
+    await writeFile(data("big"), Buffer.alloc(200 * 1024, 1));
+    await captured();
+    const named = await checksumsOf();
+    await appendFile(join(roots.backups, FOLDER, "data-0.tar.age"), "x");
+
+    const restoring = restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...named,
+      index: 0,
+      identity,
+      singleFile: false,
+    });
+
+    await expect(restoring).rejects.toThrow("data-0.tar.age does not match its checksum.");
   });
 
   it("still fails when what feeds tar fails, as with the wrong key", async () => {
@@ -157,6 +252,7 @@ describe("the helper's copying", () => {
     const wrong = await restore(roots, {
       folder: FOLDER,
       file: "data-0.tar.age",
+      ...(await checksumsOf()),
       index: 0,
       identity: "AGE-SECRET-KEY-1".padEnd(74, "Q"),
       singleFile: false,
@@ -174,7 +270,14 @@ describe("the helper's copying", () => {
     const { singleFile } = await captured();
     expect(singleFile).toBe(true);
     await writeFile(join(roots.data, "0"), "broken");
-    await restore(roots, { folder: FOLDER, file: "data-0.tar.age", index: 0, identity, singleFile: true });
+    await restore(roots, {
+      folder: FOLDER,
+      file: "data-0.tar.age",
+      ...(await checksumsOf()),
+      index: 0,
+      identity,
+      singleFile: true,
+    });
     expect(await readFile(join(roots.data, "0"), "utf8")).toBe("the config");
     expect((await stat(join(roots.data, "0"))).ino).toBe(inode);
   });
@@ -182,7 +285,7 @@ describe("the helper's copying", () => {
   describe("a file mounted alone, as more than its bytes", () => {
     const FILE_RESTORE = { folder: FOLDER, file: "data-0.tar.age", index: 0, singleFile: true };
     const mounted = () => join(roots.data, "0");
-    const putBack = () => restore(roots, { ...FILE_RESTORE, identity });
+    const putBack = async () => restore(roots, { ...FILE_RESTORE, identity, ...(await checksumsOf()) });
     const shell = (command: string, ...args: string[]) => spawnSync(command, args, { encoding: "utf8" });
     const backedUp = async () => {
       await rm(mounted(), { recursive: true });
@@ -207,6 +310,18 @@ describe("the helper's copying", () => {
       expect(made.status).toBe(0);
       await store(roots, FOLDER, "data-0.tar.age", recipient, Readable.from([made.stdout]));
     };
+
+    it("changes nothing when another file of the same backup is in its file's place", async () => {
+      await backedUp();
+      await captured();
+      const named = await checksumsOf();
+      await writeFile(mounted(), "another mount's");
+      await swapIn("data-0.tar.age");
+      await writeFile(mounted(), "as it is now");
+
+      await expect(restore(roots, { ...FILE_RESTORE, identity, ...named })).rejects.toThrow("checksum");
+      expect(await readFile(mounted(), "utf8")).toBe("as it is now");
+    });
 
     it("brings back its mode and time, and its contents, on that same file", async () => {
       await backedUp();
@@ -300,7 +415,11 @@ describe("the helper's copying", () => {
     await writeFile(data("a"), "x".repeat(100_000));
     const { sha256 } = await captured();
     const files = [{ file: "data-0.tar.age", sha256, isTar: true }];
-    await expect(verify(roots, { folder: FOLDER, identity, files })).resolves.toEqual({});
+    // Its first block is its first 64 KiB as on disk, read in the same pass as the rest.
+    const firstBlock = (await readFile(join(roots.backups, FOLDER, "data-0.tar.age"))).subarray(0, 64 * 1024);
+    await expect(verify(roots, { folder: FOLDER, identity, files })).resolves.toEqual({
+      firstBlocks: [{ file: "data-0.tar.age", sha256: createHash("sha256").update(firstBlock).digest("hex") }],
+    });
     await expect(verify(roots, { folder: FOLDER, identity: await generateX25519Identity(), files })).rejects.toThrow();
     const path = join(roots.backups, FOLDER, "data-0.tar.age");
     const damaged = await readFile(path);
@@ -319,9 +438,31 @@ describe("the helper's copying", () => {
         done();
       },
     });
-    await reveal(roots, { folder: FOLDER, file: "dump-0.sql.age", identity }, out);
+    const checksums = await checksumsOf("dump-0.sql.age");
+    expect(checksums.sha256).toBe(stored.sha256);
+    await reveal(roots, { folder: FOLDER, file: "dump-0.sql.age", ...checksums, identity }, out);
     expect(Buffer.concat(chunks).toString()).toBe("SELECT 1;");
     await expect(store(roots, FOLDER, "empty.sql.age", recipient, Readable.from([]))).rejects.toThrow();
+  });
+
+  it("opens no dump but the one it was checked as: none of another reaches its database", async () => {
+    await store(roots, FOLDER, "dump-0.sql.age", recipient, Readable.from([Buffer.from("SELECT 1;")]));
+    const named = await checksumsOf("dump-0.sql.age");
+    // More than one chunk of it, so some of it would be on its way before its end.
+    const another = Buffer.from("DROP TABLE kept;\n".repeat(5000));
+    await store(roots, FOLDER, "dump-0.sql.age", recipient, Readable.from([another]));
+    const chunks: Buffer[] = [];
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        chunks.push(chunk);
+        done();
+      },
+    });
+
+    const revealing = reveal(roots, { folder: FOLDER, file: "dump-0.sql.age", ...named, identity }, out);
+
+    await expect(revealing).rejects.toThrow("does not match its checksum");
+    expect(Buffer.concat(chunks).toString()).toBe("");
   });
 
   it("empties a mount but leaves the mount itself", async () => {

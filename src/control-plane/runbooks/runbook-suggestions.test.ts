@@ -65,8 +65,9 @@ describe("runbook drafts from recurring escalations", () => {
         stateSummary: "status=exited",
         healthOutputs: [],
         knownContainers: ["paperless", "tika", "redis", "npm"],
-        // One Compose project: dependencies the model may restart.
+        // One Compose project, whose files say paperless waits for tika: the dependency the model may restart.
         projectContainers: ["paperless", "tika", "redis"],
+        dependencies: ["tika"],
         protectedContainers: ["npm"],
         logs: "error",
       },

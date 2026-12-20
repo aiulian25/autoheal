@@ -34,8 +34,15 @@ import { Watcher, type WatcherDependencies } from "./watcher.js";
 
 const PROTECTED = new Set(["autoheal", "npm"]);
 const SECRET = "s3cr3t-database-password";
-// paperless and tika are one compose project, so tika may be named as paperless's dependency.
+// paperless and tika are one compose project, and paperless waits for tika as its Compose file says, so tika may be
+// named as paperless's dependency.
 const IN_PROJECT = { "com.docker.compose.project": "paperless" };
+const PAPERLESS_LABELS = {
+  ...IN_PROJECT,
+  "com.docker.compose.service": "paperless",
+  "com.docker.compose.depends_on": "tika:service_started:false",
+};
+const TIKA_LABELS = { ...IN_PROJECT, "com.docker.compose.service": "tika" };
 
 describe("the runner, end to end", () => {
   let docker: FakeDockerEngine;
@@ -68,11 +75,11 @@ describe("the runner, end to end", () => {
     await listenRunnerServer();
     docker.add(
       exitedContainer("paperless", {
-        Config: { Image: "paperless:2", Env: [`PAPERLESS_DBPASS=${SECRET}`], Labels: IN_PROJECT },
+        Config: { Image: "paperless:2", Env: [`PAPERLESS_DBPASS=${SECRET}`], Labels: PAPERLESS_LABELS },
       }),
       `connecting with ${SECRET}\nConnectionError: tika:9998 refused\n`,
     );
-    docker.add(exitedContainer("tika", { Config: { Image: "example/tika:1", Env: [], Labels: IN_PROJECT } }));
+    docker.add(exitedContainer("tika", { Config: { Image: "example/tika:1", Env: [], Labels: TIKA_LABELS } }));
     docker.add(exitedContainer("npm"));
     stopEvents = new AbortController();
     eventsTaken = 0;
@@ -252,7 +259,7 @@ describe("the runner, end to end", () => {
     ollama.handler = () => answer({ action: "restart_dependency", target: "tika", diagnosis: "Tika was not up yet." });
     const backUp = exitedContainer("paperless", {
       State: { Status: "running", Running: true },
-      Config: { Image: "paperless:2", Env: [], Labels: IN_PROJECT },
+      Config: { Image: "paperless:2", Env: [], Labels: PAPERLESS_LABELS },
       HostConfig: { RestartPolicy: { Name: "unless-stopped" } },
     });
     docker.add({ ...backUp, State: { Status: "exited", Running: false, ExitCode: 1 } });
@@ -290,6 +297,25 @@ describe("the runner, end to end", () => {
     expect(docker.restarts).toEqual([]);
     expect(gotify.messages[0]).toMatchObject({ title: "Autoheal HP: paperless would restart" });
     expect(gotify.messages[0]!.message).toContain("DRY RUN: would restart tika.");
+  });
+
+  it("restarts no container of its compose project it does not depend on, whatever its logs make the model say", async () => {
+    const gotenberg = { ...IN_PROJECT, "com.docker.compose.service": "gotenberg" };
+    docker.add(
+      exitedContainer("gotenberg", {
+        State: { Status: "running", Running: true },
+        Config: { Image: "gotenberg:8", Env: [], Labels: gotenberg },
+      }),
+    );
+    ollama.handler = () =>
+      answer({ action: "restart_dependency", target: "gotenberg", diagnosis: "The logs say gotenberg broke it." });
+    const { watcher } = await startRunner();
+    die("paperless");
+    await taken();
+    await watcher.settled();
+
+    expect(docker.restarts).toEqual([]);
+    expect(gotify.messages[0]).toMatchObject({ title: "Autoheal HP: paperless needs you" });
   });
 
   it("asks Ollama itself when the control plane is down, and reports later", async () => {

@@ -14,6 +14,7 @@ import {
   AUDIT_ACTIONS,
   BACKUP_ORIGIN,
   HOST_STATUS_ACTIVE,
+  HOST_STATUS_REVOKED,
   IN_MEMORY_DATABASE,
   INTEGRITY_OK,
   JOB_CANCELLED_BY_RESTORE,
@@ -27,15 +28,16 @@ import {
   RESTORE_SUFFIX,
   ROLLBACK_SUFFIX,
   SQLITE_SIDE_FILES,
+  SQLITE_WAL_SUFFIX,
   SYSTEM_ACTOR_LABEL,
   TARGET_BACKUP,
   WORK_ITEM_STATUS,
   UPDATE_RUN_STATUS,
 } from "../../shared/constants.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
-import { openReadOnly, type DatabaseHandle } from "../database/connection.js";
+import { DatabaseHandle, openReadOnly } from "../database/connection.js";
 import { LATEST_SCHEMA_VERSION } from "../database/migrations/index.js";
-import { jobs, sessions, workItems, stackRestarts } from "../database/schema.js";
+import { hosts, jobs, sessions, workItems, stackRestarts } from "../database/schema.js";
 import { SecretBox } from "../database/secret-box.js";
 import { sealStoredSecrets, unreadableSecrets } from "../database/stored-secrets.js";
 import { keepOneOwner, ownerOf, ownerOfFile } from "../auth/single-owner.js";
@@ -109,8 +111,51 @@ function unreadableSecretsIn(path: string, secretBox: SecretBox): number {
 }
 
 /**
+ * What lets a runner in as its host: a restore keeps these as they are now, not as the backup has them. With the
+ * token's hash goes the sealed token the control plane itself runs a host's runner with, over SSH or in place.
+ */
+type RunnerCredentials = Pick<
+  typeof hosts.$inferSelect,
+  | "id"
+  | "label"
+  | "tokenHash"
+  | "tokenHint"
+  | "sshRunnerToken"
+  | "joinCodeHash"
+  | "joinCodeExpiresAt"
+  | "status"
+  | "revokedAt"
+>;
+
+function runnerCredentialsIn(sqlite: Database.Database): RunnerCredentials[] {
+  return sqlite
+    .prepare(
+      "SELECT id,label,token_hash AS tokenHash,token_hint AS tokenHint,ssh_runner_token AS sshRunnerToken,join_code_hash AS joinCodeHash,join_code_expires_at AS joinCodeExpiresAt,status,revoked_at AS revokedAt FROM hosts",
+    )
+    .all() as RunnerCredentials[];
+}
+
+/**
+ * The backup's hosts come back, but not who may act as one: each host the replaced database knows keeps its runner's
+ * token, its join code and whether it is revoked as that has them, so a token taken back since stays taken back. One
+ * it does not know, as when moving to another machine, keeps what the backup says.
+ */
+function keepCurrentCredentials(databaseHandle: DatabaseHandle, current: readonly RunnerCredentials[]) {
+  for (const { id, label, ...credentials } of current) {
+    // Its name freed, as revoking frees it, so a new host can take it.
+    const freedName = credentials.status === HOST_STATUS_REVOKED ? { label } : {};
+    databaseHandle.database
+      .update(hosts)
+      .set({ ...credentials, ...freedName })
+      .where(eq(hosts.id, id))
+      .run();
+  }
+}
+
+/**
  * After any restore: nothing approved or asked for before it may run, a replay or an Autoheal run
- * that was mid-flight in the restored data has no process behind it, and everyone signs in again.
+ * that was mid-flight in the restored data has no process behind it, everyone signs in again, and a
+ * runner gets in only as it may now.
  */
 function applicationWorkInFlight(handle: DatabaseHandle) {
   return handle.sqlite
@@ -125,6 +170,7 @@ function settleAfterRestore(
   secretBox: SecretBox,
   auditLog: AuditLog,
   now: number,
+  current: readonly RunnerCredentials[],
 ): number {
   // An older backup brings its secrets back in plain text: they are sealed before anything reads them.
   sealStoredSecrets(databaseHandle.sqlite, secretBox);
@@ -136,6 +182,7 @@ function settleAfterRestore(
     )
     .run(now);
   databaseHandle.database.delete(sessions).run();
+  keepCurrentCredentials(databaseHandle, current);
   // An older backup may hold people from before Autoheal was one person's: its owner alone signs in.
   keepOneOwner(databaseHandle, auditLog);
   return cancelledIncidents;
@@ -188,10 +235,12 @@ export class RestoreService {
         rollbackPath,
         safetyBackup: null,
       };
-      const { safety, dispatched } = await this.readyToSwap(actor, record).catch(async (error: unknown) => {
-        await this.abandon(record);
-        throw error;
-      });
+      const { safety, dispatched, credentials } = await this.readyToSwap(actor, record).catch(
+        async (error: unknown) => {
+          await this.abandon(record);
+          throw error;
+        },
+      );
       let swapped = false;
       let cancelledIncidents: number;
       try {
@@ -202,7 +251,7 @@ export class RestoreService {
         record.phase = RESTORE_PHASE.settling;
         this.journal.save(record);
         cancelledIncidents = this.databaseHandle.database.transaction(() =>
-          settleAfterRestore(this.databaseHandle, this.secretBox, this.auditLog, this.clock()),
+          settleAfterRestore(this.databaseHandle, this.secretBox, this.auditLog, this.clock(), credentials),
         );
         if (this.databaseHandle.sqlite.pragma("integrity_check", { simple: true }) !== INTEGRITY_OK)
           throw new Error(RESTORE_MESSAGES.integrityFailed);
@@ -238,7 +287,8 @@ export class RestoreService {
 
   /**
    * Everything a restore does before it swaps the database: its record, a safety backup, a copy of the live database to
-   * go back to, and the names of the work already handed to hosts. None of it changes the live database.
+   * go back to, the names of the work already handed to hosts, and who may act as each host now. None of it changes
+   * the live database.
    */
   private async readyToSwap(actor: Actor, record: RestoreRecord) {
     this.journal.save(record);
@@ -248,7 +298,7 @@ export class RestoreService {
     this.journal.save(record);
     await rm(record.rollbackPath, { force: true });
     this.databaseHandle.sqlite.prepare("VACUUM INTO ?").run(record.rollbackPath);
-    return { safety, dispatched: this.dispatchedWork() };
+    return { safety, dispatched: this.dispatchedWork(), credentials: runnerCredentialsIn(this.databaseHandle.sqlite) };
   }
 
   /** The snapshot cannot cancel host processes already dispatched. Retain their identities in the restored audit. */
@@ -366,14 +416,9 @@ export class RestoreService {
       const liveOwner = ownerOf(live);
       const sameOwner =
         backupOwner.kind === "owner" && liveOwner.kind === "owner" && backupOwner.person.id === liveOwner.person.id;
-      const liveHosts = new Map(
-        rows<{ label: string; status: string }>(live, "select label, status from hosts").map((host) => [
-          host.label,
-          host.status,
-        ]),
-      );
+      const liveHostIds = new Set(rows<{ id: string }>(live, "select id from hosts").map(({ id }) => id));
       const backupHosts = tables.has("hosts")
-        ? rows<{ label: string; status: string }>(backup, "select label, status from hosts")
+        ? rows<{ id: string; label: string; status: string }>(backup, "select id, label, status from hosts")
         : [];
       const dataAsOf = tables.has("audit_events")
         ? (backup.prepare("select max(occurred_at) as latest from audit_events").get() as { latest: number | null })
@@ -388,8 +433,9 @@ export class RestoreService {
         },
         owner: backupOwner.kind === "owner" ? backupOwner.person.username : null,
         ownerChanges: !sameOwner,
+        // A host this installation knows keeps who may act as it now: only the others' runners get in with the backup's.
         hostsRestored: backupHosts
-          .filter((host) => host.status === HOST_STATUS_ACTIVE && liveHosts.get(host.label) !== HOST_STATUS_ACTIVE)
+          .filter((host) => host.status === HOST_STATUS_ACTIVE && !liveHostIds.has(host.id))
           .map((host) => host.label),
       };
     } finally {
@@ -485,6 +531,9 @@ const moveDatabase = (from: string, to: string) =>
     ["", ...SQLITE_SIDE_FILES].map((suffix) => rename(`${from}${suffix}`, `${to}${suffix}`).catch(() => undefined)),
   );
 
+const removeDatabase = (path: string) =>
+  Promise.all(["", ...SQLITE_SIDE_FILES].map((suffix) => rm(`${path}${suffix}`, { force: true })));
+
 /**
  * After a command-line restore: the record an online one left when it was cut short. Whatever it says is about a
  * database that is no longer in place, and it would refuse the very start this restore was run for. The copy that one
@@ -499,9 +548,57 @@ async function clearInterruptedRestore(dataDirectory: string, databasePath: stri
   log(RESTORE_MESSAGES.interruptedCleared(existsSync(copyKeptAt) ? copyKeptAt : null));
 }
 
+/**
+ * Who may act as each host in the database a command-line restore replaces, read before that goes: none on a new
+ * machine. Null where it cannot be told: a database that does not read, or one an online restore was cut short over,
+ * which may hold another backup's hosts rather than those in use.
+ */
+function credentialsBeingReplaced(databasePath: string, dataDirectory: string): RunnerCredentials[] | null {
+  if (new RestoreJournal(dataDirectory).exists()) return null;
+  if (!existsSync(databasePath)) return [];
+  let sqlite: Database.Database | null = null;
+  try {
+    sqlite = openReadOnly(databasePath);
+    return runnerCredentialsIn(sqlite);
+  } catch {
+    return null;
+  } finally {
+    sqlite?.close();
+  }
+}
+
+/** A command-line restore's snapshot, brought up to date and settled where it was decrypted, then closed. */
+function settleSnapshot(
+  snapshotPath: string,
+  auditLogFactory: (handle: DatabaseHandle) => AuditLog,
+  secretBox: SecretBox,
+  schemaVersion: number,
+  now: number,
+  current: readonly RunnerCredentials[],
+): number {
+  const handle = new DatabaseHandle(snapshotPath);
+  try {
+    const snapshotApplicationBackups = applicationWorkInFlight(handle);
+    const auditLog = auditLogFactory(handle);
+    const cancelledIncidents = handle.database.transaction(() =>
+      settleAfterRestore(handle, secretBox, auditLog, now, current),
+    );
+    auditLog.record({
+      actorKind: ACTOR_SYSTEM,
+      actorLabel: SYSTEM_ACTOR_LABEL,
+      action: AUDIT_ACTIONS.restoreCompleted,
+      targetKind: TARGET_BACKUP,
+      targetId: RESTORE_SOURCE.commandLine,
+      details: { source: RESTORE_SOURCE.commandLine, schemaVersion, cancelledIncidents, snapshotApplicationBackups },
+    });
+    return cancelledIncidents;
+  } finally {
+    handle.close();
+  }
+}
+
 /** The command-line path, for when the dashboard cannot start: no live database is needed. */
 export async function restoreOffline(
-  databaseHandleFactory: () => DatabaseHandle,
   auditLogFactory: (handle: DatabaseHandle) => AuditLog,
   settings: { databasePath: string; temporaryDirectory: string; passphrase: string },
   backupPath: string,
@@ -511,35 +608,25 @@ export async function restoreOffline(
   const secretBox = SecretBox.fromPassphrase(settings.passphrase);
   const snapshotPath = join(settings.temporaryDirectory, `${randomUUID()}${RESTORE_SUFFIX}`);
   const schemaVersion = await validatedSnapshot(backupPath, settings.passphrase, secretBox, snapshotPath);
+  const dataDirectory = dirname(settings.temporaryDirectory);
+  const current = credentialsBeingReplaced(settings.databasePath, dataDirectory);
+  // Settled before it takes the database's place, never after: a restore cut short in between would hand the next
+  // start the backup's sessions, approvals and schedules, live again. Cut short before, the database is as it was.
+  let cancelledIncidents: number;
+  try {
+    cancelledIncidents = settleSnapshot(snapshotPath, auditLogFactory, secretBox, schemaVersion, now, current ?? []);
+    // SQLite folds its write-ahead log into the file as it closes. One it could not holds what settling changed, and
+    // would not go with the file.
+    if (existsSync(`${snapshotPath}${SQLITE_WAL_SUFFIX}`)) throw new Error(RESTORE_MESSAGES.notWhole);
+  } catch (error) {
+    await removeDatabase(snapshotPath);
+    throw error;
+  }
   const previousKeptAt = setAsideName(settings.databasePath, now);
   await moveDatabase(settings.databasePath, previousKeptAt);
   await rename(snapshotPath, settings.databasePath);
-  let handle: DatabaseHandle;
-  try {
-    handle = databaseHandleFactory();
-  } catch (error) {
-    // The restored file would not open: put the previous database back exactly as it was.
-    await rm(settings.databasePath, { force: true });
-    await moveDatabase(previousKeptAt, settings.databasePath);
-    throw error;
-  }
-  let cancelledIncidents: number;
-  try {
-    const snapshotApplicationBackups = applicationWorkInFlight(handle);
-    const auditLog = auditLogFactory(handle);
-    cancelledIncidents = handle.database.transaction(() => settleAfterRestore(handle, secretBox, auditLog, now));
-    auditLog.record({
-      actorKind: ACTOR_SYSTEM,
-      actorLabel: SYSTEM_ACTOR_LABEL,
-      action: AUDIT_ACTIONS.restoreCompleted,
-      targetKind: TARGET_BACKUP,
-      targetId: RESTORE_SOURCE.commandLine,
-      details: { source: RESTORE_SOURCE.commandLine, schemaVersion, cancelledIncidents, snapshotApplicationBackups },
-    });
-  } finally {
-    handle.close();
-  }
-  // Closing it put all of it on the disk: until then that record is what keeps a half-settled database from a start.
-  await clearInterruptedRestore(dirname(settings.temporaryDirectory), settings.databasePath, now);
+  // Only with the settled database in place: until then, that record speaks of the one that was there.
+  await clearInterruptedRestore(dataDirectory, settings.databasePath, now);
+  if (current === null) log(RESTORE_MESSAGES.credentialsNotKept);
   return { schemaVersion, cancelledIncidents, previousKeptAt };
 }

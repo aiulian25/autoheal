@@ -32,7 +32,8 @@ export const ADMIN_TEXT = {
       name === null
         ? "Nobody could sign in once it is restored: run reset-admin on the host to set the one it is for."
         : `Only ${name} would sign in once it is restored.`,
-    hosts: (names: string[]) => `These hosts' runner tokens would work again: ${names.join(", ")}.`,
+    hosts: (names: string[]) =>
+      `This installation does not know these hosts, so their runners would get in with this backup's tokens: ${names.join(", ")}.`,
     consequences:
       "Everyone is signed out, and you will need the password that was valid when the backup was made. " +
       "Escalations and approved actions waiting at the time of the backup are cancelled. " +

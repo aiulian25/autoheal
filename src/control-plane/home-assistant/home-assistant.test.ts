@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeHomeAssistant } from "../../../test/fakes/fake-home-assistant.js";
 import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type HomeAssistantView, type OverviewView } from "../../shared/api.js";
-import { HOME_ASSISTANT_MESSAGES } from "../../shared/constants.js";
-import { HomeAssistantClient, type ReadCommand } from "./home-assistant-client.js";
+import { HOME_ASSISTANT_LIMITS, HOME_ASSISTANT_MESSAGES } from "../../shared/constants.js";
+import { HomeAssistantClient, type HomeAssistantLimits, type ReadCommand } from "./home-assistant-client.js";
+import type { StateEntry } from "./home-assistant-entries.js";
 import { HomeAssistantInventory } from "./home-assistant-inventory.js";
 
 const QUICK_RETRIES = {
@@ -512,6 +513,131 @@ describe("the Home Assistant inventory", () => {
       error: expect.stringMatching(/refused the token/),
     });
     refused.stop();
+  });
+
+  describe("what it reads and keeps of Home Assistant, at most", () => {
+    // Past a limit the connection ends; here it is not tried again while the test looks.
+    const NO_RETRY = { ...QUICK_RETRIES, firstRetryMilliseconds: 60_000, longestRetryMilliseconds: 60_000 };
+    // Room for the house as furnished, and `spare` entries more.
+    const roomFor = (spare: number) =>
+      Math.max(home.areas.length, home.devices.length, home.entities.length, home.states.size) + spare;
+    const readingWith = async (limits: Partial<HomeAssistantLimits>, onState?: (state: StateEntry) => void) => {
+      const reading = new HomeAssistantInventory(
+        new HomeAssistantClient({ url: home.url(), token: home.token }, { ...HOME_ASSISTANT_LIMITS, ...limits }),
+        NO_RETRY,
+        Date.now,
+        onState,
+      );
+      await reading.connect();
+      return reading;
+    };
+    const stateChange = (entityId: string, state: string, attributes: object = {}) => ({
+      entity_id: entityId,
+      new_state: { entity_id: entityId, state, attributes },
+    });
+
+    it("ends the connection at a message longer than it reads, before reading it", async () => {
+      // Only the connection under test hears the message.
+      inventory.stop();
+      const limit = 64 * 1024;
+      const reading = await readingWith({ messageCharacters: limit });
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        home.fire("state_changed", stateChange("sensor.huge", "on", { friendly_name: "x".repeat(limit) }));
+
+        await eventually(() => !reading.view().status.connected);
+        expect(reading.view().status.error).toBe(HOME_ASSISTANT_MESSAGES.tooBig(limit));
+        expect(parse.mock.calls.some(([text]) => String(text).length > limit)).toBe(false);
+      } finally {
+        parse.mockRestore();
+        reading.stop();
+      }
+    });
+
+    it("ends the connection at a list longer than it keeps, keeping none of it", async () => {
+      const limit = roomFor(0);
+      const reading = await readingWith({ entries: limit });
+      try {
+        const before = reading.view().zigbee;
+        while (home.areas.length <= limit) home.areas.push({ area_id: `room_${home.areas.length}`, name: "Room" });
+        home.fire("area_registry_updated", {});
+
+        await eventually(() => !reading.view().status.connected);
+        expect(reading.view().status.error).toBe(HOME_ASSISTANT_MESSAGES.tooMany("config/area_registry/list", limit));
+        expect(reading.view().zigbee).toEqual(before);
+      } finally {
+        reading.stop();
+      }
+    });
+
+    it("keeps the states of no more entities than its limit, and ends a connection flooding it with new ones", async () => {
+      const limit = roomFor(2);
+      const passedOn = new Set<string>();
+      const reading = await readingWith({ entries: limit }, (state) => passedOn.add(state.entity_id));
+      try {
+        const room = limit - reading.view().entities;
+        const flood = Array.from({ length: room + 1 }, (_, index) => `sensor.flood_${index}`);
+        flood.forEach((entityId) => home.fire("state_changed", stateChange(entityId, "1")));
+
+        await eventually(() => !reading.view().status.connected);
+        expect(reading.view().status.error).toBe(HOME_ASSISTANT_MESSAGES.tooManyStates(limit));
+        expect(reading.view().entities).toBe(limit);
+        expect(passedOn.has(flood.at(-1)!)).toBe(false);
+      } finally {
+        reading.stop();
+      }
+    });
+
+    it("keeps no more changes than its limit while the state list loads, even of one entity, and ends that connection", async () => {
+      const limit = roomFor(0);
+      home.whileAnsweringStates = () => {
+        home.whileAnsweringStates = null;
+        for (let count = 0; count <= limit; count += 1) {
+          home.fire("state_changed", stateChange("sensor.chatty", String(count)));
+        }
+      };
+      const reading = await readingWith({ entries: limit });
+      try {
+        expect(reading.view().status).toMatchObject({
+          connected: false,
+          error: HOME_ASSISTANT_MESSAGES.tooManyStates(limit),
+        });
+        expect(reading.view().entities).toBe(0);
+      } finally {
+        reading.stop();
+      }
+    });
+
+    it("ends that connection when what came while the state list loaded would keep more entities than its limit", async () => {
+      const limit = roomFor(0);
+      const newcomers = limit - home.states.size + 1;
+      home.whileAnsweringStates = () => {
+        home.whileAnsweringStates = null;
+        for (let index = 0; index < newcomers; index += 1) {
+          home.fire("state_changed", stateChange(`sensor.newcomer_${index}`, "1"));
+        }
+      };
+      const reading = await readingWith({ entries: limit });
+      try {
+        expect(reading.view().status).toMatchObject({
+          connected: false,
+          error: HOME_ASSISTANT_MESSAGES.tooManyStates(limit),
+        });
+        expect(reading.view().entities).toBe(limit);
+      } finally {
+        reading.stop();
+      }
+    });
+
+    it("keeps no text of a state longer than Home Assistant writes one", async () => {
+      const long = "x".repeat(HOME_ASSISTANT_LIMITS.stateTextCharacters + 1);
+      home.fire("state_changed", stateChange("sensor.long_state", long));
+      home.setState("sensor.long_name", "on", { friendly_name: long });
+
+      await eventually(() => inventory.facts().states.has("sensor.long_name"));
+      expect(inventory.facts().states.get("sensor.long_name")!.attributes.friendly_name).toBeUndefined();
+      expect(inventory.facts().states.has("sensor.long_state")).toBe(false);
+    });
   });
 });
 

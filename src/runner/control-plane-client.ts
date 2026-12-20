@@ -1,5 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
-import { backupKeyAnswerSchema, type BackupAnswer } from "../shared/container-backups.js";
+import { backupKeyAnswerSchema, type BackupAnswer, type BackupManifest } from "../shared/container-backups.js";
 import type { StackAnswer } from "../shared/stacks.js";
 import type { VolumeLookAnswer } from "../shared/volumes.js";
 import { applicationArtifactStream } from "../shared/application-artifact-stream.js";
@@ -434,8 +434,9 @@ export class ControlPlaneClient {
     return this.post(apiPath(RUNNER_ROUTES.backupAnswer, { requestId }), answer);
   }
 
-  async openBackupKey(jobId: string, sealedKey: string): Promise<string> {
-    const answer = await this.send("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId }), { sealedKey });
+  /** `manifest`, for a restore: that of the backup it puts back, which shows the dashboard whose key this is. */
+  async openBackupKey(jobId: string, sealedKey: string, manifest?: BackupManifest): Promise<string> {
+    const answer = await this.send("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId }), { sealedKey, manifest });
     return backupKeyAnswerSchema.parse(answer).identity;
   }
 

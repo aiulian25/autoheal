@@ -2,7 +2,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   COMPOSE_EDIT_PROBLEMS,
   COMPOSE_PROJECT_LABEL,
+  DIGEST_SEPARATOR,
   JOB_ACTION,
+  PROVENANCE_MESSAGES,
   STACK_LIMITS,
   STACK_OUTCOMES,
   RESTART_POLICY_ALWAYS,
@@ -69,7 +71,7 @@ import { untilSettled } from "./settle-check.js";
 import { provenanceRefusal } from "./image-provenance.js";
 import type { ProvenanceSource } from "./image-updates.js";
 import { parseImageReference } from "./registry-client.js";
-import { ruleForImage } from "../shared/image-provenance.js";
+import { ruleForImage, type ImageTrustPolicy } from "../shared/image-provenance.js";
 
 export interface StacksDependencies {
   docker: Pick<DockerClient, "containerSummaries" | "networks" | "inspect" | "inspectImage" | "pull">;
@@ -115,6 +117,17 @@ const COMPOSE_LINE = [
   `elif command -v docker-compose >/dev/null 2>&1; then compose=${COMPOSE_COMMANDS.standalone}`,
   `else exit ${EXIT_NO_COMPOSE}; fi`,
 ].join("\n");
+
+// What a service's pull_policy has Compose do as it brings it up: pull its image only where the host lacks it, or
+// never. Any other, such as always or daily, has Compose pull it whatever the host holds.
+const PULLS_WHEN_MISSING: ReadonlySet<string | undefined> = new Set([undefined, "missing", "if_not_present"]);
+const NEVER_PULLS: ReadonlySet<string | undefined> = new Set(["never", "build"]);
+
+// A rule covers a repository however its image is named: pinned to a digest too.
+const isCovered = (policy: ImageTrustPolicy, reference: string) => {
+  const image = parseImageReference(reference.split(DIGEST_SEPARATOR)[0]!);
+  return image !== null && ruleForImage(policy, image) !== null;
+};
 
 const isOneOff = (container: ContainerSummary) => container.Labels?.[LABELS.oneOff] === ONE_OFF_VALUE;
 // A setup step: ended well and stays ended, as a service meant to keep running would not.
@@ -1039,8 +1052,7 @@ export class Stacks {
     const { provenance, docker } = this.dependencies;
     if (!provenance) return null;
     for (const reference of references) {
-      const image = parseImageReference(reference);
-      if (image === null || ruleForImage(provenance.policy(), image) === null) continue;
+      if (!isCovered(provenance.policy(), reference)) continue;
       const pulled = await docker.pull(reference).then(
         () => null,
         (error: unknown) => STACK_OUTCOMES.notPulled(reference, describeError(error)),
@@ -1049,6 +1061,30 @@ export class Stacks {
       if (refusal !== null) return refusal;
     }
     return null;
+  }
+
+  /**
+   * What Compose would pull to bring these services up (none named: the whole stack), held to the same rules first. An
+   * image a rule covers that the host lacks is pulled and checked here, so Compose starts what was checked; one already
+   * here is started as it is, as Compose would. One whose pull_policy has Compose pull it again whatever is here cannot
+   * be vouched for by a check made before, so it is not brought up that way.
+   */
+  private async pullRefusal(stack: Stack, services: readonly string[], building: boolean): Promise<string | null> {
+    const { provenance, docker } = this.dependencies;
+    if (!provenance || provenance.policy().required.length === 0) return null;
+    const resolved = (await this.resolvedConfig(stack)).services;
+    if (Object.keys(resolved).length === 0) return STACK_OUTCOMES.unreadable;
+    const named = services.length === 0 ? Object.keys(resolved) : services;
+    const missing: string[] = [];
+    for (const service of named) {
+      const { image, build, pull_policy: policy } = resolved[service] ?? {};
+      const builtHere = building && build !== undefined;
+      const pulledByCompose = image !== undefined && !builtHere && !NEVER_PULLS.has(policy);
+      if (!pulledByCompose || !isCovered(provenance.policy(), image)) continue;
+      if (!PULLS_WHEN_MISSING.has(policy)) return PROVENANCE_MESSAGES.pulledAgain(image, String(policy));
+      if ((await docker.inspectImage(image)) === null) missing.push(image);
+    }
+    return this.publisherRefusal(missing);
   }
 
   // Where the tag was written, as a person reads it: the image line of a Compose file, or one variable in the .env.
@@ -1293,6 +1329,8 @@ export class Stacks {
     };
     const chosen = command[action];
     if (chosen === undefined) return didNotRun(STACK_OUTCOMES.notCompose(details.project));
+    const heldBack = bringsUp ? await this.pullRefusal(stack, reconciled, action === JOB_ACTION.stackRebuild) : null;
+    if (heldBack !== null) return didNotRun(heldBack);
     const facts = action === JOB_ACTION.stackRemove && details.removeData ? await this.removalFacts(stack) : null;
     const dataLines = (facts?.removal?.data ?? []).map(({ path }) => `rm -rf ${shellQuoted(path)}`);
     const script = [
@@ -1336,7 +1374,14 @@ export class Stacks {
 interface ParsedConfig {
   services: Record<
     string,
-    ResolvedService & { image?: string; env_file?: unknown[]; scale?: number; deploy?: { replicas?: number } }
+    ResolvedService & {
+      image?: string;
+      build?: unknown;
+      pull_policy?: string;
+      env_file?: unknown[];
+      scale?: number;
+      deploy?: { replicas?: number };
+    }
   >;
 }
 

@@ -16,6 +16,7 @@ import {
   OLLAMA_CONTEXT_LENGTH_SUFFIX,
   OLLAMA_CUT_SHORT,
   OLLAMA_LOOKUP_TOKENS,
+  OLLAMA_RESPONSE_LIMITS,
   OLLAMA_TEMPERATURE,
   OLLAMA_TIMEOUT_MILLISECONDS,
   OLLAMA_VERSION_PATH,
@@ -23,7 +24,13 @@ import {
 } from "../shared/constants.js";
 import type { OllamaModelFacts } from "../shared/api.js";
 import { decisionJsonSchema } from "../shared/decision.js";
+import { textWithin } from "../shared/response-body.js";
 import { joinUrl } from "../shared/urls.js";
+
+const within = (response: Response, limit: number) =>
+  textWithin(response, limit, () => new Error(OLLAMA_MESSAGES.tooLarge(limit)));
+const statusOf = async (response: Response): Promise<unknown> =>
+  JSON.parse(await within(response, OLLAMA_RESPONSE_LIMITS.statusBytes));
 
 export interface TagsResponse {
   models?: {
@@ -173,7 +180,7 @@ export class OllamaClient {
     if (!response.ok) {
       throw new Error(OLLAMA_MESSAGES.badStatus(response.status));
     }
-    return answerIn(await response.text(), tokens);
+    return answerIn(await within(response, tokens * OLLAMA_RESPONSE_LIMITS.answerBytesPerToken), tokens);
   }
 
   /** The digest behind the model tag, so a re-pulled model shows up as a different model. */
@@ -202,7 +209,7 @@ export class OllamaClient {
     if (!response.ok) {
       throw new Error(OLLAMA_MESSAGES.badStatus(response.status));
     }
-    return factsOf((await response.json()) as ShowResponse);
+    return factsOf((await statusOf(response)) as ShowResponse);
   }
 
   async version(): Promise<string | null> {
@@ -226,7 +233,7 @@ export class OllamaClient {
     if (!response.ok) {
       throw new Error(OLLAMA_MESSAGES.badStatus(response.status));
     }
-    return response.json();
+    return statusOf(response);
   }
 
   private async fetchDigest(): Promise<string | null> {

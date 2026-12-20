@@ -22,6 +22,7 @@ import type { ImageFacts } from "../shared/install.js";
 import type { ImageLabels } from "../shared/protocol.js";
 import { signatureTagOf } from "../shared/image-provenance.js";
 import { accessForImage, type RegistryAccess } from "../shared/registry-credentials.js";
+import { textWithin as bodyWithin } from "../shared/response-body.js";
 import { webLinkOf } from "../shared/urls.js";
 
 export interface ImageReference {
@@ -142,26 +143,8 @@ const isIndex = (document: RegistryDocument) =>
   REGISTRY.indexTypes.some((type) => type === document.mediaType) || Array.isArray(document.manifests);
 
 // The body as text, refused past `limit` bytes whatever the registry declares: its answers are not trusted.
-async function textWithin(
-  response: Response,
-  limit: number,
-  tooLarge: string = REGISTRY_MESSAGES.tooLarge,
-): Promise<string> {
-  if (Number(response.headers.get(HTTP_HEADERS.contentLength)) > limit) {
-    await response.body?.cancel();
-    throw new RegistryError(tooLarge);
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body ?? []) {
-    size += chunk.byteLength;
-    if (size > limit) {
-      throw new RegistryError(tooLarge);
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks).toString();
-}
+const textWithin = (response: Response, limit: number, tooLarge: string = REGISTRY_MESSAGES.tooLarge) =>
+  bodyWithin(response, limit, () => new RegistryError(tooLarge));
 
 // What does not parse is never repeated: JSON.parse's own error quotes the text, which may hold a credential.
 async function jsonWithin(response: Response, limit: number, tooLarge?: string): Promise<unknown> {

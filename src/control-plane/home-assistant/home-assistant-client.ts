@@ -1,6 +1,7 @@
 import type { HomeAssistantSettings } from "../../config/shared-settings.js";
 import {
   HOME_ASSISTANT_COMMAND_TIMEOUT_MILLISECONDS,
+  HOME_ASSISTANT_LIMITS,
   HOME_ASSISTANT_MESSAGE,
   HOME_ASSISTANT_MESSAGES,
   HOME_ASSISTANT_READ_COMMANDS,
@@ -15,6 +16,12 @@ import { log } from "../../shared/log.js";
 import { stateChangeSchema, type StateChange } from "./home-assistant-entries.js";
 
 export type ReadCommand = (typeof HOME_ASSISTANT_READ_COMMANDS)[keyof typeof HOME_ASSISTANT_READ_COMMANDS];
+
+/** The longest message read, and the most entries one list, or the states kept from it, may hold. */
+export interface HomeAssistantLimits {
+  messageCharacters: number;
+  entries: number;
+}
 
 const READ_COMMANDS: ReadonlySet<string> = new Set(Object.values(HOME_ASSISTANT_READ_COMMANDS));
 
@@ -59,8 +66,13 @@ export class HomeAssistantClient {
   private nextId = 1;
   private readonly waiting = new Map<number, Waiting>();
   private readonly listeners = new Map<number, (data: unknown) => void>();
+  // Ends the connection open now as a drop would, saying why; nothing while none is open.
+  private endConnection: (reason: string) => void = () => {};
 
-  constructor(private readonly settings: HomeAssistantSettings) {}
+  constructor(
+    private readonly settings: HomeAssistantSettings,
+    readonly limits: HomeAssistantLimits = HOME_ASSISTANT_LIMITS,
+  ) {}
 
   /** Opens and authenticates; resolves with HA's version. `onClosed` reports a later disconnect. */
   connect(onClosed: (reason: string) => void): Promise<string> {
@@ -99,7 +111,15 @@ export class HomeAssistantClient {
         () => end(HOME_ASSISTANT_MESSAGES.timedOut(HOME_ASSISTANT_MESSAGE.auth)),
         HOME_ASSISTANT_COMMAND_TIMEOUT_MILLISECONDS,
       );
+      this.endConnection = end;
       socket.addEventListener("message", (event) => {
+        // Measured before it is read: reading it is what would fill memory. ponytail: Node's WebSocket hands a message
+        // over only once all of it is in, up to its own 128 MiB; a lower bound on the wire needs a client that takes one.
+        const tooBig = typeof event.data === "string" && event.data.length > this.limits.messageCharacters;
+        if (tooBig) {
+          end(HOME_ASSISTANT_MESSAGES.tooBig(this.limits.messageCharacters));
+          return;
+        }
         const message = parseMessage(event.data);
         if (message === null) {
           return;
@@ -140,6 +160,12 @@ export class HomeAssistantClient {
     if (!Array.isArray(answer)) {
       throw new Error(HOME_ASSISTANT_MESSAGES.notAList(type));
     }
+    // A list past this is no home's: none of it is kept, and the connection ends.
+    if (answer.length > this.limits.entries) {
+      const reason = HOME_ASSISTANT_MESSAGES.tooMany(type, this.limits.entries);
+      this.breakOff(reason);
+      throw new Error(reason);
+    }
     return answer.flatMap((sent: unknown) => {
       const read = entry.safeParse(sent);
       return read.success ? [read.data] : [];
@@ -160,6 +186,14 @@ export class HomeAssistantClient {
     const { id, answered } = this.send(HOME_ASSISTANT_READ_COMMANDS.subscribe, { event_type: eventType });
     this.listeners.set(id, listener);
     await answered;
+  }
+
+  /**
+   * Ends the connection as if Home Assistant had dropped it, for what it sent past the limits: what was asked fails
+   * with this reason, and whoever follows the connection hears it was lost, and why.
+   */
+  breakOff(reason: string) {
+    this.endConnection(reason);
   }
 
   close() {

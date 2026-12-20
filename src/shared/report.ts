@@ -30,6 +30,9 @@ export const incidentReportSchema = z.object({
   // Its compose project (null outside one) and the other containers in it. Absent from runners from before them.
   composeProject: z.string().max(REPORT_LIMITS.nameCharacters).regex(COMPOSE_PROJECT_PATTERN).nullable().optional(),
   projectContainers: z.array(containerName).max(REPORT_LIMITS.containers).optional(),
+  // Those of them it depends on, as its files and Docker say: Compose's depends_on, autoheal.depends-on, the container
+  // whose network it uses. Never what its own logs claim. Absent from runners from before them.
+  dependencies: z.array(containerName).max(REPORT_LIMITS.containers).optional(),
   // The others of its compose project as Docker shows them, with the last lines of a few in trouble.
   // Absent from runners from before them.
   neighbours: z
@@ -47,15 +50,18 @@ export const incidentReportSchema = z.object({
 export type IncidentReport = z.infer<typeof incidentReportSchema>;
 
 /**
- * What the model may name as the failed container's dependency: another container of its compose project, so
- * none outside one, and none from a runner that did not say. Neither a protected container nor the old one an
- * update keeps aside is offered. (A person approving on the board may pick any container that isn't protected.)
+ * What the model may name as the failed container's dependency: one of its compose project it really depends on, so
+ * none outside one, and none from a runner that did not say. Its logs and health output are the container's own, and
+ * a container failing on purpose could name any neighbour in them: what it depends on comes from its files and Docker
+ * alone. Neither a protected container nor the old one an update keeps aside is offered. (A person approving on the
+ * board may pick any container that isn't protected.)
  */
 export function restartableContainers(report: IncidentReport): string[] {
   const project = new Set(report.projectContainers ?? []);
+  const dependencies = new Set(report.dependencies ?? []);
   const excluded = new Set([...report.protectedContainers, report.containerName]);
   return report.knownContainers
-    .filter((name) => project.has(name) && !excluded.has(name) && !isParkedContainer(name))
+    .filter((name) => project.has(name) && dependencies.has(name) && !excluded.has(name) && !isParkedContainer(name))
     .sort();
 }
 

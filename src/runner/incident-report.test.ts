@@ -77,7 +77,7 @@ describe("incident report", () => {
     expect(report.logs).toBe("boot\nusing key [REDACTED:PAPERLESS_SECRET_KEY]\ncrash");
   });
 
-  it("offers as a dependency only the other containers of its compose project", () => {
+  it("offers as a dependency only what it depends on in its compose project", () => {
     const inProject = container({
       Config: {
         Image: "ghcr.io/paperless-ngx/paperless-ngx:2.13",
@@ -92,13 +92,17 @@ describe("incident report", () => {
       new Set(["beszel"]),
       [],
       new Set(["paperless", "tika", "tika-autoheal-old", "beszel", "redis"]),
+      [],
+      undefined,
+      ["tika", "tika-autoheal-old", "beszel", "musicbox-pg"],
     );
     expect(report.composeProject).toBe("paperless");
     expect(report.projectContainers).toEqual(["beszel", "redis", "tika", "tika-autoheal-old"]);
-    // Neither a protected container nor what an update keeps aside, nor another project's container.
-    expect(restartableContainers(report)).toEqual(["redis", "tika"]);
+    // Neither a protected container nor what an update keeps aside, nor another project's container, nor one of its own
+    // project it does not depend on, whatever its logs say of it.
+    expect(restartableContainers(report)).toEqual(["tika"]);
     expect(renderReport(report)).toContain(
-      'Containers you may name as target for restart_dependency (the others in its compose project "paperless"): redis, tika\n',
+      'Containers you may name as target for restart_dependency (those it depends on in its compose project "paperless"): tika\n',
     );
   });
 

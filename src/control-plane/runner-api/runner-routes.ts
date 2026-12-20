@@ -301,8 +301,8 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
 
   app.post(RUNNER_ROUTES.jobBackupKey, terminalRoute, async (request) => {
     const { jobId } = parseBody(jobParameters, request.params);
-    const { sealedKey } = parseBody(backupKeyRequestSchema, request.body);
-    return services.containerBackups.openKey(request.runnerHost!, jobId, sealedKey);
+    const { sealedKey, manifest } = parseBody(backupKeyRequestSchema, request.body);
+    return services.containerBackups.openKey(request.runnerHost!, jobId, sealedKey, manifest);
   });
 
   app.post(RUNNER_ROUTES.volumeLookAnswer, terminalRoute, async (request, reply) => {

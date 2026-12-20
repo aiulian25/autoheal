@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { cp, lstat, mkdir, readFile, readdir, rename, rm, statfs, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Decrypter, Encrypter } from "age-encryption";
@@ -16,6 +16,7 @@ import {
   type BackupManifest,
 } from "../shared/container-backups.js";
 import { describeError } from "../shared/errors.js";
+import { sha256Hex } from "../shared/hash.js";
 
 const TOOL = "/app/checkpoint-tool/tar";
 const TOOL_LIBRARIES = "/app/checkpoint-tool/lib";
@@ -24,6 +25,15 @@ const TAR_CHANGED_WHILE_READING = 1;
 const CAPTURE_FLAGS = ["--numeric-owner", "--acls", "--xattrs", "--sparse"];
 // What a host labels by itself, as Docker's own settings decide: it says nothing of the file.
 const NOT_THE_FILES_OWN = "security.selinux";
+const fileChecksum = z.string().regex(/^[a-f0-9]{64}$/);
+// What the backup's sealed manifest says a file hashes to, and what its first block hashed to as it was read back in
+// full before anything stopped: what was checked before is not taken on trust now.
+const fileChecksums = { sha256: fileChecksum, firstBlockSha256: fileChecksum };
+type FileChecksums = { sha256: string; firstBlockSha256: string };
+// How much of a backup file must be the very one checked before any of it is used. An age file's own key, and the
+// nonce its payload key is made from, are in its first few hundred bytes, and every later chunk decrypts only under
+// that key and in its own place: once this much is the file checked, nothing that follows can be another's.
+const FIRST_BLOCK_BYTES = 64 * 1024;
 
 export interface BackupCopyRoots {
   data: string;
@@ -68,15 +78,34 @@ function finished(process: ChildProcess, allowed: readonly number[] = [0]): Prom
 }
 
 // How tar stopping early looks from the side that still writes to it.
-const TAR_LEFT_EARLY: ReadonlySet<string | undefined> = new Set(["EPIPE", "ERR_STREAM_PREMATURE_CLOSE"]);
+const TAR_LEFT_EARLY: ReadonlySet<string | undefined> = new Set(["EPIPE", "ERR_STREAM_DESTROYED"]);
 
 /**
  * An archive fed to tar, however that goes by tar's own exit. It may leave at the end-of-archive mark with padding
- * still on its way, which is no failure; a source that fails, such as a sealed file that does not open, still is.
+ * still on its way, which is no failure: the rest is still read, to its end, where a backup file's checksum is
+ * checked. A source that fails, such as a sealed file that does not open or is not the one named, still is.
  */
 async function feedTar(source: Readable, tar: ChildProcess, ended: Promise<void>) {
-  await pipeline(source, tar.stdin!).catch((error: NodeJS.ErrnoException) => {
-    if (!TAR_LEFT_EARLY.has(error.code)) throw error;
+  const stdin = tar.stdin!;
+  const fed = new Promise<void>((resolve, reject) => {
+    const readTheRest = () => {
+      source.unpipe(stdin);
+      source.resume();
+    };
+    stdin.once("close", readTheRest);
+    stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (!TAR_LEFT_EARLY.has(error.code)) reject(error);
+      readTheRest();
+    });
+    source.once("error", reject);
+    source.once("end", resolve);
+    source.pipe(stdin);
+  });
+  // A source that fails leaves tar told there is no more, and gone, before saying why: never waiting for the rest.
+  await fed.catch(async (error: unknown) => {
+    stdin.destroy();
+    await ended.catch(() => undefined);
+    throw error;
   });
   await ended;
 }
@@ -124,12 +153,55 @@ async function encryptInto(
   return { bytes, sha256: hash.digest("hex"), sourceBytes };
 }
 
-function decrypted(path: string, key: string) {
+// The bytes as they pass: none before its first block is the one checked before, and failing at their end unless
+// they are the very file its backup's sealed manifest names.
+function checkedAgainst({ sha256, firstBlockSha256 }: FileChecksums, file: string) {
+  const whole = createHash("sha256");
+  const held: Buffer[] = [];
+  let heldBytes = 0;
+  let released = false;
+  const mismatch = () => new Error(`${file} does not match its checksum.`);
+  const release = (stream: Transform) => {
+    const block = Buffer.concat(held);
+    if (sha256Hex(block.subarray(0, FIRST_BLOCK_BYTES)) !== firstBlockSha256) return mismatch();
+    released = true;
+    stream.push(block);
+    return null;
+  };
+  return new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      whole.update(chunk);
+      if (released) return done(null, chunk);
+      held.push(chunk);
+      heldBytes += chunk.length;
+      if (heldBytes < FIRST_BLOCK_BYTES) return done();
+      done(release(this));
+    },
+    flush(done) {
+      const refused = released ? null : release(this);
+      if (refused !== null) return done(refused);
+      done(whole.digest("hex") === sha256 ? null : mismatch());
+    },
+  });
+}
+
+/**
+ * A backup file, decrypted as it is read, and held to the checksums it was checked against: every file of a backup
+ * opens with the same key, so only they tell them apart. It is opened once, and none of it is used before its first
+ * block is the one checked, so another file put in its place is refused before anything is written from it. Whoever
+ * reads it reads it to its end (see feedTar), where all of it is checked too.
+ */
+async function decrypted(path: string, key: string, checksums: FileChecksums) {
+  const file = createReadStream(path);
+  const sealed = file.pipe(checkedAgainst(checksums, basename(path)));
+  file.once("error", (error) => sealed.destroy(error));
   const decrypter = new Decrypter();
   decrypter.addIdentity(key);
-  return decrypter
-    .decrypt(Readable.toWeb(createReadStream(path)) as ReadableStream<Uint8Array>)
-    .then((stream) => Readable.fromWeb(stream as never));
+  const stream = await decrypter.decrypt(Readable.toWeb(sealed) as ReadableStream<Uint8Array>).catch((error) => {
+    file.destroy();
+    throw error;
+  });
+  return Readable.fromWeb(stream as never);
 }
 
 async function measured(path: string, deadline: number): Promise<number | null> {
@@ -195,15 +267,28 @@ const verifyInput = z.object({
   files: z.array(z.object({ file: fileName, sha256: z.string(), isTar: z.boolean() })),
 });
 
-/** Every file as it is on disk: its checksum matches, it decrypts, and a tar lists to its end. */
+/**
+ * Every file as it is on disk: its checksum matches, it decrypts, and a tar lists to its end. Each one's first block
+ * is said, as read in that same pass, for what reads it later to be held to.
+ */
 export async function verify(roots: BackupCopyRoots, raw: unknown) {
   const input = verifyInput.parse(raw);
+  const firstBlocks: { file: string; sha256: string }[] = [];
   for (const { file, sha256, isTar } of input.files) {
     const path = join(roots.backups, input.folder, file);
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-    if (hash.digest("hex") !== sha256) throw new Error(`${file} does not match its checksum.`);
-    const plain = await decrypted(path, input.identity);
+    const whole = createHash("sha256");
+    const firstBlock = createHash("sha256");
+    let firstBlockBytes = 0;
+    for await (const chunk of createReadStream(path)) {
+      whole.update(chunk as Buffer);
+      const part = (chunk as Buffer).subarray(0, FIRST_BLOCK_BYTES - firstBlockBytes);
+      firstBlock.update(part);
+      firstBlockBytes += part.length;
+    }
+    if (whole.digest("hex") !== sha256) throw new Error(`${file} does not match its checksum.`);
+    const firstBlockSha256 = firstBlock.digest("hex");
+    firstBlocks.push({ file, sha256: firstBlockSha256 });
+    const plain = await decrypted(path, input.identity, { sha256, firstBlockSha256 });
     if (isTar) {
       const tar = tarProcess(roots, ["-tf", "-"], "pipe");
       tar.stdout!.resume();
@@ -213,7 +298,7 @@ export async function verify(roots: BackupCopyRoots, raw: unknown) {
       await new Promise((resolve, reject) => plain.once("end", resolve).once("error", reject));
     }
   }
-  return {};
+  return { firstBlocks };
 }
 
 const finishInput = z.object({
@@ -338,6 +423,7 @@ export async function empty(roots: BackupCopyRoots, raw: unknown) {
 const restoreInput = z.object({
   folder: relativeFolder,
   file: fileName,
+  ...fileChecksums,
   index: z.number().int().min(0),
   identity,
   singleFile: z.boolean(),
@@ -369,13 +455,13 @@ async function metadataOfOnlyFile(roots: BackupCopyRoots, archive: Readable): Pr
  * the file ends up with is compared with what was backed up, and anything different is said rather than called
  * restored. Values of extended attributes compare by length alone, which is what tar lists.
  */
-async function restoreSingleFile(roots: BackupCopyRoots, sealed: string, secret: string, index: number) {
-  const archived = await metadataOfOnlyFile(roots, await decrypted(sealed, secret));
-  const name = String(index);
+async function restoreSingleFile(roots: BackupCopyRoots, sealed: string, input: z.infer<typeof restoreInput>) {
+  const archived = await metadataOfOnlyFile(roots, await decrypted(sealed, input.identity, input));
+  const name = String(input.index);
   const flags = ["--overwrite", "--numeric-owner", "--same-owner", "--acls", `--transform=s,.*,${name},`];
   const tar = tarProcess(roots, ["-xpf", "-", ...flags, "-C", roots.data], "pipe");
   tar.stdout!.resume();
-  await feedTar(await decrypted(sealed, secret), tar, finished(tar));
+  await feedTar(await decrypted(sealed, input.identity, input), tar, finished(tar));
   const reading = tarProcess(roots, ["-cf", "-", ...CAPTURE_FLAGS, "-C", roots.data, name], "ignore");
   const read = finished(reading, [0, TAR_CHANGED_WHILE_READING]);
   const restored = await metadataOfOnlyFile(roots, reading.stdout!);
@@ -391,10 +477,11 @@ export async function restore(roots: BackupCopyRoots, raw: unknown) {
   const root = join(roots.data, String(input.index));
   const sealed = join(roots.backups, input.folder, input.file);
   if (input.singleFile) {
-    await restoreSingleFile(roots, sealed, input.identity, input.index);
+    await restoreSingleFile(roots, sealed, input);
     return {};
   }
-  const plain = await decrypted(sealed, input.identity);
+  // A file that is not the one named, or a key that does not open it, fails before anything is emptied.
+  const plain = await decrypted(sealed, input.identity, input);
   await empty(roots, { indexes: [input.index] });
   const tar = tarProcess(roots, ["-xpf", "-", "--numeric-owner", "--acls", "--xattrs", "-C", root], "pipe");
   tar.stdout!.resume();
@@ -402,12 +489,13 @@ export async function restore(roots: BackupCopyRoots, raw: unknown) {
   return {};
 }
 
-const revealInput = z.object({ folder: relativeFolder, file: fileName, identity });
+const revealInput = z.object({ folder: relativeFolder, file: fileName, ...fileChecksums, identity });
 
 /** A sealed file, opened onto stdout: a dump on its way into its database, or settings on their way back. */
 export async function reveal(roots: BackupCopyRoots, raw: unknown, out: NodeJS.WritableStream) {
   const input = revealInput.parse(raw);
-  await pipeline(await decrypted(join(roots.backups, input.folder, input.file), input.identity), out);
+  const path = join(roots.backups, input.folder, input.file);
+  await pipeline(await decrypted(path, input.identity, input), out);
 }
 
 async function stdinJson() {
@@ -461,6 +549,11 @@ export async function runBackupCopy(args: string[]): Promise<number> {
     console.log(JSON.stringify({ ok: true, ...answer }));
     return 0;
   } catch (error) {
+    // What reveal writes is the file itself, on its way into a database: why it failed goes beside it, never into it.
+    if (command === COPY_COMMAND.reveal) {
+      console.error(describeError(error));
+      return 1;
+    }
     console.log(JSON.stringify({ ok: false, message: describeError(error) }));
     return 1;
   }

@@ -12,10 +12,12 @@ import {
   type BackupAnswer,
   type BackupFolders,
   type BackupJobDetails,
+  type BackupManifest,
   type BackupRequest,
   type BackupSettings,
   type BackupTarget,
 } from "../../shared/container-backups.js";
+import { manifestSealMatches } from "../../runner/backup-manifest-seal.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import { decryptBackup, encryptBackup } from "../backups/backup-crypto.js";
 import type { DatabaseHandle } from "../database/connection.js";
@@ -41,14 +43,19 @@ function hostBoundKeyIn(opened: string) {
   }
 }
 
+// The identity in an opened key, where this host may have it: a key from before keys named their host names none.
+function identityFor(opened: string, hostId: string): string | null {
+  const bound = hostBoundKeyIn(opened);
+  if (bound !== null) return bound.host === hostId ? bound.identity : null;
+  return ageIdentity.safeParse(opened).success ? opened : null;
+}
+
 /**
  * A container's backups, which live in a plain folder on its own host. The dashboard holds no list of them, only the
  * passphrase: it seals a new key for each, and opens one for the job that needs it, keeping nothing of what it opened.
  */
 export class ContainerBackupService {
   private readonly relay: RunnerRelay<BackupRequest, BackupAnswer>;
-  // ponytail: in memory, so a restart lets a restore open one more old key; store it on the job if that ever matters.
-  private readonly oldKeyOpenedFor = new Map<string, string>();
 
   constructor(
     private readonly handle: DatabaseHandle,
@@ -131,10 +138,11 @@ export class ContainerBackupService {
   }
 
   /**
-   * Only for a backup job this host is running now: the key made for that job, or, for a restore, the key of a backup
-   * this host made. What opens goes to that runner and is not kept.
+   * Only for a backup job this host is running now: the key made for that job, or, for a restore, the key of the very
+   * backup it was asked to put back. The runner proves which backup that is with its manifest, sealed with the key
+   * asked for: only that key's own backup can name itself so. What opens goes to that runner and is not kept.
    */
-  async openKey(host: Pick<HostRow, "id">, jobId: string, sealedKey: string) {
+  async openKey(host: Pick<HostRow, "id">, jobId: string, sealedKey: string, manifest?: BackupManifest) {
     const refused = () => new DomainError(API_ERRORS.backupKeyRefused);
     const job = this.handle.database.select().from(jobs).where(eq(jobs.id, jobId)).get();
     const running =
@@ -143,26 +151,22 @@ export class ContainerBackupService {
       job.status === JOB_STATUS.delivered &&
       BACKUP_ACTIONS.has(job.action);
     if (!running) throw refused();
-    const issued = job.backupJson === null ? null : backupJobSchema.parse(JSON.parse(job.backupJson)).key.sealedKey;
-    const isIssued = sealedKey === issued;
+    const details = job.backupJson === null ? null : backupJobSchema.parse(JSON.parse(job.backupJson));
+    const isIssued = sealedKey === details?.key.sealedKey;
     // A backup only ever needs its own key; a restore also needs the one stored with the backup it puts back.
     if (!isIssued && job.action !== JOB_ACTION.restoreContainer) throw refused();
     const sealed = await decryptBackup(Buffer.from(sealedKey, "base64"), this.passphrase).catch(() => {
       throw refused();
     });
-    const opened = Buffer.from(sealed).toString("utf8");
-    const bound = hostBoundKeyIn(opened);
-    if (bound !== null) {
-      if (bound.host !== host.id) throw refused();
-      return { identity: bound.identity };
-    }
-    if (!ageIdentity.safeParse(opened).success) throw refused();
-    if (isIssued) return { identity: opened };
-    // A key from before keys named their host could be any host's: a restore opens one of those, never a second.
-    const first = this.oldKeyOpenedFor.get(jobId);
-    if (first !== undefined && first !== sealedKey) throw refused();
-    this.oldKeyOpenedFor.set(jobId, sealedKey);
-    return { identity: opened };
+    const identity = identityFor(Buffer.from(sealed).toString("utf8"), host.id);
+    if (identity === null) throw refused();
+    if (isIssued) return { identity };
+    // Any other key this host's backups hold, or one from before keys named their host, which could be any host's, is
+    // not this restore's to open.
+    const ofThisRestore =
+      manifest !== undefined && manifest.id === details?.restoreId && manifestSealMatches(manifest, identity);
+    if (!ofThisRestore) throw refused();
+    return { identity };
   }
 
   take(host: Pick<HostRow, "id">) {

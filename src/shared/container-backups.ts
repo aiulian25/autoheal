@@ -194,7 +194,8 @@ export const backupJobSchema = z
   .strict();
 export type BackupJobDetails = z.infer<typeof backupJobSchema>;
 
-export const backupKeyRequestSchema = z.object({ sealedKey });
+// For a restore, the manifest of the backup it puts back: sealed with the key asked for, it shows that key is that backup's.
+export const backupKeyRequestSchema = z.object({ sealedKey, manifest: backupManifestSchema.optional() });
 export const backupKeyAnswerSchema = z.object({ identity: z.string().min(40).max(128) });
 
 export const backupStartBodySchema = z.object({

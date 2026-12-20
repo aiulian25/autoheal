@@ -3,7 +3,7 @@ import { loadControlPlaneConfig } from "../config/control-plane-config.js";
 import { AuditLog } from "../control-plane/audit/audit-log.js";
 import { readBackupPassphrase } from "../control-plane/backups/backup-passphrase.js";
 import { restoreOffline } from "../control-plane/backups/restore-service.js";
-import { DatabaseHandle, databasePathIn } from "../control-plane/database/connection.js";
+import { databasePathIn } from "../control-plane/database/connection.js";
 import {
   BACKUP_PASSPHRASE_MESSAGES,
   EXIT_FAILURE,
@@ -30,7 +30,6 @@ export async function runRestore(
   }
   const databasePath = databasePathIn(config.dataDirectory);
   const result = await restoreOffline(
-    () => new DatabaseHandle(databasePath),
     (handle) => new AuditLog(handle),
     {
       databasePath,

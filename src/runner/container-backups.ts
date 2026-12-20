@@ -86,6 +86,28 @@ const POSTGRES: DumpRecipe = {
 };
 const DUMP_IMAGES = /^(?:[^/]+\/)*(postgres|pgvector|timescaledb|postgis)(?::|@|$)/;
 
+// What the helper says of each file it read back in full: its first block's checksum, as read in that pass.
+interface CheckedFiles {
+  firstBlocks: { file: string; sha256: string }[];
+}
+
+// What each file of a backup must read as from now on: its sealed manifest's checksum, and its first block's as just
+// read back. The helper uses no other file as that one, and refuses another before writing anything from it.
+function checksumsFor(manifest: BackupManifest, { firstBlocks }: CheckedFiles) {
+  return (file: string) => {
+    const sha256 = manifest.files.find((each) => each.file === file)?.sha256;
+    const firstBlockSha256 = firstBlocks.find((each) => each.file === file)?.sha256;
+    if (sha256 === undefined || firstBlockSha256 === undefined) throw new Refused(BACKUP_TEXT.sealBroken);
+    return { sha256, firstBlockSha256 };
+  };
+}
+type Checksums = ReturnType<typeof checksumsFor>;
+
+// A file opened onto a stream is the one named, and whole, only if the helper ends saying so: why not is on its stderr.
+function revealedWhole({ exitCode, stderr }: { exitCode: number | null; stderr: string }) {
+  if (exitCode !== 0) throw new Error(stderr.trim() || BACKUP_TEXT.helperDied);
+}
+
 const recipeOf = (details: ContainerDetails): DumpRecipe | null =>
   DUMP_IMAGES.test(details.Config.Image ?? "") ? POSTGRES : null;
 
@@ -108,8 +130,9 @@ export interface ContainerBackupsDependencies {
   guard: Pick<RemedyGuard, "hold" | "release" | "persisted" | "operations">;
   settings: { protectedContainers: ReadonlySet<string>; selfContainerName: string; dryRun: boolean };
   helperImage: HelperImage;
-  // The dashboard alone holds the passphrase: it opens a backup's key for the job that needs it, and keeps nothing.
-  openKey: (jobId: string, sealedKey: string) => Promise<string>;
+  // The dashboard alone holds the passphrase: it opens a backup's key for the job that needs it, and keeps nothing. A
+  // restore sends the manifest of the backup it puts back, sealed with that key, as the dashboard opens no other.
+  openKey: (jobId: string, sealedKey: string, manifest?: BackupManifest) => Promise<string>;
   reportProgress: (jobId: string, progress: UpdateProgress) => Promise<unknown>;
   clock?: () => number;
   sleep?: (milliseconds: number) => Promise<unknown>;
@@ -777,7 +800,11 @@ export class ContainerBackups {
   ) {
     this.progress(jobId, UPDATE_PHASE.verifyingCopy);
     const identity = await this.dependencies.openKey(jobId, key.sealedKey);
-    await this.ask(helper, COPY_COMMAND.verify, { folder, identity, files: manifest.files });
+    const checked = await this.ask<CheckedFiles>(helper, COPY_COMMAND.verify, {
+      folder,
+      identity,
+      files: manifest.files,
+    });
     const { copyError } = await this.ask<{ copyError: string | null }>(helper, COPY_COMMAND.finish, {
       parent: posix.dirname(folder),
       unfinished: folder,
@@ -787,7 +814,7 @@ export class ContainerBackups {
       copy,
       protect,
     });
-    return copyError;
+    return { copyError, checksums: checksumsFor(manifest, checked) };
   }
 
   // --- the two jobs -------------------------------------------------------------------------------
@@ -828,7 +855,7 @@ export class ContainerBackups {
       }
       const failed = await this.settle(record);
       this.release(plan.stops.map(({ name }) => name));
-      const copyError = await this.seal(
+      const { copyError } = await this.seal(
         jobId,
         helper,
         manifest,
@@ -880,8 +907,7 @@ export class ContainerBackups {
     helper: string,
     member: BackupMember,
     recipe: DumpRecipe,
-    folder: string,
-    identity: string,
+    dump: { folder: string; identity: string; sha256: string; firstBlockSha256: string },
     indexes: number[],
   ) {
     const { docker } = this.dependencies;
@@ -890,7 +916,7 @@ export class ContainerBackups {
     await this.waitDatabaseReady(member.name, recipe);
     const between = new PassThrough();
     const revealing = docker.streamCommand(helper, this.command(COPY_COMMAND.reveal), {
-      input: Readable.from([Buffer.from(JSON.stringify({ folder, file: member.dump!.file, identity }))]),
+      input: Readable.from([Buffer.from(JSON.stringify({ ...dump, file: member.dump!.file }))]),
       output: between,
       timeoutMilliseconds: CONTAINER_BACKUP.copyMilliseconds,
     });
@@ -901,7 +927,7 @@ export class ContainerBackups {
         timeoutMilliseconds: CONTAINER_BACKUP.copyMilliseconds,
       }),
     );
-    await revealing;
+    revealedWhole(await revealing);
     const faults = fed.stderr.split("\n").filter((line) => /ERROR|FATAL/.test(line) && !recipe.harmless.test(line));
     if (fed.exitCode !== 0 || faults.length > 0) throw new Error(BACKUP_TEXT.feedFailed(faults[0] ?? fed.stderr));
     const now = await collect((output) =>
@@ -928,6 +954,7 @@ export class ContainerBackups {
     folder: string,
     identity: string,
     manifest: BackupManifest,
+    checksums: Checksums,
     all: readonly Container[],
     restoring: ReadonlySet<string>,
   ) {
@@ -940,13 +967,16 @@ export class ContainerBackups {
     const refused: string[] = [];
     const refusals: string[] = [];
     if (!manifest.hasSettings || stacks === null) return { filesBack, refused, refusals, note: null };
+    const file = CONTAINER_BACKUP.settingsFile;
+    const settingsFile = { folder, file, ...checksums(file), identity };
     const opened = await collect((output) =>
       docker.streamCommand(helper, this.command(COPY_COMMAND.reveal), {
-        input: Readable.from([Buffer.from(JSON.stringify({ folder, file: CONTAINER_BACKUP.settingsFile, identity }))]),
+        input: Readable.from([Buffer.from(JSON.stringify(settingsFile))]),
         output,
         timeoutMilliseconds: CONTAINER_BACKUP.startMilliseconds,
       }),
     );
+    revealedWhole(opened);
     const saved = savedSettingsSchema.parse(JSON.parse(opened.text));
     const wider: string[] = [];
     // Said rather than assumed: nothing here puts a container's own settings back, so its image is still the one it
@@ -1003,7 +1033,7 @@ export class ContainerBackups {
     if (found === null) throw new Refused(BACKUP_TEXT.gone);
     const { manifest, folder } = found;
     if (manifest.format !== CONTAINER_BACKUP.format) throw new Refused(BACKUP_TEXT.notSealed);
-    const identity = await dependencies.openKey(jobId, found.key);
+    const identity = await dependencies.openKey(jobId, found.key, manifest);
     // A sound manifest moved from another backup is still not this one.
     const isThisBackup =
       manifest.id === restoreId &&
@@ -1033,7 +1063,12 @@ export class ContainerBackups {
         wanted.some(({ mounts, dump }) => dump?.file === file || mounts.some((mount) => mount.file === file)),
     );
     this.progress(jobId, UPDATE_PHASE.verifyingCopy);
-    await this.withHelper([], details, (helper) => this.ask(helper, COPY_COMMAND.verify, { folder, identity, files }));
+    const checksums = checksumsFor(
+      manifest,
+      await this.withHelper([], details, (helper) =>
+        this.ask<CheckedFiles>(helper, COPY_COMMAND.verify, { folder, identity, files }),
+      ),
+    );
 
     // What it put back, and whatever else writes there, all stop.
     const backupMounts = wanted.flatMap(({ mounts }) => mounts);
@@ -1113,12 +1148,12 @@ export class ContainerBackups {
             safetyId,
           );
           // The backup being restored is kept, however old: it is still needed.
-          await this.seal(jobId, helper, copy, safetyFolder, details.key, false, restoreId);
-          return copy;
+          const sealed = await this.seal(jobId, helper, copy, safetyFolder, details.key, false, restoreId);
+          return { manifest: copy, checksums: sealed.checksums };
         };
         // A copy of half-written data could only ever put half-written data back. The first attempt's copy stands.
         const safety = halfWritten ? null : await takeSafetyCopy();
-        if (safety !== null) recovery = { recoveryBackupId: safety.id };
+        if (safety !== null) recovery = { recoveryBackupId: safety.manifest.id };
 
         record = await this.journal({ ...record, phase: "writing" });
         written = true;
@@ -1129,6 +1164,7 @@ export class ContainerBackups {
             await this.ask(helper, COPY_COMMAND.restore, {
               folder,
               file: mount.file,
+              ...checksums(mount.file),
               index,
               identity,
               singleFile: mount.singleFile,
@@ -1136,7 +1172,7 @@ export class ContainerBackups {
           }
         }
         const restoring = new Set(members.map(({ current }) => current.name));
-        const settings = await this.restoreSettings(helper, folder, identity, manifest, all, restoring);
+        const settings = await this.restoreSettings(helper, folder, identity, manifest, checksums, all, restoring);
         // Databases first, in what depends on them's place: their dumps go in before anything needs them.
         for (const { member, current } of members) {
           if (member.dump === null) continue;
@@ -1146,7 +1182,8 @@ export class ContainerBackups {
             mounts.findIndex((mount) => mount.source === source && mount.type === type),
           );
           try {
-            await this.feedDump(helper, member, recipe, folder, identity, indexes);
+            const dump = { folder, identity, ...checksums(member.dump.file) };
+            await this.feedDump(helper, member, recipe, dump, indexes);
           } catch (error) {
             // Nothing whole to go back to: the outer catch leaves it stopped.
             if (safety === null) throw error;
@@ -1259,7 +1296,7 @@ export class ContainerBackups {
   private async putBackSafety(
     helper: string,
     writers: readonly Container[],
-    safety: BackupManifest,
+    safety: { manifest: BackupManifest; checksums: Checksums },
     safetyFolder: string,
     key: BackupJobDetails["key"],
     jobId: string,
@@ -1268,12 +1305,13 @@ export class ContainerBackups {
     if ((await this.quiesce(writers)).length > 0) throw new Error(BACKUP_TEXT.notQuiet);
     const identity = await this.dependencies.openKey(jobId, key.sealedKey);
     const parent = posix.dirname(safetyFolder);
-    for (const member of safety.members) {
+    for (const member of safety.manifest.members) {
       for (const mount of member.mounts) {
         const index = mounts.findIndex(({ source, type }) => source === mount.source && type === mount.type);
         await this.ask(helper, COPY_COMMAND.restore, {
-          folder: `${parent}/${safety.id}`,
+          folder: `${parent}/${safety.manifest.id}`,
           file: mount.file,
+          ...safety.checksums(mount.file),
           index,
           identity,
           singleFile: mount.singleFile,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HOME_ASSISTANT_LIMITS } from "../../shared/constants.js";
 
 /*
  * The parts of Home Assistant's registries, states and log Autoheal reads, as its WebSocket API sends them, each
@@ -10,6 +11,10 @@ import { z } from "zod";
 const textOrNull = z.string().nullable().catch(null);
 const textIfAny = z.string().optional().catch(undefined);
 const numberIfAny = z.number().optional().catch(undefined);
+// States are kept, and changes keep coming: a text no Home Assistant writes so long is not kept. One that tells the
+// entity or its state leaves its entry out; any other reads as not there.
+const stateText = z.string().max(HOME_ASSISTANT_LIMITS.stateTextCharacters);
+const stateTextIfAny = stateText.optional().catch(undefined);
 
 export const areaEntrySchema = z.object({ area_id: z.string(), name: z.string() });
 
@@ -40,24 +45,24 @@ export const entityEntrySchema = z.object({
 });
 
 export const stateEntrySchema = z.object({
-  entity_id: z.string(),
-  state: z.string(),
+  entity_id: stateText,
+  state: stateText,
   attributes: z.object({
-    device_class: textIfAny,
-    friendly_name: textIfAny,
-    unit_of_measurement: textIfAny,
+    device_class: stateTextIfAny,
+    friendly_name: stateTextIfAny,
+    unit_of_measurement: stateTextIfAny,
     // An update entity's: what it updates, from which version to which, and where it says what changed.
-    title: textIfAny,
-    installed_version: textIfAny,
-    latest_version: textIfAny,
-    release_url: textIfAny,
+    title: stateTextIfAny,
+    installed_version: stateTextIfAny,
+    latest_version: stateTextIfAny,
+    release_url: stateTextIfAny,
   }),
-  last_updated: textIfAny,
-  last_reported: textIfAny,
+  last_updated: stateTextIfAny,
+  last_reported: stateTextIfAny,
 });
 
 // Null in place of the new state when the entity was removed.
-export const stateChangeSchema = z.object({ entity_id: z.string(), new_state: stateEntrySchema.nullable() });
+export const stateChangeSchema = z.object({ entity_id: stateText, new_state: stateEntrySchema.nullable() });
 
 export const logRecordSchema = z.object({
   name: textIfAny,

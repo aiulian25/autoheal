@@ -3,10 +3,10 @@ import { ACTION_ESCALATE, ACTION_RESTART, ACTION_RESTART_DEPENDENCY, DIAGNOSIS_T
 import { decisionJsonSchema, isRestart, modelDecision, parseDecision, validateAnswer } from "./decision.js";
 import type { IncidentReport } from "./report.js";
 
-const KNOWN = new Set(["paperless", "tika", "beszel", "redis"]);
+const KNOWN = new Set(["paperless", "tika", "gotenberg", "beszel", "redis"]);
 const PROTECTED = new Set(["beszel"]);
 
-// paperless and tika are one compose project; redis is in another.
+// paperless, tika and gotenberg are one compose project, and paperless depends on tika alone; redis is in another.
 const report = (overrides: Partial<IncidentReport> = {}): IncidentReport => ({
   containerName: "paperless",
   image: "ghcr.io/paperless-ngx/paperless-ngx:2.13",
@@ -17,7 +17,8 @@ const report = (overrides: Partial<IncidentReport> = {}): IncidentReport => ({
   protectedContainers: [...PROTECTED],
   logs: "",
   composeProject: "paperless",
-  projectContainers: ["tika", "beszel"],
+  projectContainers: ["tika", "gotenberg", "beszel"],
+  dependencies: ["tika", "beszel"],
   ...overrides,
 });
 
@@ -30,7 +31,7 @@ describe("parseDecision", () => {
     expect([decision.action, decision.target]).toEqual([ACTION_RESTART, "paperless"]);
   });
 
-  it("restarts a dependency in the failed container's compose project", () => {
+  it("restarts a container the failed one depends on in its compose project", () => {
     const decision = parseDecision(answer(ACTION_RESTART_DEPENDENCY, "tika"), report());
     expect([decision.action, decision.target]).toEqual([ACTION_RESTART_DEPENDENCY, "tika"]);
   });
@@ -41,15 +42,17 @@ describe("parseDecision", () => {
     ["a container that is not on this host", answer(ACTION_RESTART_DEPENDENCY, "cedar1")],
     ["a protected container", answer(ACTION_RESTART_DEPENDENCY, "beszel")],
     ["a container of another compose project", answer(ACTION_RESTART_DEPENDENCY, "redis")],
+    // Its logs may name any neighbour: only what its files and Docker say it depends on counts.
+    ["a container of its compose project it does not depend on", answer(ACTION_RESTART_DEPENDENCY, "gotenberg")],
     ["the failed container itself as its own dependency", answer(ACTION_RESTART_DEPENDENCY, "paperless")],
   ])("escalates %s", (_case, raw) => {
     const decision = parseDecision(raw, report());
     expect([decision.action, decision.target]).toEqual([ACTION_ESCALATE, "paperless"]);
   });
 
-  it("says why it escalates a dependency outside the compose project", () => {
-    expect(parseDecision(answer(ACTION_RESTART_DEPENDENCY, "redis"), report()).diagnosis).toBe(
-      'The model gave an unusable answer ("redis" is not one of the other containers in the failed container\'s compose project); escalating instead. because',
+  it("says why it escalates a container the failed one does not depend on", () => {
+    expect(parseDecision(answer(ACTION_RESTART_DEPENDENCY, "gotenberg"), report()).diagnosis).toBe(
+      'The model gave an unusable answer ("gotenberg" is not one the failed container depends on in its compose project); escalating instead. because',
     );
   });
 
@@ -59,6 +62,9 @@ describe("parseDecision", () => {
 
     const { composeProject: _project, projectContainers: _members, ...older } = report();
     expect(parseDecision(answer(ACTION_RESTART_DEPENDENCY, "tika"), older).action).toBe(ACTION_ESCALATE);
+
+    const { dependencies: _dependencies, ...beforeDependencies } = report();
+    expect(parseDecision(answer(ACTION_RESTART_DEPENDENCY, "tika"), beforeDependencies).action).toBe(ACTION_ESCALATE);
   });
 });
 

@@ -13,12 +13,39 @@ import { containerSnapshot, heartbeatWith } from "../../../test/support/inventor
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView, type JobView } from "../../shared/api.js";
 import { JOB_ACTION, JOB_STATUS } from "../../shared/constants.js";
-import { BACKUP_ASK, CONTAINER_BACKUP, backupJobSchema } from "../../shared/container-backups.js";
+import {
+  BACKUP_ASK,
+  BACKUP_METHOD,
+  BACKUP_WHY,
+  CONTAINER_BACKUP,
+  backupJobSchema,
+  type BackupManifest,
+} from "../../shared/container-backups.js";
 import { RUNNER_ROUTES, type ContainerAccessWork, type WorkResponse } from "../../shared/protocol.js";
+import { manifestSeal } from "../../runner/backup-manifest-seal.js";
 import { encryptBackup } from "../backups/backup-crypto.js";
 import { jobs } from "../database/schema.js";
 
 const TARGET = { container: "app", stack: null };
+// The backup a restore is asked to put back, and another.
+const RESTORED = "20261101T000000Z";
+const ANOTHER_BACKUP = "20261102T000000Z";
+
+// A backup's manifest as its runner made it, sealed with that backup's own key.
+function manifestOf(id: string, identity: string): BackupManifest {
+  const manifest: BackupManifest = {
+    format: CONTAINER_BACKUP.format,
+    id,
+    createdAt: 1,
+    target: TARGET,
+    why: BACKUP_WHY.asked,
+    members: [{ name: "app", image: "app:1", imageId: null, method: BACKUP_METHOD.files, mounts: [], dump: null }],
+    hasSettings: false,
+    leftOut: [],
+    files: [],
+  };
+  return { ...manifest, seal: manifestSeal(manifest, identity) };
+}
 
 describe("container backups", () => {
   let ollama: FakeOllama;
@@ -105,14 +132,19 @@ describe("container backups", () => {
       await admin.post(apiPath(API_ROUTES.hostBackupStart, { hostId: other.host.id }), { target: TARGET });
     });
 
+    // The key the other host was given for its backup, and what its runner opened it to.
     const otherHostsKey = async () => {
       const [item] = (await otherRunner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
-      return backupJobSchema.parse((item as unknown as { backup: unknown }).backup).key.sealedKey;
+      const { sealedKey } = backupJobSchema.parse((item as unknown as { backup: unknown }).backup).key;
+      const opened = await otherRunner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: item!.id }), { sealedKey });
+      return { sealedKey, identity: opened.json<{ identity: string }>().identity };
     };
-    const sealedByOldVersion = async () =>
-      Buffer.from(await encryptBackup(Buffer.from(await generateX25519Identity()), TEST_BACKUP_PASSPHRASE)).toString(
-        "base64",
-      );
+    // A key from before keys named their host: any host's, on storage they share.
+    const sealedByOldVersion = async () => {
+      const identity = await generateX25519Identity();
+      const sealed = await encryptBackup(Buffer.from(identity), TEST_BACKUP_PASSPHRASE);
+      return { identity, sealedKey: Buffer.from(sealed).toString("base64") };
+    };
 
     it("names the host in each job and each question, so its backups go in a folder of its own", async () => {
       const asking = admin.post(route(API_ROUTES.hostBackupAsk), { kind: BACKUP_ASK.list, target: TARGET });
@@ -132,7 +164,7 @@ describe("container backups", () => {
       const backup = (await start()).json<JobView>();
       await delivered();
       const asBackup = await runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: backup.id }), {
-        sealedKey: foreign,
+        sealedKey: foreign.sealedKey,
       });
       expect(asBackup.json<{ error: string }>().error).toBe(API_ERRORS.backupKeyRefused);
       await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: backup.id }), {
@@ -142,29 +174,67 @@ describe("container backups", () => {
       });
 
       const restore = (
-        await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: "20261101T000000Z" })
+        await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: RESTORED })
       ).json<JobView>();
       await delivered();
+      // Even beside a manifest that names the backup this restore puts back, sealed with that very key.
       const asRestore = await runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: restore.id }), {
-        sealedKey: foreign,
+        sealedKey: foreign.sealedKey,
+        manifest: manifestOf(RESTORED, foreign.identity),
       });
       expect(asRestore.json<{ error: string }>().error).toBe(API_ERRORS.backupKeyRefused);
     });
 
-    it("opens one key from before keys named their host for a restore, and never a second", async () => {
+    it("opens a key from before keys named their host only as that of the backup a restore puts back", async () => {
       const restore = (
-        await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: "20261101T000000Z" })
+        await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: RESTORED })
       ).json<JobView>();
       await delivered();
-      const open = (sealedKey: string) =>
-        runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: restore.id }), { sealedKey });
-      const first = await sealedByOldVersion();
-      expect((await open(first)).statusCode).toBe(200);
-      expect((await open(first)).statusCode).toBe(200);
-      expect((await open(await sealedByOldVersion())).json<{ error: string }>().error).toBe(
+      const open = (sealedKey: string, manifest?: BackupManifest) =>
+        runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: restore.id }), { sealedKey, manifest });
+      const own = await sealedByOldVersion();
+      const anothers = await sealedByOldVersion();
+
+      expect((await open(own.sealedKey, manifestOf(RESTORED, own.identity))).statusCode).toBe(200);
+      expect((await open(own.sealedKey)).json<{ error: string }>().error).toBe(API_ERRORS.backupKeyRefused);
+      expect((await open(anothers.sealedKey, manifestOf(RESTORED, own.identity))).json<{ error: string }>().error).toBe(
         API_ERRORS.backupKeyRefused,
       );
     });
+  });
+
+  it("opens one of this host's keys for a restore only as that of the backup the restore puts back", async () => {
+    // A backup this host made, and the key it was given for it, as its runner had it then.
+    const backupMade = async () => {
+      const job = (await start()).json<JobView>();
+      const [item] = await delivered();
+      const { sealedKey } = backupJobSchema.parse((item as unknown as { backup: unknown }).backup).key;
+      const opened = await runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: job.id }), { sealedKey });
+      await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: job.id }), {
+        succeeded: true,
+        outcome: "done",
+        output: null,
+      });
+      return { sealedKey, identity: opened.json<{ identity: string }>().identity };
+    };
+    const restored = await backupMade();
+    const older = await backupMade();
+    const restore = (
+      await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: RESTORED })
+    ).json<JobView>();
+    await delivered();
+    const open = (sealedKey: string, manifest?: BackupManifest) =>
+      runner("POST", apiPath(RUNNER_ROUTES.jobBackupKey, { jobId: restore.id }), { sealedKey, manifest });
+    const refusal = async (answer: ReturnType<typeof open>) => (await answer).json<{ error: string }>().error;
+
+    expect((await open(restored.sealedKey, manifestOf(RESTORED, restored.identity))).statusCode).toBe(200);
+    expect(await refusal(open(older.sealedKey, manifestOf(RESTORED, restored.identity)))).toBe(
+      API_ERRORS.backupKeyRefused,
+    );
+    expect(await refusal(open(restored.sealedKey, manifestOf(ANOTHER_BACKUP, restored.identity)))).toBe(
+      API_ERRORS.backupKeyRefused,
+    );
+    expect(await refusal(open(restored.sealedKey))).toBe(API_ERRORS.backupKeyRefused);
   });
 
   it("refuses a key this passphrase did not seal", async () => {

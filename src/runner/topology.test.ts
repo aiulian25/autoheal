@@ -8,12 +8,40 @@ import {
   topologySnapshotSchema,
 } from "../shared/topology.js";
 import { exitedContainer } from "../../test/fakes/fake-docker-engine.js";
-import { topologyOf } from "./topology.js";
+import { dependenciesIn, topologyOf } from "./topology.js";
 
 const entry = (name: string, more: Parameters<typeof exitedContainer>[1] = {}) => ({
   name,
   details: exitedContainer(name, { Id: `${name}-id`, ...more }),
 });
+describe("what a container depends on", () => {
+  it("is what its Compose file, its own label and the network it uses say, never sharing a project or data", () => {
+    const project = (service: string, labels: Record<string, string> = {}) => ({
+      Image: "fixture:latest",
+      Labels: { [COMPOSE_PROJECT_LABEL]: "app", [COMPOSE_SERVICE_LABEL]: service, ...labels },
+    });
+    const shared = [{ Type: "volume", Name: "data", Source: "/volume/data", Destination: "/data", RW: true }];
+    const containers = [
+      entry("web", {
+        Config: project("web", {
+          [COMPOSE_DEPENDS_ON_LABEL]: "db:service_healthy:false",
+          [DECLARED_DEPENDENCIES_LABEL]: "cache",
+        }),
+        HostConfig: { Image: "fixture:latest", NetworkMode: "container:vpn-id" },
+        Mounts: shared,
+      }),
+      entry("db", { Config: project("db") }),
+      entry("cache", { Config: project("cache") }),
+      entry("vpn", { Config: project("vpn") }),
+      // Of its project, and writing the same data, but nothing it waits for.
+      entry("worker", { Config: project("worker"), Mounts: shared }),
+    ];
+
+    expect(dependenciesIn(containers, "web").toSorted()).toEqual(["cache", "db", "vpn"]);
+    expect(dependenciesIn(containers, "worker")).toEqual([]);
+  });
+});
+
 describe("bounded Docker relationship reporting", () => {
   it("distinguishes namespace, Compose association, shared writable data and operator-declared links", () => {
     const graph = topologyOf(

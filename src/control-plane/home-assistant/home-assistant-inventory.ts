@@ -92,14 +92,15 @@ export class HomeAssistantInventory {
       const version = await this.client.connect((reason) => this.lost(reason));
       // Subscribe first, then load: a change between the two is never missed.
       this.changesDuringLoad = [];
-      await this.client.subscribeStateChanges((change) => this.apply(change));
+      await this.client.subscribeStateChanges((change) => this.follow(change));
       await Promise.all(
         HOME_ASSISTANT_REGISTRY_EVENTS.map((event) => this.client.subscribe(event, () => this.registriesChanged())),
       );
       await this.load();
       const changes = this.changesDuringLoad;
       this.changesDuringLoad = null;
-      changes.forEach((change) => this.apply(change));
+      const allKept = changes.every((change) => this.apply(change));
+      if (!allKept) throw new Error(HOME_ASSISTANT_MESSAGES.tooManyStates(this.client.limits.entries));
       if (this.stopped) {
         this.client.close();
         return;
@@ -214,17 +215,31 @@ export class HomeAssistantInventory {
     this.settleTimer = setTimeout(() => void this.refreshRegistries(), this.timing.registrySettleMilliseconds);
   }
 
-  private apply(change: StateChange) {
-    if (this.changesDuringLoad !== null) {
-      this.changesDuringLoad.push(change);
-      return;
-    }
+  // Each change as it comes, kept for after the state list while that loads. One past what is kept ends the
+  // connection: a peer flooding changes is no home Autoheal follows.
+  private follow(change: StateChange) {
+    const loading = this.changesDuringLoad;
+    const kept = loading === null ? this.apply(change) : this.keepForAfterLoad(loading, change);
+    if (!kept) this.client.breakOff(HOME_ASSISTANT_MESSAGES.tooManyStates(this.client.limits.entries));
+  }
+
+  private keepForAfterLoad(loading: StateChange[], change: StateChange): boolean {
+    if (loading.length >= this.client.limits.entries) return false;
+    loading.push(change);
+    return true;
+  }
+
+  /** False, changing nothing, where it would keep the state of more entities than the limit. */
+  private apply(change: StateChange): boolean {
     if (change.new_state === null) {
       this.states.delete(change.entity_id);
-      return;
+      return true;
     }
+    const isNew = !this.states.has(change.entity_id);
+    if (isNew && this.states.size >= this.client.limits.entries) return false;
     this.states.set(change.entity_id, change.new_state);
     this.passOn(change.new_state);
+    return true;
   }
 
   // What a listener does with a state never reaches the socket: thrown there, it would end the whole process.

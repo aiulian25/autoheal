@@ -10,6 +10,19 @@ import { DECLARED_DEPENDENCIES_LABEL, SHARED_VIA, TOPOLOGY_LIMITS, type Topology
 import type { ContainerDetails } from "./incident-report.js";
 import { rollbackDataSources } from "./rollback-data.js";
 
+// What makes one container need another: Compose's depends_on or autoheal.depends-on, or a network used from it.
+const DEPENDENCY_KINDS: ReadonlySet<TopologySnapshot["edges"][number]["kind"]> = new Set([
+  "declared_dependency",
+  "network_namespace",
+]);
+
+/** What `name` depends on among `input`: by its files and Docker alone, never by what it writes. */
+export function dependenciesIn(input: readonly { name: string; details: ContainerDetails }[], name: string): string[] {
+  return topologyOf(input, 0)
+    .edges.filter((edge) => edge.from === name && DEPENDENCY_KINDS.has(edge.kind))
+    .map((edge) => edge.to);
+}
+
 // What a pair of overlapping mounts share: the volume, or the broader of two host folders, its path fingerprinted.
 function sharedVia(a: { type: string; source: string }, b: { type: string; source: string }): string {
   if (a.type === "volume") return `${SHARED_VIA.volume}${a.source}`;

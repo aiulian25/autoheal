@@ -156,9 +156,9 @@ export function summariseState(container: ContainerDetails): string {
 }
 
 /**
- * `projectContainers`: the containers of its compose project, the only ones the model may name as its dependency;
- * `neighbours`: how Docker shows them, a few with their last lines, masked like the container's own;
- * `logsProblem`: why Docker could not give the container's own, where it could not.
+ * `projectContainers`: the containers of its compose project; `dependencies`: those of them it depends on, the only
+ * ones the model may name as its dependency; `neighbours`: how Docker shows them, a few with their last lines, masked
+ * like the container's own; `logsProblem`: why Docker could not give the container's own, where it could not.
  */
 export function buildIncidentReport(
   container: ContainerDetails,
@@ -170,6 +170,7 @@ export function buildIncidentReport(
   projectContainers: ReadonlySet<string> = new Set(),
   neighbours: readonly NeighbourFacts[] = [],
   logsProblem?: string,
+  dependencies: readonly string[] = [],
 ): IncidentReport {
   const environment = [...(container.Config.Env ?? []), ...otherEnvironment];
   const redact = (text: string) => redactSecrets(text, environment);
@@ -189,6 +190,7 @@ export function buildIncidentReport(
     ...(logsProblem === undefined ? {} : { logsProblem: redact(logsProblem).slice(0, ERROR_TEXT_LIMIT) }),
     composeProject: composeProjectOf(container),
     projectContainers: [...projectContainers].filter((member) => member !== name).sort(),
+    dependencies: [...new Set(dependencies)].filter((member) => member !== name).sort(),
     neighbours: neighbours.map((neighbour) => ({
       name: neighbour.name,
       status: redact(neighbour.status).slice(0, REPORT_LIMITS.neighbourStatusCharacters),

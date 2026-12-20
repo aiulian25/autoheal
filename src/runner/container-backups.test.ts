@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   COMPOSE_DEPENDS_ON_LABEL,
@@ -39,6 +40,9 @@ interface FakeContainer {
 
 type Handler = (input: unknown) => object;
 
+// What the helper says a file's first block hashes to as it reads it back: different for each file of each backup.
+const firstBlockOf = (folder: string, file: string) => createHash("sha256").update(`${folder}/${file}`).digest("hex");
+
 /** A Docker engine in memory, and a helper whose answers each test can change. */
 function setup(
   fleet: Record<string, FakeContainer>,
@@ -75,7 +79,10 @@ function setup(
     [COPY_COMMAND.measure]: () => ({ sizes: sizes ?? [1000, 1000, 1000], freeBytes: free }),
     [COPY_COMMAND.capture]: () => ({ bytes: 10, sha256: SHA, sourceBytes: 1000, singleFile: false }),
     [COPY_COMMAND.store]: () => ({ bytes: 10, sha256: SHA, sourceBytes: 1000 }),
-    [COPY_COMMAND.verify]: () => ({}),
+    [COPY_COMMAND.verify]: (given) => {
+      const { folder, files } = given as { folder: string; files: { file: string }[] };
+      return { firstBlocks: files.map(({ file }) => ({ file, sha256: firstBlockOf(folder, file) })) };
+    },
     [COPY_COMMAND.finish]: () => ({ copyError: null }),
     [COPY_COMMAND.list]: () => ({ manifests: [] }),
     [COPY_COMMAND.empty]: () => ({}),
@@ -206,17 +213,18 @@ function setup(
     persisted: async () => undefined,
     operations: new OperationCoordinator(),
   };
+  const openKey = vi.fn(async () => IDENTITY);
   const backups = new ContainerBackups({
     docker,
     stacks: null,
     guard,
     settings: { protectedContainers: new Set(["guarded"]), selfContainerName: "autoheal", dryRun },
     helperImage: async () => "sha256:self",
-    openKey: async () => IDENTITY,
+    openKey,
     reportProgress: async () => undefined,
     sleep: async () => undefined,
   } as unknown as ContainerBackupsDependencies);
-  return { backups, docker, events, asked, helperMounts, running, policies, volumes, guard };
+  return { backups, docker, events, asked, helperMounts, running, policies, volumes, guard, openKey };
 }
 
 const job = (over: Partial<BackupJobDetails> = {}): BackupJobDetails => ({
@@ -233,6 +241,16 @@ const backUp = (context: ReturnType<typeof setup>, over?: Partial<BackupJobDetai
   context.backups.run("job-1", JOB_ACTION.backupContainer, job(over));
 const restore = (context: ReturnType<typeof setup>, over?: Partial<BackupJobDetails>) =>
   context.backups.run("job-1", JOB_ACTION.restoreContainer, job({ restoreId: RESTORE_ID, ...over }));
+
+// The helper refusing to open a file, as it does one that is not the file checked: nothing comes out, and it says why.
+const refusingToReveal = (context: ReturnType<typeof setup>, why: string) => {
+  const original = context.docker.streamCommand;
+  context.docker.streamCommand = async (reference, command, options) => {
+    if (command[4] !== COPY_COMMAND.reveal) return original(reference, command, options);
+    options.output.end();
+    return { exitCode: 1, stderr: `${why}\n` };
+  };
+};
 
 const FOLDER = { type: "bind" as const, source: "/srv/app", target: "/config" };
 const APP: FakeContainer = { mounts: [FOLDER] };
@@ -265,7 +283,17 @@ const manifest = (member: Partial<BackupManifest["members"][number]> = {}): Back
   ],
   hasSettings: false,
   leftOut: [],
-  files: [{ file: "data-0.tar.age", bytes: 10, sha256: SHA, isTar: true }],
+  // Its dump is a file of its own, as a backup's manifest always lists one.
+  files: [
+    { file: "data-0.tar.age", bytes: 10, sha256: SHA, isTar: true },
+    ...(member.dump ? [{ file: member.dump.file, bytes: 1, sha256: SHA, isTar: false }] : []),
+  ],
+});
+// With the settings it was made with: those too are a file the manifest lists.
+const withSettings = (one: BackupManifest): BackupManifest => ({
+  ...one,
+  hasSettings: true,
+  files: [...one.files, { file: CONTAINER_BACKUP.settingsFile, bytes: 1, sha256: SHA, isTar: false }],
 });
 const IDENTITY = "AGE-SECRET-KEY";
 const sealed = (one: BackupManifest): BackupManifest => ({ ...one, seal: manifestSeal(one, IDENTITY) });
@@ -867,6 +895,22 @@ describe("restoring", () => {
     expect(order(COPY_COMMAND.restore)).toBeLessThan(order("start app"));
     expect(context.policies.get("app")).toBe("always");
     expect(context.volumes.size).toBe(0);
+    // The dashboard opens the key stored with a backup only beside that backup's own manifest, which names it.
+    expect(context.openKey).toHaveBeenCalledWith(
+      "job-1",
+      expect.any(String),
+      expect.objectContaining({ id: RESTORE_ID }),
+    );
+    // Its file is read again to put it back: the helper is told what it must hash to, and what its first block hashed
+    // to as the check before anything stopped read it.
+    const [checked] = inputsOf(context, COPY_COMMAND.verify);
+    expect(inputsOf(context, COPY_COMMAND.restore)).toContainEqual(
+      expect.objectContaining({
+        file: "data-0.tar.age",
+        sha256: SHA,
+        firstBlockSha256: firstBlockOf(String(checked!.folder), "data-0.tar.age"),
+      }),
+    );
   });
 
   describe("what a backup's manifest alone may not decide", () => {
@@ -1355,6 +1399,28 @@ describe("restoring", () => {
       expect(order(COPY_COMMAND.empty)).toBeLessThan(order("start db"));
       expect(order("start db")).toBeLessThan(order("feed db"));
       expect(context.policies.get("db")).toBe("always");
+      const [checked] = inputsOf(context, COPY_COMMAND.verify);
+      expect(inputsOf(context, COPY_COMMAND.reveal)).toEqual([
+        expect.objectContaining({
+          file: "dump-0.sql.age",
+          sha256: SHA,
+          firstBlockSha256: firstBlockOf(String(checked!.folder), "dump-0.sql.age"),
+        }),
+      ]);
+    });
+
+    it("puts the old database back, and says why, when its dump is not the file checked", async () => {
+      const context = setup({ db: DATABASE }, { answers: readable(dumped) });
+      refusingToReveal(context, "dump-0.sql.age does not match its checksum.");
+      const { succeeded, outcome } = await restore(context, { target });
+      expect(succeeded).toBe(false);
+      expect(outcome).toContain("dump-0.sql.age does not match its checksum.");
+      // Back from the copy taken a moment ago, held to that copy's own first blocks as its own check read them.
+      const [, safetyChecked] = inputsOf(context, COPY_COMMAND.verify);
+      const [putBack] = inputsOf(context, COPY_COMMAND.restore);
+      expect(putBack!.firstBlockSha256).toBe(firstBlockOf(String(safetyChecked!.folder), String(putBack!.file)));
+      expect(context.running.get("db")).toBe(true);
+      expect(context.backups.isBlocked("db")).toBe(false);
     });
 
     it("passes over its dump saying a role is already there", async () => {
@@ -1615,8 +1681,7 @@ describe("a stack's Compose files", () => {
     return { context, answer, run };
   };
   const manifestWithSettings = () => ({
-    ...manifest({ name: "web", image: "wiki:1" }),
-    hasSettings: true,
+    ...withSettings(manifest({ name: "web", image: "wiki:1" })),
     target: { container: "web", stack: null },
   });
   const target = { container: "web", stack: null };
@@ -1627,6 +1692,18 @@ describe("a stack's Compose files", () => {
     service: "api",
     mounts: [{ type: "bind", source: "/srv/api", target: "/config" }],
   };
+
+  it("saves none of its files, brings nothing up, and is not finished when its settings are not the file checked", async () => {
+    const { context, answer, run } = withStacks("image: wiki:2");
+    refusingToReveal(context, "settings.json.age does not match its checksum.");
+
+    const { succeeded, outcome } = await restore(context, { target });
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toContain("settings.json.age does not match its checksum.");
+    expect(answer).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "save" }));
+    expect(run).not.toHaveBeenCalled();
+  });
 
   describe("when the restore is of one service and the stack has others", () => {
     it("leaves the files alone, brings nothing up, and says which service kept it from happening", async () => {
@@ -1659,8 +1736,7 @@ describe("a stack's Compose files", () => {
       // A backup of the stack itself: both services are in it, so putting the files back covers both.
       const both = manifest({ name: "web", image: "wiki:1" });
       const wholeStack = {
-        ...both,
-        hasSettings: true,
+        ...withSettings(both),
         target: { container: null, stack: PROJECT },
         members: [both.members[0]!, { ...both.members[0]!, name: "api", image: "api:1", mounts: [], dump: null }],
       };
@@ -1676,8 +1752,7 @@ describe("a stack's Compose files", () => {
     it("refuses the files when the backup itself has no copy of a service the stack now runs", async () => {
       // A backup of the stack from before api joined it. Putting the files back would recreate api from them.
       const onlyWeb = {
-        ...manifest({ name: "web", image: "wiki:1" }),
-        hasSettings: true,
+        ...withSettings(manifest({ name: "web", image: "wiki:1" })),
         target: { container: null, stack: PROJECT },
       };
       const made = withStacks("image: wiki:2", null, { web: WEB, api: SIBLING }, onlyWeb);
@@ -1829,8 +1904,7 @@ describe("a stack's Compose files", () => {
 
     it("says a container of no stack keeps the settings and image it runs now", async () => {
       const standalone = {
-        ...manifest({ name: "app", image: "app:1" }),
-        hasSettings: true,
+        ...withSettings(manifest({ name: "app", image: "app:1" })),
         target: { container: "app", stack: null },
       };
       const context = setup({ app: APP }, { answers: readable(standalone) });

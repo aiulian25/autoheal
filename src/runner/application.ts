@@ -484,10 +484,10 @@ export async function createRuntime(
     guard,
     settings: config,
     helperImage,
-    openKey: (jobId, sealedKey) =>
+    openKey: (jobId, sealedKey, manifest) =>
       controlPlane === null
         ? Promise.reject(new Error(BACKUP_TEXT.gone))
-        : controlPlane.openBackupKey(jobId, sealedKey),
+        : controlPlane.openBackupKey(jobId, sealedKey, manifest),
     reportProgress: (jobId, update) => controlPlane?.reportJobProgress(jobId, { update }) ?? Promise.resolve(),
   });
   await containerBackups.recover().catch(() => undefined);

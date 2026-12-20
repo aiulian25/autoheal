@@ -12,8 +12,9 @@ export interface ChatRequest {
   options: { temperature: number; num_ctx: number; num_predict: number };
 }
 
-// `stream` is sent as it is, for a stream that goes wrong partway.
-type ChatReply = { status: number; body: unknown } | { status: number; stream: string };
+// `stream` is sent as it is, for a stream that goes wrong partway; `endless` again and again, until the asker hangs up.
+type ChatReply =
+  { status: number; body: unknown } | { status: number; stream: string } | { status: number; endless: string };
 export type ChatHandler = (request: ChatRequest) => Promise<ChatReply> | ChatReply;
 
 export const answer = (decision: Record<string, unknown>) => ({
@@ -42,6 +43,15 @@ function streamed(body: unknown, thinking: boolean): string {
   ].join("\n");
 }
 
+// Writes `text` again and again while the asker reads, as a server that never stops does; done once it hangs up.
+function sendWithoutEnd(response: ServerResponse, text: string) {
+  const more = () => {
+    while (!response.destroyed && response.write(text));
+  };
+  response.on("drain", more);
+  more();
+}
+
 // Ollama's read-only answers: its version, and the models loaded right now. The models it has are the fake's own.
 const READS: Record<string, unknown> = {
   "/api/version": { version: "0.12.0" },
@@ -61,6 +71,9 @@ export class FakeOllama {
     "qwen3:4b-instruct": { capabilities: ["completion", "thinking"], model_info: { "qwen3.context_length": 40_960 } },
   };
   handler: ChatHandler = () => answer({ action: "escalate", target: "", diagnosis: "default answer" });
+  // When set, every read (its version, its models, what is loaded, what a model says of itself) answers with this,
+  // sent without end.
+  endlessReads: string | null = null;
   private server: Server | ReturnType<typeof createPlainServer> | null = null;
   private port = 0;
   private scheme = "https";
@@ -74,6 +87,12 @@ export class FakeOllama {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
       request.on("end", async () => {
+        const reading = request.url === TAGS_PATH || request.url === SHOW_PATH || READS[request.url!] !== undefined;
+        if (reading && fake.endlessReads !== null) {
+          response.writeHead(200, { "content-type": "application/json" });
+          sendWithoutEnd(response, fake.endlessReads);
+          return;
+        }
         const tags = { models: Object.keys(fake.models).map((name) => ({ name, digest: MODEL_DIGEST })) };
         const read = request.url === TAGS_PATH ? tags : READS[request.url!];
         if (read !== undefined) {
@@ -97,6 +116,10 @@ export class FakeOllama {
         });
         if ("stream" in reply) {
           response.end(reply.stream);
+          return;
+        }
+        if ("endless" in reply) {
+          sendWithoutEnd(response, reply.endless);
           return;
         }
         response.end(streaming ? streamed(reply.body, chat.think !== false) : JSON.stringify(reply.body));

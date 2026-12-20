@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeOllama, MODEL_DIGEST, answer } from "../../test/fakes/fake-ollama.js";
+import {
+  OLLAMA_ANSWER_TOKENS,
+  OLLAMA_LOOKUP_TOKENS,
+  OLLAMA_MESSAGES,
+  OLLAMA_RESPONSE_LIMITS,
+} from "../shared/constants.js";
 import { OllamaClient } from "./ollama-client.js";
 
 const settings = (url: string) => () => ({ url, model: "qwen3:4b-instruct", contextTokens: 16_384 });
@@ -112,5 +118,35 @@ describe("OllamaClient", () => {
     await ollama.close();
     expect(await client.modelDigest()).toBe(MODEL_DIGEST);
     ollama = await FakeOllama.start();
+  });
+
+  describe("reading no more of an answer than it can hold", () => {
+    // A token's line as Ollama streams it, sent again and again: an answer that never ends.
+    const again = `${JSON.stringify({ model: "qwen3:4b-instruct", message: { content: "again " }, done: false })}\n`;
+
+    it.each([
+      ["an answer", true, OLLAMA_ANSWER_TOKENS],
+      ["a lookup", false, OLLAMA_LOOKUP_TOKENS],
+    ])("stops reading %s at its limit, however long Ollama keeps sending", async (_kind, thinking, tokens) => {
+      ollama = await FakeOllama.start();
+      ollama.handler = () => ({ status: 200, endless: again });
+      const client = new OllamaClient(settings(ollama.url()));
+
+      await expect(client.chat("s", "u", undefined, {}, thinking)).rejects.toThrow(
+        OLLAMA_MESSAGES.tooLarge(tokens * OLLAMA_RESPONSE_LIMITS.answerBytesPerToken),
+      );
+    });
+
+    it("stops reading what Ollama says of itself at its limit, however long it keeps sending", async () => {
+      ollama = await FakeOllama.start();
+      ollama.endlessReads = '{"name":"qwen3:4b-instruct","size":1},';
+      const client = new OllamaClient(settings(ollama.url()));
+      const tooLarge = OLLAMA_MESSAGES.tooLarge(OLLAMA_RESPONSE_LIMITS.statusBytes);
+
+      await expect(client.version()).rejects.toThrow(tooLarge);
+      await expect(client.models()).rejects.toThrow(tooLarge);
+      await expect(client.running()).rejects.toThrow(tooLarge);
+      await expect(client.modelFacts()).rejects.toThrow(tooLarge);
+    });
   });
 });

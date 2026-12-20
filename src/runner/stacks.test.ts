@@ -1928,3 +1928,137 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     expect(host.keeper.take).not.toHaveBeenCalled();
   });
 });
+
+describe("a stack brought up, held to the publisher rules an update is held to", () => {
+  const PULLED_DIGEST = `sha256:${"c".repeat(64)}`;
+  const said = (status: ImageProvenance["status"], publisher: string | null): ImageProvenance => ({
+    status,
+    digest: PULLED_DIGEST,
+    publisher,
+    checkedAt: 1,
+    problem: publisher === null ? "it is not signed" : null,
+  });
+  const UNSIGNED = said(PROVENANCE_STATUS.unsigned, null);
+  const SIGNED = said(PROVENANCE_STATUS.verified, "example");
+
+  // Compose's reading of the stack's one service, under a rule for wiki, with what the host holds and what the
+  // registry says of the signature of any image of it.
+  function upHost(wiki: object | null, { found = UNSIGNED, here = [] as string[] } = {}) {
+    const scripts: string[] = [];
+    const pulled: string[] = [];
+    const onHost = new Set(here);
+    const covered = parseImageReference("wiki:2")!;
+    const stacks = new Stacks({
+      docker: {
+        containerSummaries: async () => [member("Wiki", "wiki", HASH_A)],
+        networks: async () => [],
+        inspectImage: async (reference: string) =>
+          onHost.has(reference) ? ({ Id: "sha256:here", RepoDigests: [`wiki@${PULLED_DIGEST}`] } as never) : null,
+        pull: async (reference: string) => {
+          pulled.push(reference);
+          onHost.add(reference);
+        },
+        inspect: async () => ({ Config: {}, State: { Running: true, Status: "running" }, RestartCount: 0 }) as never,
+      },
+      provenance: {
+        policy: (): ImageTrustPolicy => ({
+          revision: 1,
+          publishers: [{ name: "example", publicKey: "irrelevant here" }],
+          required: [{ registry: covered.registry, repository: covered.repository, publishers: [] }],
+        }),
+        read: async () => found,
+      },
+      hostScript: vi.fn(async (script: string) => {
+        scripts.push(script);
+        const marker = /echo "(AUTOHEAL-[0-9a-f-]+)"/.exec(script)?.[1] ?? "";
+        if (!script.includes("config --format json")) return { exitCode: 0, output: "" };
+        const services = wiki === null ? {} : { wiki };
+        return { exitCode: 0, output: `${marker}\n${encoded(JSON.stringify({ services }))}` };
+      }),
+      imageExists: async () => true,
+      settings: {
+        containerAccess: true,
+        hostDeploy: true,
+        dryRun: false,
+        protectedContainers: new Set<string>(),
+        selfContainerName: "autoheal",
+      },
+      wait: async () => undefined,
+      clock: (() => {
+        let now = 0;
+        return () => (now += 60_000);
+      })(),
+    });
+    return {
+      pulled,
+      composeRan: () => scripts.some((script) => / up -d/.test(script)),
+      up: (action = "stack_up") => stacks.run(action, { project: "wiki", removeData: false }),
+    };
+  }
+
+  it("pulls a covered image the host lacks and checks it first, bringing nothing up that is not signed", async () => {
+    const host = upHost({ image: "wiki:2" });
+
+    const ran = await host.up();
+
+    expect(ran).toMatchObject({
+      succeeded: false,
+      outcome: PROVENANCE_MESSAGES.heldBack("wiki:2", "it is not signed"),
+    });
+    expect(host.pulled).toEqual(["wiki:2"]);
+    expect(host.composeRan()).toBe(false);
+  });
+
+  it("brings it up once the image it pulled is signed", async () => {
+    const host = upHost({ image: "wiki:2" }, { found: SIGNED });
+
+    expect(await host.up()).toMatchObject({ succeeded: true });
+    expect(host.pulled).toEqual(["wiki:2"]);
+    expect(host.composeRan()).toBe(true);
+  });
+
+  it("starts what the host already holds as Compose would, and pulls nothing for an image no rule covers", async () => {
+    const held = upHost({ image: "wiki:2" }, { here: ["wiki:2"] });
+    const uncovered = upHost({ image: "other:1" });
+
+    expect(await held.up()).toMatchObject({ succeeded: true });
+    expect(await uncovered.up()).toMatchObject({ succeeded: true });
+    expect([...held.pulled, ...uncovered.pulled]).toEqual([]);
+  });
+
+  it("brings nothing up whose pull_policy has Compose pull it again after any check", async () => {
+    const host = upHost({ image: "wiki:2", pull_policy: "always" }, { found: SIGNED, here: ["wiki:2"] });
+
+    const ran = await host.up();
+
+    expect(ran).toMatchObject({ succeeded: false, outcome: PROVENANCE_MESSAGES.pulledAgain("wiki:2", "always") });
+    expect(host.composeRan()).toBe(false);
+  });
+
+  it("checks an image pinned to a digest as well", async () => {
+    const pinned = `wiki@${PULLED_DIGEST}`;
+    const host = upHost({ image: pinned });
+
+    expect(await host.up()).toMatchObject({ succeeded: false });
+    expect(host.pulled).toEqual([pinned]);
+    expect(host.composeRan()).toBe(false);
+  });
+
+  it("leaves an image a rebuild makes on the host to be built, but checks it on an up, where Compose pulls it first", async () => {
+    const service = { image: "wiki:2", build: { context: "." } };
+    const rebuilt = upHost(service);
+    const upped = upHost(service);
+
+    expect(await rebuilt.up("stack_rebuild")).toMatchObject({ succeeded: true });
+    expect(rebuilt.pulled).toEqual([]);
+    expect(await upped.up()).toMatchObject({ succeeded: false });
+    expect(upped.pulled).toEqual(["wiki:2"]);
+  });
+
+  it("brings nothing up where Compose cannot say what it would run", async () => {
+    const host = upHost(null);
+
+    expect(await host.up()).toMatchObject({ succeeded: false, outcome: STACK_OUTCOMES.unreadable });
+    expect(host.composeRan()).toBe(false);
+  });
+});

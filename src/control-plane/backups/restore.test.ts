@@ -20,19 +20,24 @@ import {
   apiPath,
   type BackupView,
   type EnrolledHostView,
+  type HostView,
   type RestorePreviewView,
   type RestoreResultView,
 } from "../../shared/api.js";
 import { APPLICATION_BACKUP_FAILURE } from "../../shared/application-backups.js";
 import {
   RESTORE_JOURNAL_FILE,
+  RESTORE_MESSAGES,
   RESTORE_PHASE,
+  RESTORE_SUFFIX,
   RESTORE_UPLOAD_LIMIT_BYTES,
   ROLLBACK_SUFFIX,
   SET_ASIDE_KEPT_MILLISECONDS,
+  SQLITE_WAL_SUFFIX,
 } from "../../shared/constants.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { AuditLog } from "../audit/audit-log.js";
+import { SessionStore } from "../auth/sessions.js";
 import { DatabaseHandle } from "../database/connection.js";
 import { identityMigration } from "../database/migrations/0001-identity.js";
 import { RetentionSweep } from "../database/retention-sweep.js";
@@ -255,7 +260,8 @@ describe("restore", () => {
       fileName: backup.fileName,
       owner: "admin",
       ownerChanges: false,
-      hostsRestored: ["HP"],
+      // Revoked since the backup, and it stays so: nothing comes back that would let its runner in.
+      hostsRestored: [],
       counts: { hosts: 1, incidents: 1 },
     });
 
@@ -263,10 +269,55 @@ describe("restore", () => {
     expect(result.cancelledIncidents).toBe(1);
     expect(usernames()).toEqual(["admin"]);
     expect(database().select().from(incidents).get()!.status).toBe("cancelled");
+    expect(database().select().from(hosts).get()!.status).toBe("revoked");
     expect((await admin.get(API_ROUTES.session)).statusCode).toBe(401);
     const backups = await controlPlane.services.backupService.list();
     expect(backups.map((entry) => entry.origin)).toContain("pre_restore");
     expect(controlPlane.stdout.join("")).toContain('"action":"backup.restore_completed"');
+  });
+
+  describe("who may act as each host, kept as it is now", () => {
+    const authenticated = (token: string) => controlPlane.services.hostsService.authenticate(token)?.label ?? null;
+    const enroll = async (label: string) => (await admin.post(API_ROUTES.hosts, { label })).json<EnrolledHostView>();
+    const restore = async (backup: BackupView) => {
+      const preview = (
+        await admin.post(apiPath(API_ROUTES.backupRestore, { fileName: backup.fileName }))
+      ).json<RestorePreviewView>();
+      expect((await confirm(preview)).statusCode).toBe(200);
+      return preview;
+    };
+
+    it("keeps out a runner revoked since the backup, and lets in one given a new token since, with it alone", async () => {
+      const { token: revokedToken, host: revoked } = await seedFleet();
+      const rejoining = await enroll("Rowan");
+      const oldToken = runnerTokenOf(rejoining);
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      const { label: freedName } = (
+        await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: revoked.id }))
+      ).json<HostView>();
+      const rejoined = (
+        await admin.post(apiPath(API_ROUTES.hostJoinCode, { hostId: rejoining.host.id }))
+      ).json<EnrolledHostView>();
+      const newToken = runnerTokenOf(rejoined);
+
+      expect((await restore(backup)).hostsRestored).toEqual([]);
+      expect(authenticated(revokedToken)).toBeNull();
+      expect(authenticated(oldToken)).toBeNull();
+      expect(authenticated(newToken)).toBe("Rowan");
+      // Its name stays free for a new host, as revoking left it.
+      expect(database().select().from(hosts).where(eq(hosts.id, revoked.id)).get()!.label).toBe(freedName);
+    });
+
+    it("lets a host this installation does not know in with the backup's token, and says so first", async () => {
+      const elsewhere = await enroll("Cedar");
+      const token = runnerTokenOf(elsewhere);
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      // As if the backup came from another installation: this one has never known the host.
+      database().delete(hosts).where(eq(hosts.id, elsewhere.host.id)).run();
+
+      expect((await restore(backup)).hostsRestored).toEqual(["Cedar"]);
+      expect(authenticated(token)).toBe("Cedar");
+    });
   });
 
   function seedApplicationWork(hostId: string) {
@@ -347,7 +398,6 @@ describe("restore", () => {
     await controlPlane.app.close();
     controlPlane.services.databaseHandle.close();
     await restoreOffline(
-      () => new DatabaseHandle(databasePath),
       (handle) => new AuditLog(handle, () => {}),
       { databasePath, temporaryDirectory: join(databasePath, "..", "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
       backupPath,
@@ -616,7 +666,7 @@ describe("restore", () => {
     });
   });
 
-  it("puts the previous database back when a command-line restore will not open", async () => {
+  it("leaves the previous database in place when a command-line restore will not open", async () => {
     await admin.post(API_ROUTES.hosts, { label: "After-backup" });
     const crafted = sqliteBytes((sqlite) => {
       sqlite.exec(identityMigration.sql);
@@ -633,7 +683,6 @@ describe("restore", () => {
     writeFileSync(recordPath, "the record of a restore that was cut short");
 
     const attempt = restoreOffline(
-      () => new DatabaseHandle(databasePath),
       (handle) => new AuditLog(handle, () => undefined),
       { databasePath, temporaryDirectory: join(databasePath, "..", "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
       brokenBackup,
@@ -654,6 +703,150 @@ describe("restore", () => {
     controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
   });
 
+  it("leaves a start no session from the backup's day when a command-line restore is cut short", async () => {
+    const now = controlPlane.clock.now;
+    const sessionsIn = (handle: DatabaseHandle) => new SessionStore(handle, () => now);
+    const owner = database().select().from(users).get()!;
+    const { token } = sessionsIn(controlPlane.services.databaseHandle).create(
+      owner.id,
+      { ip: "192.168.10.20", userAgent: null },
+      true,
+    );
+    const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+    const backupPath = join(controlPlane.services.backupService.backupsDirectory, backup.fileName);
+    // Signed out everywhere once the backup was made, which still holds that session.
+    sessionsIn(controlPlane.services.databaseHandle).deleteForUser(owner.id);
+    const databasePath = controlPlane.services.databaseHandle.path;
+    const temporaryDirectory = join(dirname(databasePath), "tmp");
+    await controlPlane.app.close();
+    controlPlane.services.databaseHandle.close();
+    // Whether a start would let that session in, from whatever is in the database's place.
+    const signsIn = () => {
+      const live = new DatabaseHandle(databasePath);
+      try {
+        return sessionsIn(live).resolve(token) !== null;
+      } finally {
+        live.close();
+      }
+    };
+    const restore = (auditLogFactory: (handle: DatabaseHandle) => AuditLog) =>
+      restoreOffline(
+        auditLogFactory,
+        { databasePath, temporaryDirectory, passphrase: TEST_BACKUP_PASSPHRASE },
+        backupPath,
+        now,
+      );
+    let signsInWhenKilled: boolean | undefined;
+
+    const killed = restore(() => {
+      signsInWhenKilled = signsIn();
+      throw new Error("killed");
+    });
+
+    await expect(killed).rejects.toThrow("killed");
+    expect(signsInWhenKilled).toBe(false);
+    expect(signsIn()).toBe(false);
+    expect(readdirSync(temporaryDirectory).filter((name) => name.includes(RESTORE_SUFFIX))).toEqual([]);
+    await restore((handle) => new AuditLog(handle, () => undefined));
+    expect(signsIn()).toBe(false);
+    controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+  });
+
+  it("leaves the database in place when what settling changed would not go with the restored file", async () => {
+    const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+    const backupPath = join(controlPlane.services.backupService.backupsDirectory, backup.fileName);
+    await admin.post(API_ROUTES.hosts, { label: "After-backup" });
+    const databasePath = controlPlane.services.databaseHandle.path;
+    await controlPlane.app.close();
+    controlPlane.services.databaseHandle.close();
+    const close = DatabaseHandle.prototype.close;
+    // As when SQLite cannot fold its write-ahead log into the file as it closes, for want of room say.
+    vi.spyOn(DatabaseHandle.prototype, "close").mockImplementation(function (this: DatabaseHandle) {
+      close.call(this);
+      writeFileSync(`${this.path}${SQLITE_WAL_SUFFIX}`, "");
+    });
+
+    const outcome = await restoreOffline(
+      (handle) => new AuditLog(handle, () => undefined),
+      { databasePath, temporaryDirectory: join(dirname(databasePath), "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
+      backupPath,
+      Date.now(),
+    ).catch((error: Error) => error.message);
+
+    vi.restoreAllMocks();
+    expect(outcome).toBe(RESTORE_MESSAGES.notWhole);
+    const intact = new DatabaseHandle(databasePath);
+    expect(
+      intact.database
+        .select()
+        .from(hosts)
+        .all()
+        .map((host) => host.label),
+    ).toEqual(["After-backup"]);
+    intact.close();
+    controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+  });
+
+  describe("who may act as each host, on a command-line restore", () => {
+    // The fleet with its backup made, then the control plane stopped, as the command runs.
+    const stoppedAfterBackup = async (sinceBackup: (hostId: string) => Promise<unknown>) => {
+      const { host } = await seedFleet();
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      await sinceBackup(host.id);
+      const databasePath = controlPlane.services.databaseHandle.path;
+      await controlPlane.app.close();
+      controlPlane.services.databaseHandle.close();
+      return {
+        hostId: host.id,
+        databasePath,
+        backupPath: join(controlPlane.services.backupService.backupsDirectory, backup.fileName),
+      };
+    };
+    const restoreFromCommandLine = (databasePath: string, backupPath: string) =>
+      restoreOffline(
+        (handle) => new AuditLog(handle, () => undefined),
+        { databasePath, temporaryDirectory: join(dirname(databasePath), "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
+        backupPath,
+        Date.now(),
+      );
+    const statusAfter = (databasePath: string, hostId: string) => {
+      const restored = new DatabaseHandle(databasePath);
+      try {
+        return restored.database.select().from(hosts).where(eq(hosts.id, hostId)).get()!.status;
+      } finally {
+        restored.close();
+      }
+    };
+
+    it("keeps out a runner revoked since the backup", async () => {
+      const { hostId, databasePath, backupPath } = await stoppedAfterBackup((id) =>
+        admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: id })),
+      );
+
+      await restoreFromCommandLine(databasePath, backupPath);
+
+      expect(statusAfter(databasePath, hostId)).toBe("revoked");
+      controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+    });
+
+    it("says so when the database it replaces cannot say who may act as each host now", async () => {
+      const { hostId, databasePath, backupPath } = await stoppedAfterBackup(async () => undefined);
+      writeFileSync(databasePath, "not a database any more");
+      const printed = vi.spyOn(console, "log").mockImplementation(() => undefined);
+      let said = "";
+      try {
+        await restoreFromCommandLine(databasePath, backupPath);
+        said = printed.mock.calls.flat().join("\n");
+      } finally {
+        vi.restoreAllMocks();
+      }
+
+      expect(said).toContain(RESTORE_MESSAGES.credentialsNotKept);
+      expect(statusAfter(databasePath, hostId)).toBe("active");
+      controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+    });
+  });
+
   it("seals the sign-in codes an older backup brings back in plain text", async () => {
     const crafted = sqliteBytes((sqlite) => {
       sqlite.exec(identityMigration.sql);
@@ -667,7 +860,6 @@ describe("restore", () => {
     controlPlane.services.databaseHandle.close();
 
     await restoreOffline(
-      () => new DatabaseHandle(databasePath),
       (handle) => new AuditLog(handle, () => undefined),
       { databasePath, temporaryDirectory: join(databasePath, "..", "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
       olderBackup,
@@ -692,7 +884,6 @@ describe("restore", () => {
     const stdout: string[] = [];
     const now = Date.now();
     const result = await restoreOffline(
-      () => new DatabaseHandle(databasePath),
       (handle) => new AuditLog(handle, (line) => stdout.push(line)),
       { databasePath, temporaryDirectory: join(databasePath, "..", "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
       backupPath,
@@ -754,8 +945,7 @@ describe("restore", () => {
 
       const now = Date.now();
       const result = await restoreOffline(
-        () => (restored = new DatabaseHandle(databasePath)),
-        (handle) => new AuditLog(handle, () => undefined),
+        (handle) => new AuditLog((restored = handle), () => undefined),
         { databasePath, temporaryDirectory: join(folder, "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
         backupPath,
         now,

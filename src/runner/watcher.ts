@@ -35,6 +35,7 @@ import {
 } from "./incident-report.js";
 import { neighboursOf } from "./neighbours.js";
 import type { RemedyGuard } from "./remedy-guard.js";
+import { dependenciesIn } from "./topology.js";
 import type { ContainerSnapshot, IncidentNotice, IncidentSubmission, Outcome } from "../shared/protocol.js";
 import type { IncidentReport } from "../shared/report.js";
 
@@ -54,6 +55,24 @@ export interface WatcherDependencies {
   settings: { protectedContainers: ReadonlySet<string> };
   settleMilliseconds: number;
   clock?: () => number;
+}
+
+/** What a failed container depends on among its compose project's, as their files and Docker say. */
+async function dependenciesOf(
+  docker: Pick<DockerClient, "inspect">,
+  container: ContainerDetails,
+  members: ReadonlySet<string>,
+): Promise<string[]> {
+  const name = containerNameOf(container);
+  const others = await Promise.all(
+    [...members]
+      .filter((member) => member !== name)
+      .map(async (member) => ({ name: member, details: await docker.inspect(member) })),
+  );
+  const inspected = others.flatMap(({ name: member, details }) =>
+    details === null ? [] : [{ name: member, details }],
+  );
+  return dependenciesIn([{ name, details: container }, ...inspected], name);
 }
 
 // A container found broken, and the report its failure is decided by.
@@ -266,6 +285,8 @@ export class Watcher {
     const { logs, logsProblem } = await this.logsOf(name, container);
     // Its neighbours are evidence, not a condition: without them the incident goes on as before.
     const neighbours = await neighboursOf(docker, container).catch(() => []);
+    // Without them, no dependency of its may be restarted for it: it may still be restarted itself, or escalated.
+    const dependencies = await dependenciesOf(docker, container, projectContainers).catch(() => []);
     const otherEnvironment = await docker.allEnvironmentEntries();
     const report = buildIncidentReport(
       container,
@@ -277,6 +298,7 @@ export class Watcher {
       projectContainers,
       neighbours,
       logsProblem,
+      dependencies,
     );
     return { container, report };
   }
