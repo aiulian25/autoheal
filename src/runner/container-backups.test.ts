@@ -3,6 +3,7 @@ import {
   COMPOSE_DEPENDS_ON_LABEL,
   COMPOSE_PROJECT_LABEL,
   COMPOSE_SERVICE_LABEL,
+  HTTP_STATUS,
   JOB_ACTION,
   RUNNER_MESSAGES,
 } from "../shared/constants.js";
@@ -52,11 +53,18 @@ function setup(
     free?: number;
     answers?: Record<string, Handler>;
     dryRun?: boolean;
-    // Containers Docker refuses each of these for.
-    faults?: { stop?: readonly string[]; start?: readonly string[]; policyBack?: readonly string[] };
+    // Containers Docker refuses each of these for, and backup folders it will not make, as a NAS's own build does not.
+    faults?: {
+      stop?: readonly string[];
+      start?: readonly string[];
+      policyBack?: readonly string[];
+      missingFolders?: readonly string[];
+    };
   } = {},
 ) {
   const events: string[] = [];
+  // Each helper given a folder that is not there, and which folder.
+  const withoutFolder = new Map<string, string>();
   // Everything the helper was asked: the command, its arguments, and what it was given on stdin.
   const asked: { what: string; args: readonly string[]; input: unknown }[] = [];
   const helperMounts: unknown[] = [];
@@ -118,11 +126,17 @@ function setup(
   const docker = {
     containerSummaries: async () => Object.keys(fleet).map((name) => ({ Id: name, Labels: {} })),
     inspect: async (name: string) => (name in fleet ? details(name) : null),
-    create: async (_name: string, specification: { HostConfig: { Mounts: unknown[] } }) => {
+    create: async (name: string, specification: { HostConfig: { Mounts: unknown[]; Binds: string[] } }) => {
       helperMounts.push(...specification.HostConfig.Mounts);
+      const missing = specification.HostConfig.Binds.map((bind) => bind.split(":")[0]!).find((folder) =>
+        faults.missingFolders?.includes(folder),
+      );
+      if (missing !== undefined) withoutFolder.set(name, missing);
       return "helper";
     },
     start: async (name: string) => {
+      const missing = withoutFolder.get(name);
+      if (missing !== undefined) throw new Error(notThere(missing));
       if (name.startsWith(CONTAINER_BACKUP.containerPrefix)) return;
       if (faults.start?.includes(name)) throw new Error(`cannot start ${name}`);
       events.push(`start ${name}`);
@@ -222,6 +236,12 @@ const restore = (context: ReturnType<typeof setup>, over?: Partial<BackupJobDeta
 
 const FOLDER = { type: "bind" as const, source: "/srv/app", target: "/config" };
 const APP: FakeContainer = { mounts: [FOLDER] };
+// What a NAS's own build of Docker answers for a folder that is not there, where stock Docker makes it.
+const notThere = (folder: string) =>
+  RUNNER_MESSAGES.dockerError(
+    HTTP_STATUS.internalServerError,
+    JSON.stringify({ message: `Bind mount failed: '${folder}' does not exist` }),
+  );
 const failing = (message: string) => () => {
   throw new Error(message);
 };
@@ -492,6 +512,41 @@ describe("backing up", () => {
     const order = (event: string) => context.events.indexOf(event);
     expect(order("stop web")).toBeLessThan(order("stop cache"));
     expect(order("start cache")).toBeLessThan(order("start web"));
+  });
+});
+
+describe("a backup folder Docker will not make", () => {
+  const SECOND_COPY = "/mnt/storage/backups";
+  const stops = (context: ReturnType<typeof setup>) => context.events.filter((event) => event.startsWith("stop"));
+
+  it("says which folder is missing and what to do, when asked and when run, and stops nothing", async () => {
+    const { directory, target } = job();
+    const context = setup({ app: APP }, { faults: { missingFolders: [directory] } });
+    const refusal = BACKUP_TEXT.folderMissing(directory);
+    expect(await context.backups.answer({ id: "1", kind: "preview", target, directory, hostId: HOST })).toEqual({
+      refusal,
+    });
+    expect(await backUp(context)).toEqual({ succeeded: false, outcome: refusal });
+    expect(await restore(context)).toEqual({ succeeded: false, outcome: refusal });
+    expect(context.events).toEqual([]);
+  });
+
+  it("names the second copy's folder when that is the one missing", async () => {
+    const context = setup({ app: APP }, { faults: { missingFolders: [SECOND_COPY] } });
+    expect(await backUp(context, { copyDirectory: SECOND_COPY })).toEqual({
+      succeeded: false,
+      outcome: BACKUP_TEXT.folderMissing(SECOND_COPY),
+    });
+    expect(stops(context)).toEqual([]);
+  });
+
+  it("leaves a refusal over any other folder as Docker gave it", async () => {
+    const context = setup({ app: APP });
+    const said = notThere(`${job().directory}-old`);
+    context.docker.create = async () => {
+      throw new Error(said);
+    };
+    expect((await backUp(context)).outcome).toBe(BACKUP_TEXT.restoreRefused(said));
   });
 });
 

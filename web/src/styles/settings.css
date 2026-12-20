@@ -333,6 +333,16 @@ label.security-fixes {
   margin-top: 26.5px;
 }
 
+/* A routing rule's ticks are one line each, so none of the room a choice keeps for a note under its words. Its parts
+   stand further apart than the ticks within one of them. */
+.routing-rules label.choice-option {
+  min-height: 0;
+}
+
+.routing-rules .section {
+  gap: var(--space-5);
+}
+
 .settings-row {
   flex-direction: row;
   flex-wrap: wrap;
@@ -479,4 +489,16 @@ label.security-fixes {
 
 .system-grid dd.mono {
   font-size: var(--text-body);
+}
+
+/* A host that keeps its backups elsewhere: its tick, and under its name the two folders once it is ticked. */
+.backup-host,
+.backup-host-folders {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.backup-host-folders {
+  padding-left: var(--space-6);
 }

@@ -206,7 +206,7 @@ export function NotificationRoutingEditor() {
     <SettingsFold title={routing.title} state={countState(current.data?.rules, routing.count)}>
       <p className="small muted">{routing.explanation}</p>
       {!current.data && !current.error && <Loading />}
-      <fieldset disabled={save.isPending}>
+      <fieldset className="routing-rules" disabled={save.isPending}>
         <legend>{routing.rules}</legend>
         {rules.map((rule, index) => (
           <section className="section" key={rule.id}>

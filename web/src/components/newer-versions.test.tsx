@@ -9,6 +9,7 @@ import {
   type JobView,
   type SessionView,
 } from "../../../src/shared/api.js";
+import type { UpdatePhase } from "../../../src/shared/constants.js";
 import { SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { NewerVersions } from "./newer-versions.js";
 
@@ -52,9 +53,26 @@ const DATABASE = pinned("mealie-db", "postgres:16", "18", {
 });
 const LOOSE = pinned("tool", "example/tool:1.0", "1.1", { composeProject: null });
 
-// The tag change Ollama asks of immich-server's runner, as the host's jobs list it.
-const tagChange = (id: string, status: JobView["status"]) =>
-  ({ id, action: "change_tag", status, hostId: "h1", containerName: "immich-server" }) as JobView;
+// The tag change Ollama asks of immich-server's runner, as the host's jobs list it, at the step its runner reports.
+const tagChange = (id: string, status: JobView["status"], phase: UpdatePhase | null = null) =>
+  ({
+    id,
+    action: "change_tag",
+    status,
+    hostId: "h1",
+    containerName: "immich-server",
+    progress: phase === null ? null : { phase, layers: [], downloaded: 0, total: null, bytesPerSecond: null, log: [] },
+  }) as JobView;
+
+// A version's move, looked up afresh each time as its line is drawn again: the step it says, and how far its bar is.
+const moveOf = async (name: string) => {
+  const label = { name: TEXT.containerImages.tagChangeOf(name) };
+  await screen.findByRole("group", label);
+  return {
+    words: () => within(screen.getByRole("group", label)).getByRole("status").textContent,
+    filled: () => screen.getByRole("group", label).querySelector(".bar-fill")?.getAttribute("width"),
+  };
+};
 
 function serve(answers: { jobs: JobView[] } = { jobs: [] }) {
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -148,6 +166,48 @@ describe("newer versions on a host's page", () => {
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
     const again = await screen.findByRole("button", { name: "Hand the new version of immich-server to Ollama" });
     expect((again as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each([
+    ["before its runner reports a step", null, TEXT.containerImages.aboutToStart, "10%"],
+    ["stopping it", "stopping", TEXT.updateStream.phases.stopping, "30%"],
+    ["keeping its data aside", "keeping_data", TEXT.updateStream.phases.keeping_data, "50%"],
+    ["recreating it", "recreating", TEXT.updateStream.phases.recreating, "70%"],
+    ["checking it holds", "checking", TEXT.updateStream.phases.checking, "90%"],
+    ["putting the old one back", "undoing", TEXT.updateStream.phases.undoing, "100%"],
+  ] as const)(
+    "shows a move %s at its place on the bar, and no line for the others",
+    async (_step, phase, words, filled) => {
+      serve({ jobs: [tagChange("j1", "delivered", phase)] });
+      show([APP, OTHER]);
+      const move = await moveOf("immich-server");
+      expect(move.words()).toBe(words);
+      expect(move.filled()).toBe(filled);
+      expect(screen.queryByRole("group", { name: TEXT.containerImages.tagChangeOf("paperless") })).toBeNull();
+    },
+  );
+
+  it("says a version handed from here is about to start before its tag change is asked for", async () => {
+    serve();
+    show([APP]);
+    fireEvent.click(screen.getByRole("button", { name: "Hand the new version of immich-server to Ollama" }));
+    expect((await moveOf("immich-server")).words()).toBe(TEXT.containerImages.aboutToStart);
+  });
+
+  it.each([
+    ["moved, still with Ollama until the next report", "succeeded", TEXT.updateStream.finished.change_tag, true],
+    ["not moved, offered again", "failed", TEXT.updateStream.didNotFinish, false],
+  ] as const)("says how a move that ended went: %s", async (_how, status, words, withOllama) => {
+    const answers = { jobs: [tagChange("j1", "delivered", "checking")] };
+    serve(answers);
+    const queryClient = show([APP]);
+    const move = await moveOf("immich-server");
+    answers.jobs = [tagChange("j1", status)];
+    await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    await waitFor(() => expect(move.words()).toBe(words));
+    expect(move.filled()).toBe("100%");
+    const offered = screen.queryByRole("button", { name: "Hand the new version of immich-server to Ollama" });
+    expect(offered === null).toBe(withOllama);
   });
 
   it("never offers a database's new major version, nor one its files do not hold, and says why", () => {

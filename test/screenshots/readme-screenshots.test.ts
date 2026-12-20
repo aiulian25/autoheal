@@ -252,7 +252,9 @@ it.runIf(process.env.README_SCREENSHOTS === "1")(
     await plane.services.jarvis.tick();
     // The house says or shows each one, and writes that it did.
     for (const { id } of said.filter(({ kind }) => kind !== "test")) line(`autoheal heard ${id} <time>`);
+    // Reported again just now, as live runners always have: a waiting restart counts only while its host is seen.
     plane.clock.now = Date.now();
+    await report();
 
     const browser = await chromium.launch();
     // Tall enough for the whole card without scrolling, so nothing floats over it.

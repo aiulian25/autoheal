@@ -10,18 +10,26 @@ import {
   type IgnoredVersionChange,
   type JobView,
 } from "../../../src/shared/api.js";
-import { IGNORE_EVERY_VERSION, JOB_ACTION, JOB_STATUS } from "../../../src/shared/constants.js";
+import {
+  IGNORE_EVERY_VERSION,
+  JOB_ACTION,
+  JOB_STATUS,
+  UPDATE_PHASE,
+  type UpdatePhase,
+} from "../../../src/shared/constants.js";
 import { imageTag } from "../../../src/shared/image-reference.js";
 import { handedCount, isDatabaseMajor, tagHandable, tagItem, useHandOver } from "../agent-dispatch.js";
 import { api } from "../api-client.js";
 import { NEWER_VERSIONS_SHOWN, TEXT } from "../constants.js";
+import { useFinishedJobs, type LineJob } from "../container-motion.js";
 import { hostJobsQuery } from "../queries.js";
-import { ErrorNotice } from "./common.js";
+import { Bar, ErrorNotice } from "./common.js";
 import { isWaiting } from "./container-actions.js";
 import { Icon } from "./icons.js";
 import { ReleaseNotesLink } from "./release-notes-link.js";
 
 const text = TEXT.containerImages;
+const STREAM_TEXT = TEXT.updateStream;
 
 /** What a person ignores of the host's newer versions; once saved, the lists follow. */
 export function useIgnoreVersions(hostId: string) {
@@ -113,16 +121,95 @@ type Handed = ReadonlyMap<string, ReadonlySet<string>>;
 const tagChangesOf = (jobs: readonly JobView[], container: ContainerView) =>
   jobs.filter((job) => job.action === JOB_ACTION.changeTag && job.containerName === container.name);
 
+const TONE = { moving: "violet", moved: "good", notMoved: "warning" } as const;
+type Tone = (typeof TONE)[keyof typeof TONE];
+const WORDS_CLASS: Record<Tone, string> = {
+  [TONE.moving]: "muted",
+  [TONE.moved]: "text-good",
+  [TONE.notMoved]: "text-warning",
+};
+// Where each step its host reports sits along the bar. Compose pulls and starts the new version as it recreates.
+const TAG_CHANGE_STEP: Partial<Record<UpdatePhase, number>> = {
+  [UPDATE_PHASE.stopping]: 1,
+  [UPDATE_PHASE.keepingData]: 2,
+  [UPDATE_PHASE.pulling]: 3,
+  [UPDATE_PHASE.recreating]: 3,
+  [UPDATE_PHASE.starting]: 3,
+  [UPDATE_PHASE.checking]: 4,
+  [UPDATE_PHASE.finishing]: 4,
+};
+// The bar's steps, the first being every moment before its host reports one. Each fills the bar to its middle.
+const TAG_CHANGE_STEPS = 5;
+const FIRST_STEP = 0;
+const MIDDLE_OF_STEP = 0.5;
+const WHOLE = 1;
+
+// A handed version's line: how far along its bar, in which colour, and the step in words.
+interface TagChangeLine {
+  fraction: number;
+  tone: Tone;
+  words: string;
+}
+
+// Whether a newer version is with Ollama now, and its line while there is one to show.
+interface TagChange {
+  withOllama: boolean;
+  line: TagChangeLine | null;
+}
+
+const lineAt = (step: number, words: string): TagChangeLine => ({
+  fraction: (step + MIDDLE_OF_STEP) / TAG_CHANGE_STEPS,
+  tone: TONE.moving,
+  words,
+});
+const ABOUT_TO_START = lineAt(FIRST_STEP, text.aboutToStart);
+const MOVED: TagChangeLine = { fraction: WHOLE, tone: TONE.moved, words: STREAM_TEXT.finished[JOB_ACTION.changeTag] };
+const NOT_MOVED: TagChangeLine = { fraction: WHOLE, tone: TONE.notMoved, words: STREAM_TEXT.didNotFinish };
+const NOT_WITH_OLLAMA: TagChange = { withOllama: false, line: null };
+
+// Its job's step as its host reports it, about to start before the first, and putting the old one back in amber.
+function movingLine({ progress }: JobView): TagChangeLine {
+  const phase = progress?.phase ?? null;
+  if (phase === null) return ABOUT_TO_START;
+  if (phase === UPDATE_PHASE.undoing) return { ...NOT_MOVED, words: STREAM_TEXT.phases.undoing };
+  return lineAt(TAG_CHANGE_STEP[phase] ?? FIRST_STEP, STREAM_TEXT.phases[phase]);
+}
+
 /**
- * Whether a newer version is with Ollama now: its tag change on its way, or handed from here and not given back since.
- * One whose change went well leaves the list with the next report; one Ollama gave back is offered again.
+ * Whether a newer version is with Ollama now, and how far its move is: its tag change on its way, at the step its host
+ * reports; handed from here and about to start; or moved, until the next report takes the row away. A change that
+ * ended while this page watched says how it went for a moment, and one Ollama gave back is offered again.
  */
-function withOllama(container: ContainerView, jobs: readonly JobView[], handed: Handed): boolean {
+function tagChangeOf(
+  container: ContainerView,
+  jobs: readonly JobView[],
+  handed: Handed,
+  ended: LineJob | undefined,
+): TagChange {
   const changes = tagChangesOf(jobs, container);
-  if (changes.some(isWaiting)) return true;
+  const moving = changes.find(isWaiting);
+  if (moving !== undefined) return { withOllama: true, line: movingLine(moving) };
+  if (ended !== undefined) {
+    const moved = ended.status === JOB_STATUS.succeeded;
+    return { withOllama: moved, line: moved ? MOVED : NOT_MOVED };
+  }
   const before = handed.get(tagItem(container));
-  if (before === undefined) return false;
-  return !changes.some((job) => !before.has(job.id) && job.status !== JOB_STATUS.succeeded);
+  if (before === undefined) return NOT_WITH_OLLAMA;
+  const since = changes.filter((job) => !before.has(job.id));
+  if (since.some((job) => job.status !== JOB_STATUS.succeeded)) return NOT_WITH_OLLAMA;
+  return { withOllama: true, line: since.length === 0 ? ABOUT_TO_START : MOVED };
+}
+
+/** A handed version's move as its host reports it: the bar a step at a time, and the step in words. */
+function TagChangeProgress({ name, line }: { name: string; line: TagChangeLine }) {
+  return (
+    <span className="tag-change" role="group" aria-label={text.tagChangeOf(name)}>
+      <Bar fraction={line.fraction} tone={line.tone} />
+      <span className={`small ${WORDS_CLASS[line.tone]}`} role="status">
+        {line.words}
+      </span>
+    </span>
+  );
 }
 
 // One container ignores a version that is out now, or every new one.
@@ -137,7 +224,9 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
   const [open, setOpen] = useState(false);
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [handed, setHanded] = useState<Handed>(new Map());
-  const jobs = useQuery(hostJobsQuery(host.id)).data ?? [];
+  const jobsQuery = useQuery(hostJobsQuery(host.id));
+  const jobs = jobsQuery.data ?? [];
+  const finished = useFinishedJobs(jobsQuery.data);
   const handOver = useHandOver();
   const ignore = useIgnoreVersions(host.id);
   const newer = containers.filter(hasNewerVersion);
@@ -146,8 +235,10 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
   const busy = handOver.isPending || ignore.isPending;
   const shown = open ? newer : newer.slice(0, NEWER_VERSIONS_SHOWN);
   const hidden = newer.length - NEWER_VERSIONS_SHOWN;
-  const isWithOllama = (container: ContainerView) => withOllama(container, jobs, handed);
-  const handable = (container: ContainerView) => tagHandable(host, container) && !isWithOllama(container);
+  const endedFor = (container: ContainerView) =>
+    [...finished.values()].find((job) => job.action === JOB_ACTION.changeTag && job.containerName === container.name);
+  const changeOf = (container: ContainerView) => tagChangeOf(container, jobs, handed, endedFor(container));
+  const handable = (container: ContainerView) => tagHandable(host, container) && !changeOf(container).withOllama;
   const tickedRows = newer.filter((container) => ticked.has(container.name));
   const tickedHandable = tickedRows.filter(handable);
   const clear = () => setTicked(new Set());
@@ -208,7 +299,7 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
         <ul className="update-rows">
           {shown.map((container) => {
             const why = whyNotHandable(container);
-            const handedOver = isWithOllama(container);
+            const change = changeOf(container);
             return (
               <li key={container.name} className="update-row newer-row">
                 <input
@@ -225,14 +316,15 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
                     <ReleaseNotesLink container={container} version={container.update.newerTag!} />
                     {why !== null && <span className="faint"> · {why}</span>}
                   </span>
+                  {change.line !== null && <TagChangeProgress name={container.name} line={change.line} />}
                 </span>
                 <button
                   type="button"
-                  aria-label={handedOver ? text.withOllamaOf(container.name) : text.handOne(container.name)}
+                  aria-label={change.withOllama ? text.withOllamaOf(container.name) : text.handOne(container.name)}
                   disabled={!handable(container) || busy}
                   onClick={() => hand([container])}
                 >
-                  {handedOver ? text.withOllama : text.handTo}
+                  {change.withOllama ? text.withOllama : text.handTo}
                 </button>
                 <IgnoreMenu
                   container={container}

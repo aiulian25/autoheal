@@ -93,6 +93,11 @@
   margin-bottom: var(--space-2);
 }
 
+/* Each tick is one line, so none of the room a choice keeps for a note under its words. */
+.jarvis-asking label.choice-option {
+  min-height: 0;
+}
+
 .jarvis-own {
   margin-top: var(--space-3);
 }

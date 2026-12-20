@@ -84,15 +84,23 @@ const backupFolder = z
   .regex(/^\/[^\0\r\n]*$/)
   .refine((path) => !path.split("/").includes("..") && !isHostFolder(path));
 
-export const backupSettingsSchema = z.object({
+export const backupFoldersSchema = z.object({
   directory: backupFolder,
   // A second copy, such as a mounted NAS; none when null.
   copyDirectory: backupFolder.nullable(),
+});
+export type BackupFolders = z.infer<typeof backupFoldersSchema>;
+
+export const backupSettingsSchema = backupFoldersSchema.extend({
+  // A host whose disks are laid out differently, such as a NAS that keeps its data on a volume, names both of its
+  // folders here. Every other host uses the two above.
+  hosts: z.record(z.uuid(), backupFoldersSchema).default({}),
 });
 export type BackupSettings = z.infer<typeof backupSettingsSchema>;
 export const BACKUP_SETTINGS_DEFAULT: BackupSettings = {
   directory: CONTAINER_BACKUP.defaultDirectory,
   copyDirectory: null,
+  hosts: {},
 };
 
 /** A container, or a Compose project as one. */
@@ -267,6 +275,8 @@ export const BACKUP_TEXT = {
   nothing: "This has no data of its own to save.",
   noRoom: (needed: string, free: string) => `It needs about ${needed}, and only ${free} is free where backups go.`,
   gone: "That backup is no longer there.",
+  folderMissing: (folder: string) =>
+    `The folder ${folder} is not on this host, and its Docker does not make a missing folder. Make it there, or give this host another folder in Settings > Backups. On a NAS, use one on a data volume.`,
   notHeld: (name: string) =>
     `This would also touch ${name}, which is not part of what was asked for, so nothing was touched. Restore ${name} by itself, or take a new backup.`,
   notSealed:

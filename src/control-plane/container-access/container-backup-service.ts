@@ -10,6 +10,7 @@ import {
   backupJobSchema,
   backupSettingsSchema,
   type BackupAnswer,
+  type BackupFolders,
   type BackupJobDetails,
   type BackupRequest,
   type BackupSettings,
@@ -75,9 +76,15 @@ export class ContainerBackupService {
     );
   }
 
+  /** Where one host's backups go: its own folders where it has them, otherwise the ones every host uses. */
+  private foldersOf(hostId: string): BackupFolders {
+    const { hosts, ...shared } = this.settings();
+    return hosts[hostId] ?? shared;
+  }
+
   ask(actor: Actor, hostId: string, kind: BackupRequest["kind"], target: BackupTarget) {
     this.access.requireHostAdmin(hostId, actor.userId);
-    const { directory } = this.settings();
+    const { directory } = this.foldersOf(hostId);
     return this.relay.ask(hostId, { id: randomUUID(), kind, target, directory, hostId });
   }
 
@@ -95,7 +102,7 @@ export class ContainerBackupService {
     { include = [], restoreId = null }: { include?: readonly string[]; restoreId?: string | null },
   ) {
     this.access.requireHostAdmin(hostId, actor.userId);
-    const { directory, copyDirectory } = this.settings();
+    const { directory, copyDirectory } = this.foldersOf(hostId);
     const backup: BackupJobDetails = {
       target,
       directory,

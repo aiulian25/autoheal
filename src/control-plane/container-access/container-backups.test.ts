@@ -206,9 +206,70 @@ describe("container backups", () => {
   it("takes its folder from the settings", async () => {
     const settings = { directory: "/srv/backups", copyDirectory: "/mnt/storage/backups" };
     expect((await admin.put(API_ROUTES.containerBackupSettings, settings)).statusCode).toBe(204);
-    expect((await admin.get(API_ROUTES.containerBackupSettings)).json()).toEqual(settings);
+    expect((await admin.get(API_ROUTES.containerBackupSettings)).json()).toEqual({ ...settings, hosts: {} });
     await start();
     const [item] = await delivered();
     expect((item as unknown as { backup: { directory: string } }).backup.directory).toBe("/srv/backups");
+  });
+
+  describe("a host with folders of its own", () => {
+    const SHARED = { directory: "/srv/backups", copyDirectory: "/mnt/storage/backups" };
+    const OWN = { directory: "/volume1/backups/autoheal", copyDirectory: null };
+    let nasId: string;
+    let nasToken: string;
+    const nasRunner = (method: "GET" | "POST", url: string, payload?: object) =>
+      controlPlane.runnerApp.inject({ method, url, payload, headers: { authorization: `Bearer ${nasToken}` } });
+    const foldersIn = ([item]: WorkResponse["jobs"]) => {
+      const { directory, copyDirectory } = backupJobSchema.parse((item as unknown as { backup: unknown }).backup);
+      return { directory, copyDirectory };
+    };
+
+    beforeEach(async () => {
+      const nas = (await admin.post(API_ROUTES.hosts, { label: "DS224" })).json<EnrolledHostView>();
+      nasId = nas.host.id;
+      nasToken = runnerTokenOf(nas);
+      await nasRunner(
+        "POST",
+        RUNNER_ROUTES.heartbeat,
+        heartbeatWith({ containers: [containerSnapshot({ name: "app" })], dryRun: false }),
+      );
+      const settings = { ...SHARED, hosts: { [nasId]: OWN } };
+      expect((await admin.put(API_ROUTES.containerBackupSettings, settings)).statusCode).toBe(204);
+      expect((await admin.get(API_ROUTES.containerBackupSettings)).json()).toEqual(settings);
+    });
+
+    it("backs it up there, second copy and all, and every other host where they all go", async () => {
+      await start();
+      await admin.post(apiPath(API_ROUTES.hostBackupStart, { hostId: nasId }), { target: TARGET });
+      expect(foldersIn(await delivered())).toEqual(SHARED);
+      expect(foldersIn((await nasRunner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs)).toEqual(OWN);
+    });
+
+    it("asks its runner about that folder too", async () => {
+      const asking = admin.post(apiPath(API_ROUTES.hostBackupAsk, { hostId: nasId }), {
+        kind: BACKUP_ASK.preview,
+        target: TARGET,
+      });
+      const [request] =
+        (await nasRunner("GET", RUNNER_ROUTES.containerAccess)).json<ContainerAccessWork>().backups ?? [];
+      expect(request?.directory).toBe(OWN.directory);
+      await nasRunner("POST", apiPath(RUNNER_ROUTES.backupAnswer, { requestId: request!.id }), {
+        refusal: "not today",
+      });
+      await asking;
+    });
+
+    it.each([
+      ["a system folder", () => ({ [nasId]: { directory: "/etc", copyDirectory: null } })],
+      ["a second copy without a folder", () => ({ [nasId]: { copyDirectory: "/volume1/copies" } })],
+      ["something that is no host", () => ({ "not-a-host": OWN })],
+    ])("refuses %s as a host's own, and keeps what was there", async (_what, hosts) => {
+      const answer = await admin.put(API_ROUTES.containerBackupSettings, { ...SHARED, hosts: hosts() });
+      expect(answer.statusCode).toBe(400);
+      expect((await admin.get(API_ROUTES.containerBackupSettings)).json()).toEqual({
+        ...SHARED,
+        hosts: { [nasId]: OWN },
+      });
+    });
   });
 });

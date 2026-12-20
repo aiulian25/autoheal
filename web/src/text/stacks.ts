@@ -74,7 +74,15 @@ export const STACKS_TEXT = {
       copyHint: "A folder already mounted on each host, such as a NAS. Leave empty for none.",
       secondCopy: (folder: string) => `second copy in ${folder}`,
       noSecondCopy: "no second copy",
-      badFolder: "That needs to be a full path, and not one of the host's own folders such as /etc.",
+      hosts: "Hosts that keep them elsewhere",
+      hostsNote:
+        "For a host whose disks are laid out differently, such as a NAS that keeps its data on a volume. Tick it and say where its backups go instead.",
+      hostDirectory: "Folder on this host",
+      hostCopyHint: "A folder already mounted on this host. Leave empty for none: it does not use the one above.",
+      hostDirectoryOf: (host: string) => `Folder on ${host}`,
+      hostCopyOf: (host: string) => `Second copy on ${host}`,
+      elsewhere: (count: number) => (count === 1 ? "1 host elsewhere" : `${count} hosts elsewhere`),
+      badFolder: "Each folder needs to be a full path, and not one of a host's own folders such as /etc.",
       save: "Save",
       saved: "Saved",
     },
@@ -432,6 +440,9 @@ export const STACKS_TEXT = {
     // Once handed: greyed, until its tag change has gone well and the row leaves, or Ollama gives it back.
     withOllama: "Handed to Ollama",
     withOllamaOf: (name: string) => `The new version of ${name} is with Ollama`,
+    // Its line while it moves: the step its host reports, and before the first, this.
+    tagChangeOf: (name: string) => `How the move of ${name} to its new version goes`,
+    aboutToStart: "about to start",
     handTicked: (count: number) => `Hand ${count} to Ollama`,
     handed: (count: number) => `Handed ${count} to Ollama.`,
     tickOne: (name: string) => `Tick the new version of ${name}`,

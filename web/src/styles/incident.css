@@ -398,3 +398,13 @@ button.warm {
 .runbook-name {
   margin-top: 3.5px;
 }
+
+/* What goes in the diagnostics: one line per tick, so none of the room a choice keeps for a note under its words,
+   standing a little apart from the button under them. */
+.diagnostics-preview label.choice-option {
+  min-height: 0;
+}
+
+.diagnostics-preview fieldset {
+  margin-bottom: var(--space-3);
+}

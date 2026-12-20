@@ -53,6 +53,8 @@ const HELPER_HEAP = "--max-old-space-size=96";
 const DATA_ROOT = "/backup-data";
 const BACKUPS_ROOT = "/backups";
 const COPY_ROOT = "/backup-copy";
+// How Docker says a folder it was given is not there, with the folder in quotes before it.
+const FOLDER_NOT_THERE = "does not exist";
 const HEALTHY = "healthy";
 const UNHEALTHY = "unhealthy";
 const EXITED = "exited";
@@ -307,7 +309,8 @@ export class ContainerBackups {
     const { docker, helperImage } = this.dependencies;
     return helperImage().then(async (image) => {
       const helper = `${CONTAINER_BACKUP.containerPrefix}${randomUUID()}`;
-      await docker.create(helper, {
+      const folders = [directory, ...(copyDirectory === null ? [] : [copyDirectory])];
+      const specification = {
         Image: image,
         Cmd: [COMMAND_BACKUP_COPY, COPY_COMMAND.wait],
         User: HOST_HELPER.user,
@@ -332,14 +335,28 @@ export class ContainerBackups {
           Memory: CONTAINER_BACKUP.memoryBytes,
           PidsLimit: HOST_HELPER.pidsLimit,
         },
-      });
+      };
       try {
-        await docker.start(helper);
+        await this.startHelper(helper, specification, folders);
         return await work(helper);
       } finally {
         await docker.remove(helper).catch(() => undefined);
       }
     });
+  }
+
+  // Stock Docker makes a missing backup folder. A NAS's own build of it refuses instead, at making the helper or at
+  // starting it, and its raw answer tells a person nothing of what to do.
+  private async startHelper(helper: string, specification: Record<string, unknown>, folders: readonly string[]) {
+    const { docker } = this.dependencies;
+    try {
+      await docker.create(helper, specification);
+      await docker.start(helper);
+    } catch (error) {
+      const said = describeError(error);
+      const missing = folders.find((folder) => said.includes(`'${folder}' ${FOLDER_NOT_THERE}`));
+      throw missing === undefined ? error : new Refused(BACKUP_TEXT.folderMissing(missing));
+    }
   }
 
   private command = (what: string, ...args: string[]) => [NODE, HELPER_HEAP, MAIN, COMMAND_BACKUP_COPY, what, ...args];

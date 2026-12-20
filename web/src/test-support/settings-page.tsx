@@ -13,6 +13,7 @@ import {
   type TrustedProxiesView,
 } from "../../../src/shared/api.js";
 import { MILLISECONDS_PER_DAY } from "../../../src/shared/constants.js";
+import { BACKUP_SETTINGS_DEFAULT } from "../../../src/shared/container-backups.js";
 import { MILLISECONDS_PER_HOUR, PATHS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { SettingsPage } from "../pages/settings-page.js";
 
@@ -126,6 +127,7 @@ export function serve(extra: Record<string, unknown> = {}) {
     [API_ROUTES.hostUpdateSettings]: { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" },
     [`PUT ${API_ROUTES.hostUpdateSettings}`]: { securityInWindow: false, windowStart: "03:00", windowEnd: "05:00" },
     [API_ROUTES.backups]: [],
+    [API_ROUTES.containerBackupSettings]: BACKUP_SETTINGS_DEFAULT,
     [API_ROUTES.dataHousekeeping]: DATA,
     [API_ROUTES.widgetKeys]: [
       { id: "k1", name: "homepage", scope: "widget", hint: "abcd", createdBy: "admin", createdAt: 1, lastUsedAt: null },
