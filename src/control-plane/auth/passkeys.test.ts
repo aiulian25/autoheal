@@ -4,19 +4,28 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
 } from "@simplewebauthn/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
+import {
+  PUBLIC_HOST,
+  PUBLIC_ORIGIN,
+  TRUSTED_PROXY,
+  startTestControlPlane,
+  type TestClient,
+  type TestControlPlane,
+} from "../../../test/support/control-plane.js";
 import { NEW_ADMIN_PASSWORD, currentCode, fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { SoftwarePasskey } from "../../../test/support/software-passkey.js";
 import { API_ROUTES, apiPath, type PasskeyStatusView, type PasskeyView, type SessionView } from "../../shared/api.js";
 import {
   LOCAL_PUBLIC_BASE_URL,
   LOGIN_FAILURE_REASONS,
+  MILLISECONDS_PER_DAY,
   PASSKEY_CEREMONY_LIMIT,
   PASSKEY_CEREMONY_MILLISECONDS,
   TOTP_PERIOD_SECONDS,
 } from "../../shared/constants.js";
-import { auditEvents, passkeys, users } from "../database/schema.js";
+import { auditEvents, loginAttempts, passkeys, users } from "../database/schema.js";
 import { resetOwner } from "./bootstrap.js";
+import { LoginThrottle } from "./login-throttle.js";
 import { PasskeyService } from "./passkey-service.js";
 
 // What a test does the moment the WebAuthn library has checked an answer, before the dashboard acts on it: whatever a
@@ -117,6 +126,27 @@ describe("passkeys", () => {
     expect((await visitor.get(API_ROUTES.account)).statusCode).toBe(200);
     const [listed] = (await visitor.get(API_ROUTES.accountPasskeys)).json<PasskeyView[]>();
     expect(listed!.lastUsedAt).toBe(controlPlane.clock.now);
+  });
+
+  it("makes the place it signs in from the account's own: guesses elsewhere do not slow the password there", async () => {
+    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    await enrol(passkey);
+    const passwordFrom = (address: string, password: string) =>
+      controlPlane.app.inject({
+        method: "POST",
+        url: API_ROUTES.login,
+        remoteAddress: TRUSTED_PROXY,
+        headers: { host: PUBLIC_HOST, origin: PUBLIC_ORIGIN, "x-forwarded-for": address },
+        payload: { username: "admin", password },
+      });
+    // Nothing is known of where the account signed in before.
+    controlPlane.services.databaseHandle.database.delete(loginAttempts).run();
+    expect((await signIn(passkey)).statusCode).toBe(200);
+    controlPlane.clock.now += MILLISECONDS_PER_DAY;
+    for (let index = 0; index < 40; index += 1) await passwordFrom(`198.51.100.${index + 1}`, "not-the-password");
+
+    expect((await passwordFrom("203.0.113.8", NEW_ADMIN_PASSWORD)).statusCode).toBe(429);
+    expect((await controlPlane.client().signIn("admin", NEW_ADMIN_PASSWORD)).statusCode).toBe(200);
   });
 
   it("names one its password manager doesn't name after the browser, and lets you rename and remove it", async () => {
@@ -241,11 +271,12 @@ describe("passkeys", () => {
     const { databaseHandle, auditLog, sessions } = controlPlane.services;
     const session = { user: { id: (await admin.get(API_ROUTES.session)).json<SessionView>().user.id } };
 
-    const moved = new PasskeyService(databaseHandle, auditLog, sessions, "https://autoheal.home.lan");
+    const throttle = new LoginThrottle(databaseHandle);
+    const moved = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://autoheal.home.lan");
     expect(moved.status()).toEqual({ usable: true, offered: false });
     expect(moved.list(session as never)[0]!.otherAddress).toBe("localhost");
 
-    const atAddress = new PasskeyService(databaseHandle, auditLog, sessions, "https://192.168.10.83:8443");
+    const atAddress = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://192.168.10.83:8443");
     expect(atAddress.status()).toEqual({ usable: false, offered: false });
     await expect(atAddress.signInOptions({ ip: "192.0.2.10" })).rejects.toMatchObject({ code: "passkeys_unavailable" });
   });

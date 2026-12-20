@@ -64,9 +64,9 @@ export class AuthService {
   async login(credentials: { username: string; password: string }, context: RequestContext): Promise<LoginResult> {
     const { username, password } = credentials;
     // A throttled request is refused before anything is checked, so it is not audited as an attempt.
-    const retryAfterSeconds = this.throttle.retryAfterSeconds(username, context.ip);
-    if (retryAfterSeconds > 0) {
-      return { kind: "throttled", retryAfterSeconds };
+    const attempt = this.throttle.begin(username, context.ip);
+    if (attempt.kind === "throttled") {
+      return attempt;
     }
     const user = this.databaseHandle.database.select().from(users).where(eq(users.username, username)).get();
     const passwordMatches = await verifyPassword(user?.passwordHash ?? (await this.unknownUserHash()), password);
@@ -74,8 +74,10 @@ export class AuthService {
     const passed = passwordMatches && isActive;
     // With TOTP enrolled the sign-in is only a success once the code is right: a correct password
     // alone must not reset the failure count, or the code could be guessed five times per login.
-    if (!passed || !user.totpEnabled) {
-      this.throttle.record(username, context.ip, passed);
+    if (passed && user.totpEnabled) {
+      attempt.withdraw();
+    } else {
+      attempt.end(passed);
     }
     if (user === undefined || !passwordMatches || !isActive) {
       const reason =
@@ -121,12 +123,12 @@ export class AuthService {
       return { kind: "wrong_password" };
     }
     // Wrong guesses wait as at sign-in, and count with it: a borrowed session must not guess the password fast either.
-    const retryAfterSeconds = this.throttle.retryAfterSeconds(user.username, context.ip);
-    if (retryAfterSeconds > 0) {
-      return { kind: "throttled", retryAfterSeconds };
+    const attempt = this.throttle.begin(user.username, context.ip);
+    if (attempt.kind === "throttled") {
+      return attempt;
     }
     const passwordMatches = await verifyPassword(user.passwordHash, change.currentPassword);
-    this.throttle.record(user.username, context.ip, passwordMatches);
+    attempt.end(passwordMatches);
     if (!passwordMatches) {
       return { kind: "wrong_password" };
     }

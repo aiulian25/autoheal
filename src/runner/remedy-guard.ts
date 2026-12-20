@@ -2,6 +2,7 @@ import {
   HANDLE_COOLDOWN_SECONDS,
   MAX_RESTARTS_PER_WINDOW,
   MILLISECONDS_PER_SECOND,
+  REPORT_LIMITS,
   RESTART_WINDOW_SECONDS,
 } from "../shared/constants.js";
 import type { RecoveryHold, RestartWait } from "../shared/protocol.js";
@@ -26,9 +27,17 @@ export class RemedyGuard {
   private hostHolds = 0;
   externalRecoveryBlocked: (name: string, id?: string) => boolean = () => false;
   maintenanceHeld: (name: string) => boolean = () => false;
+  // Called as someone stops a container or an action lets go of it: the guard itself forgets a stop within minutes, so
+  // it cannot be asked about one later.
+  stopNoted: (name: string) => void = () => undefined;
   private readonly lastKill = new Map<string, number>();
   private readonly lastHandled = new Map<string, number>();
   private readonly restartTimes = new Map<string, number[]>();
+  // The admin's resets already taken, each container's by the moment the control plane stamped it: every answer
+  // repeats a reset for an hour, and it is taken once.
+  private readonly resetsTaken = new Map<string, number>();
+  // When the control plane's resets were last heard, on this guard's clock: one not among them was made since.
+  private resetsHeardAt = -Infinity;
 
   constructor(
     private readonly protectedContainers: ReadonlySet<string>,
@@ -41,6 +50,7 @@ export class RemedyGuard {
       this.lastKill = state.lastKill;
       this.lastHandled = state.lastHandled;
       this.restartTimes = state.restartTimes;
+      this.resetsTaken = state.resetsTaken;
     }
   }
 
@@ -64,6 +74,7 @@ export class RemedyGuard {
   }
 
   noteKill(name: string) {
+    this.stopNoted(name);
     if (name.length === 0 || this.state?.unavailable()) return;
     this.lastKill.set(name, this.clock());
     this.state?.changed();
@@ -104,7 +115,34 @@ export class RemedyGuard {
 
   /** True once per cooldown for a container that is worth looking at. */
   claim(name: string): boolean {
-    const decision = recoveryGuardTransition("claim", this.stateOf(name), {
+    const decision = this.claimDecision(name);
+    if (!decision.allowed) return false;
+    this.lastHandled.set(name, decision.state.lastHandled!);
+    this.state?.changed();
+    return true;
+  }
+
+  /**
+   * The look a claim allowed found nothing to handle, as a container Docker had running again by then: the wait that
+   * claim began is over, so its next failure is looked at as this one was.
+   */
+  unclaim(name: string) {
+    if (!this.lastHandled.delete(name)) return;
+    this.state?.changed();
+  }
+
+  /**
+   * Seconds until the wait after this container was last handled ends, when that wait alone keeps a failure of it
+   * from being looked at now; null when it would be looked at, or is left for another reason, as a stop someone made.
+   */
+  waitLeft(name: string): number | null {
+    const decision = this.claimDecision(name);
+    if (decision.reason !== "cooldown") return null;
+    return decision.state.lastHandled! + HANDLE_COOLDOWN_SECONDS - this.clock();
+  }
+
+  private claimDecision(name: string) {
+    return recoveryGuardTransition("claim", this.stateOf(name), {
       name,
       now: this.clock(),
       safetyBlocked: this.stateBlocked() || this.externalRecoveryBlocked(name),
@@ -112,10 +150,6 @@ export class RemedyGuard {
       held: this.hostHolds > 0 || this.held.has(name),
       maintenance: this.maintenanceHeld(name),
     });
-    if (!decision.allowed) return false;
-    this.lastHandled.set(name, decision.state.lastHandled!);
-    this.state?.changed();
-    return true;
   }
 
   /** Reserve one restart credit; callers must await persisted() before asking Docker to restart. */
@@ -148,7 +182,12 @@ export class RemedyGuard {
     return this.isHeld(name) || (this.lastKill.get(name) ?? -Infinity) > moment;
   }
 
-  /** Restarts used per container in the current window, for the heartbeat. */
+  /** A save that failed is tried again, so that the hold it began can end; nothing to do while saves work. */
+  retryFailedSave() {
+    if (this.state?.unavailable()) this.state.expire();
+  }
+
+  /** Restarts used per container in the current window, for the heartbeat: of as many containers as it takes. */
   restartsUsed(): Record<string, number> {
     this.state?.expire();
     const now = this.clock();
@@ -156,7 +195,7 @@ export class RemedyGuard {
       name,
       this.recentRestarts(name, now).length,
     ]);
-    return Object.fromEntries(used.filter(([, count]) => count > 0));
+    return Object.fromEntries(used.filter(([, count]) => count > 0).slice(0, REPORT_LIMITS.containers));
   }
 
   /** When each container's used-up restarts free again and the wait after its last failure ends, on the wall clock. */
@@ -178,18 +217,28 @@ export class RemedyGuard {
         },
       ]);
     }
-    return Object.fromEntries(waits);
+    // Of as many containers as the heartbeat takes: one that named more would be refused whole.
+    return Object.fromEntries(waits.slice(0, REPORT_LIMITS.containers));
   }
 
   /**
-   * An admin cleared these containers' restarts and the wait on them, at these moments on the wall clock: what came
-   * before no longer counts. The same reset heard again changes nothing. True when something was forgotten.
+   * An admin cleared these containers' restarts and the wait on them, at these moments on the control plane's clock,
+   * which read `answeredAt` as it told of them: what came before no longer counts. That clock alone says how long ago
+   * it was, as this host's may be off from it. Each reset is taken once, however often it is heard: taken with every
+   * answer, one that seemed still to come went on forgetting the restarts made after it. It was made after the answer
+   * before the one that first told of it, which says more where this host slept in between. True when something was
+   * forgotten.
    */
-  resetRestarts(resets: Readonly<Record<string, number>> | undefined, wallNow: number): boolean {
+  resetRestarts(resets: Readonly<Record<string, number>> | undefined, answeredAt: number): boolean {
+    if (resets === undefined) return false;
     const now = this.clock();
+    const heardBefore = this.resetsHeardAt;
+    this.resetsHeardAt = now;
+    const unheard = Object.entries(resets).filter(([name, at]) => this.resetsTaken.get(name) !== at);
     let forgot = false;
-    for (const [name, at] of Object.entries(resets ?? {})) {
-      const moment = now - (wallNow - at) / MILLISECONDS_PER_SECOND;
+    for (const [name, at] of unheard) {
+      this.resetsTaken.set(name, at);
+      const moment = Math.max(heardBefore, now - (answeredAt - at) / MILLISECONDS_PER_SECOND);
       const times = this.restartTimes.get(name) ?? [];
       const kept = times.filter((time) => time > moment);
       const handledBefore = (this.lastHandled.get(name) ?? Infinity) <= moment;
@@ -198,7 +247,7 @@ export class RemedyGuard {
       if (handledBefore) this.lastHandled.delete(name);
       forgot = true;
     }
-    if (forgot) this.state?.changed();
+    if (unheard.length > 0) this.state?.changed();
     return forgot;
   }
 

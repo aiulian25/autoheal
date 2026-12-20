@@ -147,6 +147,7 @@ const DOMAIN_ERROR_STATUS: Partial<Record<ApiErrorCode, number>> = {
   [API_ERRORS.hostPackagesUnsupported]: HTTP_STATUS.conflict,
   [API_ERRORS.hostPackagesBusy]: HTTP_STATUS.conflict,
   [API_ERRORS.packagesNotOffered]: HTTP_STATUS.unprocessableContent,
+  [API_ERRORS.rebootNotConfirmed]: HTTP_STATUS.conflict,
   [API_ERRORS.controlLocked]: HTTP_STATUS.conflict,
   [API_ERRORS.imageNotFound]: HTTP_STATUS.unprocessableContent,
   [API_ERRORS.passkeysUnavailable]: HTTP_STATUS.conflict,

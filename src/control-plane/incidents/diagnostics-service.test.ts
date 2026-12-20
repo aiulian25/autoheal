@@ -41,6 +41,7 @@ const incident = (): IncidentDetailView => ({
     knownContainers: [TEXT],
     protectedContainers: [TEXT],
     logs: TEXT,
+    logsProblem: TEXT,
     composeProject: TEXT,
     neighbours: [{ name: TEXT, status: TEXT, logs: TEXT }],
   },

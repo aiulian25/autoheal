@@ -9,6 +9,7 @@ import {
   apiPath,
   hasUpdate,
   heldBackBy,
+  staleHealthAt,
   type BoardView,
   type ContainerView,
   type HostMetricsView,
@@ -41,14 +42,7 @@ import {
 import { ConnectHostTile } from "./connect-host.js";
 import { powerBadge } from "./host-power.js";
 import { HomeAssistantFleetCard } from "./home-assistant-system.js";
-import {
-  diskUsedPercent,
-  fullestDisk,
-  networkCeiling,
-  rateDial,
-  shareDial,
-  staleHealthAt,
-} from "./host-dial-values.js";
+import { diskUsedPercent, fullestDisk, networkCeiling, rateDial, shareDial } from "./host-dial-values.js";
 
 const hostLink = (hostId: string) => apiPath(PATHS.host, { hostId });
 

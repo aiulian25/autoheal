@@ -71,6 +71,8 @@ const hostActionBody = z.union([
   z.object({ action: z.enum(STACK_JOB_ACTIONS), stack: stackJobSchema }),
   z.object({ action: z.literal(JOB_ACTION.createVolume), volume: newVolumeSchema }),
   z.object({ action: z.literal(JOB_ACTION.removeVolumes), volumeRemoval: volumeRemovalSchema }),
+  // As a reminder's button asks for it: only while the host says it needs one. A person's own reboot leaves this out.
+  z.object({ action: z.literal(JOB_ACTION.reboot), onlyIfNeeded: z.literal(true) }),
   z.object({
     action: z.enum(HOST_PACKAGE_ACTIONS),
     packages: z.array(packageNameSchema).max(HOST_PACKAGE_LIMIT).default([]),
@@ -117,6 +119,9 @@ export function registerJobsRoutes(
     const { hostId } = parseBody(hostParameters, request.params);
     const body = parseBody(hostActionBody, request.body);
     const author = { kind: "user", actor: actorOf(request) } as const;
+    if ("onlyIfNeeded" in body) {
+      return hostPackages.requestNeededReboot(author, hostId);
+    }
     if ("packages" in body) {
       return hostPackages.request(author, hostId, body.action, body.packages);
     }

@@ -1,6 +1,6 @@
 import { isLeftBehind } from "../../shared/networks.js";
 import type { MaintenanceService } from "../maintenance/maintenance-service.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, type SQL } from "drizzle-orm";
 import {
   API_ERRORS,
   type ContainerControlChange,
@@ -16,22 +16,24 @@ import {
 import {
   AGENT_AUTOHEAL,
   AUDIT_ACTIONS,
-  FALLBACK_TIME_ZONE,
   HOST_STATE,
   IGNORE_EVERY_VERSION,
+  IMAGE_CLEANUP,
   IMAGE_TAG_PATTERN,
   JOB_ACTION,
   JOB_STATUS,
+  KEPT_IMAGES_GAP_MILLISECONDS,
   MILLISECONDS_PER_SECOND,
   RESTART_CHOICE,
   RESTART_WINDOW_SECONDS,
   TARGET_HOST,
   type ImageCleanup,
+  type JobAction,
 } from "../../shared/constants.js";
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import type { HostControl } from "../../shared/protocol.js";
-import { wallClock } from "../../shared/time-zones.js";
+import { knownTimeZone, wallClock } from "../../shared/time-zones.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { containerControls, hosts, ignoredVersions, jobs } from "../database/schema.js";
@@ -42,7 +44,7 @@ import type { InventoryService } from "../inventory/inventory-service.js";
 import { jobViews } from "../jobs/job-views.js";
 import type { JobsService } from "../jobs/jobs-service.js";
 import type { TaskAuthor } from "../tasks/tasks-service.js";
-import { cleansOn, nextCleanupAt } from "./host-control.js";
+import { cleansOn, imagesPastKeeping, nextCleanupAt } from "./host-control.js";
 
 // An admin's resets within the hour: an older one is moot, since the restarts it cleared have left the window.
 function recentResets(host: HostRow, now: number): Record<string, number> {
@@ -54,7 +56,7 @@ export interface HostControlDependencies {
   maintenance?: Pick<MaintenanceService, "forRunner" | "held">;
   databaseHandle: DatabaseHandle;
   auditLog: AuditLog;
-  inventory: Pick<InventoryService, "hosts" | "containers" | "networks">;
+  inventory: Pick<InventoryService, "hosts" | "containers" | "networks" | "unusedImages">;
   jobs: Pick<JobsService, "request">;
   // Each host's nightly window, from Settings → System → Host updates.
   window: () => HostUpdateSettingsView;
@@ -63,7 +65,7 @@ export interface HostControlDependencies {
 
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
 const OPEN_JOB_STATUSES: readonly string[] = [JOB_STATUS.pending, JOB_STATUS.delivered];
-const timeZoneOf = (host: HostView | undefined) => host?.health?.packages?.timeZone ?? FALLBACK_TIME_ZONE;
+const timeZoneOf = (host: HostView | undefined) => knownTimeZone(host?.health?.packages?.timeZone);
 
 // A tick the host's .env, the container's label or the database rule fixes can't be set from the page.
 const lockedFor = (change: ContainerControlChange, container: ContainerView) =>
@@ -130,19 +132,25 @@ export class HostControlService {
     return this.dependencies.inventory.hosts().find((host) => host.id === hostId);
   }
 
-  private lastCleanup(hostId: string): JobView | null {
-    const condition = and(eq(jobs.hostId, hostId), eq(jobs.action, JOB_ACTION.pruneImages));
+  // The host's latest job of a kind; `only` narrows which of them count.
+  private lastJob(hostId: string, action: JobAction, only?: SQL): JobView | null {
+    const condition = and(eq(jobs.hostId, hostId), eq(jobs.action, action), only);
     return jobViews(this.dependencies.databaseHandle, condition, 1)[0] ?? null;
+  }
+
+  // One run at once for a full disk carries that disk's task, and must not put off the schedule's next.
+  private lastScheduledCleanupAt(hostId: string): number | null {
+    return this.lastJob(hostId, JOB_ACTION.pruneImages, isNull(jobs.taskId))?.createdAt ?? null;
   }
 
   view(hostId: string): HostControlView {
     const host = this.hostRow(hostId);
     const timeZone = timeZoneOf(this.hostView(hostId));
-    const lastCleanup = this.lastCleanup(hostId);
     // A host that only watches removes nothing, whatever its schedule says.
     const live = host.dryRun === false;
     const window = this.dependencies.window();
-    const next = nextCleanupAt(host.imageCleanup, lastCleanup?.createdAt ?? null, timeZone, window, this.clock());
+    const lastAt = this.lastScheduledCleanupAt(hostId);
+    const next = nextCleanupAt(host.imageCleanup, lastAt, timeZone, window, this.clock());
     return {
       hostId,
       restartDefault: host.restartDefault,
@@ -152,7 +160,7 @@ export class HostControlService {
       clearLeftNetworks: host.clearLeftNetworks,
       nextCleanupAt: live ? next : null,
       timeZone,
-      lastCleanup,
+      lastCleanup: this.lastJob(hostId, JOB_ACTION.pruneImages),
     };
   }
 
@@ -296,18 +304,35 @@ export class HostControlService {
     this.dependencies.jobs.request(AUTOHEAL, hostId, "", JOB_ACTION.removeNetworks, null, { removal });
   }
 
+  /**
+   * The images updates replaced, once kept long enough: on any night, as updates come on any day. One Docker will not
+   * let go of is asked for again the next night, not every minute of this one.
+   */
+  private clearKeptImages(hostId: string, now: number) {
+    const images = imagesPastKeeping(this.dependencies.inventory.unusedImages(hostId) ?? [], now);
+    if (images.length === 0) return;
+    const last = this.lastJob(hostId, JOB_ACTION.removeImages, eq(jobs.requestedByAgent, AGENT_AUTOHEAL));
+    if (last !== null && now - last.createdAt < KEPT_IMAGES_GAP_MILLISECONDS) return;
+    this.dependencies.jobs.request(AUTOHEAL, hostId, "", JOB_ACTION.removeImages, null, { images });
+  }
+
   private cleanUpIfDue(host: HostView, window: HostUpdateSettingsView, now: number) {
     const timeZone = timeZoneOf(host);
     const live = host.state === HOST_STATE.online && host.dryRun === false;
     if (!live || !insideWindow(window, timeZone, now)) {
       return;
     }
-    const last = this.lastCleanup(host.id);
+    const { imageCleanup } = this.hostRow(host.id);
+    if (imageCleanup === IMAGE_CLEANUP.off) {
+      return;
+    }
+    const last = this.lastJob(host.id, JOB_ACTION.pruneImages);
     const waiting = last !== null && OPEN_JOB_STATUSES.includes(last.status);
-    const due = cleansOn(this.hostRow(host.id).imageCleanup, wallClock(now, timeZone), now, last?.createdAt ?? null);
+    const due = cleansOn(imageCleanup, wallClock(now, timeZone), now, this.lastScheduledCleanupAt(host.id));
     if (due && !waiting) {
       this.dependencies.jobs.request(AUTOHEAL, host.id, "", JOB_ACTION.pruneImages, null);
       this.clearLeftNetworks(host.id);
     }
+    this.clearKeptImages(host.id, now);
   }
 }

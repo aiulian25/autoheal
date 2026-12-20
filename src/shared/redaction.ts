@@ -1,12 +1,15 @@
 import {
   ENVIRONMENT_ENTRY_SEPARATOR,
   NOT_SECRET_VALUE_PATTERN,
+  PRIVATE_KEY_BLOCK,
   REDACTED,
   REDACTION_MINIMUM_VALUE_LENGTH,
   SECRET_PATTERNS,
   YAML_SECRET_KEY,
   redactedEnvironmentValue,
 } from "./constants.js";
+
+const EVERY_MATCH = "g";
 
 function secretEnvironmentValues(environment: readonly string[]): [name: string, value: string][] {
   return environment
@@ -16,6 +19,26 @@ function secretEnvironmentValues(environment: readonly string[]): [name: string,
     })
     .filter(([, value]) => value.length >= REDACTION_MINIMUM_VALUE_LENGTH && !NOT_SECRET_VALUE_PATTERN.test(value))
     .sort(([, first], [, second]) => second.length - first.length);
+}
+
+/**
+ * Private key blocks, each from its opening marker to the next closing one. With no closing marker left, no later
+ * opening marker is looked at, so the text is read through once however many openings it holds.
+ */
+function withoutPrivateKeys(text: string): string {
+  const begins = new RegExp(PRIVATE_KEY_BLOCK.begins, EVERY_MATCH);
+  const ends = new RegExp(PRIVATE_KEY_BLOCK.ends, EVERY_MATCH);
+  const kept: string[] = [];
+  let from = 0;
+  for (let begin = begins.exec(text); begin !== null; begin = begins.exec(text)) {
+    ends.lastIndex = begins.lastIndex;
+    if (ends.exec(text) === null) break;
+    kept.push(text.slice(from, begin.index), PRIVATE_KEY_BLOCK.replacement);
+    from = ends.lastIndex;
+    begins.lastIndex = from;
+  }
+  kept.push(text.slice(from));
+  return kept.join("");
 }
 
 /**
@@ -29,7 +52,7 @@ export function redactSecrets(text: string, environment: readonly string[] = [])
   );
   return SECRET_PATTERNS.reduce(
     (redacted, { pattern, replacement }) => redacted.replace(pattern, replacement),
-    withoutEnvironmentValues,
+    withoutPrivateKeys(withoutEnvironmentValues),
   );
 }
 

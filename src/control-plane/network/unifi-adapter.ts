@@ -67,6 +67,13 @@ export function routerCertificate(url: string): Promise<string> {
   });
 }
 
+// What a request tells the agent besides Node's own options.
+interface RouterRequest extends RequestOptions {
+  // Hears of a connection begun for it, at once. The request itself has it only when the router's certificate was
+  // looked at: given up before that, it would leave the connection open for as long as the router says nothing.
+  connecting: (connection: Duplex) => void;
+}
+
 // Holds the router to the one certificate a person approved, before a single byte of any request goes out. With none
 // approved it goes no further, so a login can never go to whoever happens to answer.
 class PinningAgent extends Agent {
@@ -74,8 +81,12 @@ class PinningAgent extends Agent {
     super({ keepAlive: true, maxCachedSessions: 0 });
   }
 
-  override createConnection(options: RequestOptions, callback?: (error: Error | null, stream: Duplex) => void) {
+  override createConnection(options: RouterRequest, callback?: (error: Error | null, stream: Duplex) => void) {
     const socket = connect({ ...(options as ConnectionOptions), rejectUnauthorized: false });
+    options.connecting(socket);
+    // For as long as the socket lives. A request tells its own listeners of a failure, but in the moment after the
+    // handshake and between two requests nobody else listens, and an error nobody hears ends the process.
+    socket.on("error", () => undefined);
     const failed = (error: Error) => {
       socket.destroy();
       callback?.(error, socket);
@@ -196,18 +207,20 @@ export class UnifiAdapter implements RouterAdapter {
     const payload = body === undefined ? null : JSON.stringify(body);
     let stop: (error: Error) => void = () => undefined;
     const answered = new Promise<RouterAnswer>((resolve, reject) => {
+      let begun: Duplex | null = null;
       const request = httpsRequest(
         target,
         {
           method,
           agent: this.agent,
+          connecting: (connection) => (begun = connection),
           headers: {
             accept: "application/json",
             ...(payload === null ? {} : { "content-type": "application/json" }),
             ...(this.cookie === null ? {} : { cookie: this.cookie }),
             ...(this.csrf === null || method === "GET" ? {} : { [CSRF_HEADER]: this.csrf }),
           },
-        },
+        } as RouterRequest,
         (response) => {
           const chunks: Buffer[] = [];
           let held = 0;
@@ -227,9 +240,12 @@ export class UnifiAdapter implements RouterAdapter {
         },
       );
       // Wherever it has got to, still connecting or partway through the answer: it ends here, with its connection.
+      // The caller is told why; the connection closes without an error of its own. Once the last piece of an answer
+      // has come, nothing of the request listens to its socket any more, and an error nobody hears ends the process.
       stop = (error) => {
-        request.destroy(error);
         reject(error);
+        request.destroy();
+        begun?.destroy();
       };
       request.on("error", reject);
       request.end(payload ?? undefined);

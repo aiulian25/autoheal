@@ -37,6 +37,7 @@ import type { DatabaseHandle } from "../database/connection.js";
 import { passkeys, users } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import { userView, type RequestContext } from "./auth-service.js";
+import type { LoginThrottle } from "./login-throttle.js";
 import type { ClientContext, ResolvedSession, SessionStore } from "./sessions.js";
 
 const CEREMONY = { signIn: "sign_in", enrol: "enrol" } as const;
@@ -100,6 +101,7 @@ export class PasskeyService {
     private readonly databaseHandle: DatabaseHandle,
     private readonly auditLog: AuditLog,
     private readonly sessions: SessionStore,
+    private readonly throttle: Pick<LoginThrottle, "record">,
     publicBaseUrl: string,
     private readonly clock: () => number = Date.now,
   ) {
@@ -155,6 +157,7 @@ export class PasskeyService {
       return { kind: "refused" };
     }
     const { user, token, csrfToken } = finished;
+    this.throttle.record(user.username, context.ip, true);
     this.auditLog.record({
       actorKind: ACTOR_USER,
       actorId: user.id,

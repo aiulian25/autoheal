@@ -10,7 +10,7 @@ import {
 } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type EnrolledHostView, type HostView } from "../../shared/api.js";
-import { RUNNER_BODY_LIMIT_BYTES, HOST_SILENT_AFTER_MILLISECONDS } from "../../shared/constants.js";
+import { REPORT_LIMITS, RUNNER_BODY_LIMIT_BYTES, HOST_SILENT_AFTER_MILLISECONDS } from "../../shared/constants.js";
 import { decodeEnrolment } from "../../shared/join-code.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { heartbeatWith } from "../../../test/support/inventory.js";
@@ -101,6 +101,19 @@ describe("host enrolment and the runner API", () => {
       state: "revoked",
     });
     expect((await sendHeartbeat(token)).statusCode).toBe(401);
+  });
+
+  it("takes a count or a wait for as many containers as a host may report, and refuses one for more", async () => {
+    const { token } = await enroll("HP");
+    const forEach = <Value>(count: number, value: Value) =>
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`container-${index}`, value]));
+    const wait = { againAt: null, looksAgainAt: null };
+    const most = REPORT_LIMITS.containers;
+
+    const within = { ...heartbeat, restartBudget: forEach(most, 1), restartWait: forEach(most, wait) };
+    expect((await sendHeartbeat(token, within)).statusCode).toBe(200);
+    expect((await sendHeartbeat(token, { ...heartbeat, restartBudget: forEach(most + 1, 1) })).statusCode).toBe(400);
+    expect((await sendHeartbeat(token, { ...heartbeat, restartWait: forEach(most + 1, wait) })).statusCode).toBe(400);
   });
 
   it("rejects malformed and oversized payloads", async () => {

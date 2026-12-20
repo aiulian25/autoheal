@@ -40,6 +40,19 @@ function open(path: string): Connection {
   return { sqlite, database: drizzle({ client: sqlite, schema }) };
 }
 
+// Each in its turn though one before it failed; what failed first is thrown once all have had theirs.
+function runEach(steps: readonly (() => void)[]) {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw failures[0];
+}
+
 /** A database file that is being read for inspection only: nothing in it may run code. */
 export function openReadOnly(path: string): Database.Database {
   const sqlite = new Database(path, { readonly: true, fileMustExist: true });
@@ -75,9 +88,14 @@ export class DatabaseHandle {
     this.connection.sqlite.close();
   }
 
+  get isOpen(): boolean {
+    return this.connection.sqlite.open;
+  }
+
   /**
    * `work` as one transaction: every write it makes is kept, or, when it throws, none. What it hands `afterCommit`
-   * happens once its writes are kept, and never when they are not. One inside another is part of the outer one.
+   * happens once its writes are kept, all of it even when part of it throws, and never when they are not. One inside
+   * another is part of the outer one.
    */
   atomically<Result>(work: () => Result): Result {
     if (this.keptThen !== null) return work();
@@ -86,7 +104,7 @@ export class DatabaseHandle {
     try {
       const result = this.sqlite.transaction(work)();
       this.keptThen = null;
-      waiting.forEach((then) => then());
+      runEach(waiting);
       return result;
     } finally {
       this.keptThen = null;
@@ -101,21 +119,24 @@ export class DatabaseHandle {
 
   /**
    * Replace the database file and reopen it (running any newer migrations). Synchronous from
-   * close to reopen, so no request can use the database half-swapped, and it always ends with an
-   * open connection: if the replacement cannot be moved in or will not open, the previous
-   * database (kept at `rollbackPath`) is back in place and the error is rethrown.
+   * close to reopen, so no request can use the database half-swapped. If the replacement cannot
+   * be moved in or will not open, the previous database (kept at `rollbackPath`) is back in place
+   * and open, and the error is rethrown. It ends closed only when the previous one cannot go back
+   * either: what is in place is then not the database from before.
    */
   swapFile(replacementPath: string, rollbackPath: string) {
     this.restore.assertCurrent();
     this.close();
     try {
-      this.moveIntoPlace(replacementPath);
+      renameSync(replacementPath, this.path);
     } catch (error) {
       // Nothing moved: the original file is untouched.
       this.connection = open(this.path);
       throw error;
     }
+    // From here the replacement is in place: whatever fails, the previous database goes back.
     try {
+      this.dropSideFiles();
       this.connection = open(this.path);
       this.restore.replaced();
     } catch (error) {
@@ -141,6 +162,11 @@ export class DatabaseHandle {
 
   private moveIntoPlace(source: string) {
     renameSync(source, this.path);
+    this.dropSideFiles();
+  }
+
+  // What the file that was here left beside it: SQLite would read it into the file now in its place.
+  private dropSideFiles() {
     for (const suffix of SQLITE_SIDE_FILES) {
       rmSync(`${this.path}${suffix}`, { force: true });
     }

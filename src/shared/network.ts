@@ -35,6 +35,9 @@ export const NETWORK_LIMITS = {
   sampleDays: 90,
   speedTestDays: 365,
   flowDays: 14,
+  // How many different flows an hour keeps apart. A scan makes another of each port, and so can anything on the
+  // network that sends lines in the router's name: the lines of any more are counted, not by who talked to whom.
+  flowsAnHour: 2_000,
   exposureKept: 50,
   reportsKept: 52,
   reportEveryMilliseconds: 7 * 24 * 60 * 60 * 1000,
@@ -51,6 +54,9 @@ export const NETWORK_LIMITS = {
   reportPoints: 3,
   pointCharacters: 500,
 } as const;
+
+// Stands where an address would, for the lines of the flows an hour had no room to keep apart.
+export const OTHER_FLOWS = "others";
 
 export const NETWORK_EVENT = {
   joined: "joined",
@@ -90,6 +96,8 @@ export const SPEED_TEST_LIMITS = {
   warmUpMilliseconds: 2_000,
   downloadBytes: 25_000_000,
   uploadBytes: 2_000_000,
+  // An upload goes out in pieces of this size, each counted as the connection takes it.
+  uploadPieceBytes: 16_384,
   routerPollMilliseconds: 5_000,
   // About two and a half minutes, then it measures from this machine instead.
   routerPolls: 30,
@@ -242,6 +250,9 @@ export interface NetworkFirewallView {
   rules: { name: string; detail: string }[];
   forwards: { name: string; detail: string; isNew: boolean }[];
   blocked7Days: number | null;
+  // Lines of the same week that are counted, but not by who talked to whom: they came after their hour had as many
+  // different flows as an hour keeps apart. None while the log export is off.
+  linesNotByFlow7Days: number;
   crossing: { source: string; destination: string; port: number; lines: number; blocked: boolean }[];
   checks: { key: string; result: CheckResult }[];
   logLastAt: number | null;

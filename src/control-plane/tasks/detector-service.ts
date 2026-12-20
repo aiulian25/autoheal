@@ -35,6 +35,8 @@ export interface DetectorDependencies {
   resources?: Pick<ResourceAdvisor, "detect">;
   // The notification outbox, which says when it last could not take an alert.
   deliveries?: Pick<DeliveryService, "rules">;
+  // The owner's account and the wrong tries at its sign-in that keep coming.
+  signInGuesses?: () => DetectorInputs["signInGuesses"];
 }
 
 /**
@@ -84,6 +86,7 @@ export class DetectorService {
       unusedImages: (hostId) => inventory.unusedImages(hostId),
       imageCleanup: (hostId) => hostControl.imageCleanupOf(hostId),
       notificationOverflowAt: this.dependencies.deliveries?.rules().lastOverflowAt ?? null,
+      signInGuesses: this.dependencies.signInGuesses?.() ?? null,
     });
     const more = [this.dependencies.anomalies, this.dependencies.resources].flatMap((detector) =>
       detector === undefined ? [] : [detector.detect()],

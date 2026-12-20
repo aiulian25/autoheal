@@ -67,6 +67,7 @@ import { PasskeyService } from "./auth/passkey-service.js";
 import { LoginThrottle } from "./auth/login-throttle.js";
 import { SecondFactorService } from "./auth/second-factor-service.js";
 import { SessionStore } from "./auth/sessions.js";
+import { ownerOf } from "./auth/single-owner.js";
 import type { DatabaseHandle } from "./database/connection.js";
 import { SecretBox } from "./database/secret-box.js";
 import { RetentionSweep } from "./database/retention-sweep.js";
@@ -595,6 +596,10 @@ export function createControlPlaneServices(
       inventory: inventoryService,
       settings: settingsStore,
       kinds: tracked(new PackageKinds(databaseHandle, ollamaClient, decisionQueue, clock)),
+      lastSeenOf: (hostId) => {
+        const host = hostRowOf(hostId);
+        return host === undefined ? null : power.lastSeenOf(host);
+      },
       clock,
     }),
   );
@@ -606,8 +611,10 @@ export function createControlPlaneServices(
       hostPackages,
       power,
       probes,
-      rebootRequired: (hostId) =>
-        inventoryService.hosts().find(({ id }) => id === hostId)?.health?.rebootRequired ?? null,
+      rebootRequired: (hostId) => {
+        const host = inventoryService.hosts().find(({ id }) => id === hostId);
+        return host === undefined ? null : hostPackages.rebootNeeded(host);
+      },
       availability: { problemFor: (asking) => availabilityGroups.problemFor(asking) },
       clock,
     }),
@@ -771,7 +778,7 @@ export function createControlPlaneServices(
       new InstallService(containerAccess, jobsService, auditLog, waitingRunners, databaseHandle, secretBox),
     ),
     waitingRunners,
-    passkeys: tracked(new PasskeyService(databaseHandle, auditLog, sessions, publicBaseUrl, clock)),
+    passkeys: tracked(new PasskeyService(databaseHandle, auditLog, sessions, throttle, publicBaseUrl, clock)),
     accountService: tracked(new AccountService(databaseHandle, auditLog, sessions, accountHost, throttle)),
     viewPreferences: tracked(new ViewPreferencesService(databaseHandle, clock)),
     hostsService,
@@ -831,7 +838,7 @@ export function createControlPlaneServices(
       ["confirm"],
     ),
     tasksService,
-    boardService: tracked(new BoardService(incidentsService, tasksService, clock)),
+    boardService: tracked(new BoardService(incidentsService, tasksService, inventoryService, hostPackages, clock)),
     jobsService,
     updateRuns: tracked(
       new UpdateRunsService({
@@ -884,6 +891,11 @@ export function createControlPlaneServices(
         rebootPlans,
         notifier,
         deliveries: notificationDeliveries,
+        signInGuesses: () => {
+          const owner = ownerOf(databaseHandle.sqlite);
+          if (owner.kind !== "owner") return null;
+          return { username: owner.person.username, guesses: throttle.guesses(owner.person.username) };
+        },
         clock,
       }),
     ),
@@ -943,6 +955,7 @@ export function createControlPlaneServices(
     homeReview.reset();
     ollamaPool.cancelAll();
     networkWatch.cancelPoll();
+    networkWatch.releaseLogReceiver();
     services.terminals.resetForRestore();
     services.files.reset();
     services.containerSettings.reset();

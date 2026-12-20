@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import {
   API_ROUTES,
   apiPath,
+  needsRebootNow,
   type HostPackagesView,
   type JobView,
   type LifecycleView,
@@ -56,13 +57,22 @@ const useHostPackages = (hostId: string) =>
       isWaiting(query.state.data?.running ?? null) ? JOB_REFRESH_MILLISECONDS : packagesRefresh(),
   });
 
+interface HostPackageRequest {
+  action: HostPackageAction;
+  names: readonly string[];
+  // A reminder's reboot: refused once the host no longer says it needs one.
+  onlyIfNeeded?: true;
+}
+
+export const NEEDED_REBOOT: HostPackageRequest = { action: JOB_ACTION.reboot, names: [], onlyIfNeeded: true };
+
 export function useHostPackageJob(hostId: string) {
   const queryClient = useQueryClient();
   const queryKey = hostPackagesQuery(hostId).queryKey;
   return useMutation({
     mutationKey: hostPackageJobKey(hostId),
-    mutationFn: ({ action, names }: { action: HostPackageAction; names: readonly string[] }) =>
-      api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId }), { action, packages: names }),
+    mutationFn: ({ action, names, onlyIfNeeded }: HostPackageRequest) =>
+      api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId }), { action, packages: names, onlyIfNeeded }),
     onSuccess: async (job) => {
       // Keep acceptance in the shared cache even if the submitting page has unmounted. An older
       // in-flight read must not erase it and reopen the controls before the next server observation.
@@ -93,11 +103,6 @@ const reachable = (view: HostPackagesView) => view.facts !== null && view.facts.
 export const mayChangePackages = (view: HostPackagesView) =>
   reachable(view) && view.facts?.setting !== HOST_PACKAGES.off;
 
-/** The host says a reboot is needed, or names a package or a kernel that waits for one. */
-const rebootWaitingOf = (view: HostPackagesView) =>
-  view.rebootRequired ||
-  (view.facts !== null && (view.facts.rebootPackages.length > 0 || view.facts.kernelWaiting !== null));
-
 // How long the release gets security fixes: a plain line while that is far off, a warning after.
 function Lifecycle({ lifecycle }: { lifecycle: LifecycleView | null }) {
   if (lifecycle === null) {
@@ -115,7 +120,8 @@ function Lifecycle({ lifecycle }: { lifecycle: LifecycleView | null }) {
 
 /**
  * The reboot warning, where the host's page starts: what waits for a reboot, the reboot itself where the
- * host's .env allows it, and hiding the warning until the page is opened again.
+ * host's .env allows it, and hiding the warning until the page is opened again. While the host has yet to say whether
+ * it still needs one, as while it restarts, the warning says so and offers none.
  */
 export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel: string }) {
   const packages = useHostPackages(hostId);
@@ -124,15 +130,16 @@ export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel
   const busy = useHostPackageBusy(hostId, packages.data, packages.isError);
   const [hidden, setHidden] = useState(false);
   const view = packages.data;
-  if (view === undefined || hidden || !rebootWaitingOf(view)) {
+  if (view === undefined || hidden || !view.rebootRequired) {
     return null;
   }
+  const needed = needsRebootNow(view);
   const reboot = () => {
-    asking.confirm(TEXT.hostPackages.confirmReboot(hostLabel), () =>
-      run.mutate({ action: JOB_ACTION.reboot, names: [] }),
-    );
+    asking.confirm(TEXT.hostPackages.confirmReboot(hostLabel), () => run.mutate(NEEDED_REBOOT));
   };
-  const details = TEXT.hostPackages.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null);
+  const details = needed
+    ? TEXT.hostPackages.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null)
+    : TEXT.hostPackages.waitingForHostCheck;
   // The last reboot asked for since the host's last check: on its way, or what the host said, a refusal included.
   const lastReboot = view.recent.find(
     (job) => job.action === JOB_ACTION.reboot && job.createdAt >= (view.checkedAt ?? 0),
@@ -145,11 +152,11 @@ export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel
         <p>{TEXT.hostPackages.rebootWarning}</p>
         {details !== "" && <p className="small muted">{details}</p>}
         {rebootLine !== undefined && rebootLine !== null && <p className="small">{rebootLine}</p>}
-        {asking.question}
+        {needed && asking.question}
         <ErrorNotice error={run.error} />
       </div>
       <div className="banner-actions">
-        {mayChangePackages(view) && (
+        {needed && mayChangePackages(view) && (
           <button type="button" disabled={busy} onClick={reboot}>
             {TEXT.hostPackages.rebootNow}
           </button>

@@ -38,51 +38,7 @@ import {
   type ZigbeeRole,
 } from "../../shared/constants.js";
 import { webLinkOf } from "../../shared/urls.js";
-
-// The parts of Home Assistant's registries and states Autoheal reads, as its WebSocket API sends them.
-
-export interface AreaEntry {
-  area_id: string;
-  name: string;
-}
-
-export interface DeviceEntry {
-  id: string;
-  name: string | null;
-  name_by_user: string | null;
-  manufacturer: string | null;
-  model: string | null;
-  area_id: string | null;
-  identifiers: [string, string][];
-  via_device_id: string | null;
-  disabled_by: string | null;
-}
-
-export interface EntityEntry {
-  entity_id: string;
-  device_id: string | null;
-  platform: string;
-  unique_id: string;
-  disabled_by: string | null;
-  translation_key: string | null;
-}
-
-export interface StateEntry {
-  entity_id: string;
-  state: string;
-  attributes: {
-    device_class?: string;
-    friendly_name?: string;
-    unit_of_measurement?: string;
-    // An update entity's: what it updates, from which version to which, and where it says what changed.
-    title?: string;
-    installed_version?: string | null;
-    latest_version?: string | null;
-    release_url?: string | null;
-  };
-  last_updated: string;
-  last_reported?: string;
-}
+import type { DeviceEntry, EntityEntry, StateEntry } from "./home-assistant-entries.js";
 
 interface HomeAssistantSnapshot {
   areas: ReadonlyMap<string, string>;
@@ -117,9 +73,7 @@ const availabilityOf = (states: readonly StateEntry[]) =>
   states.length === 0 ? null : states.some((state) => !isUnavailable(state));
 
 function lastSeenOf(states: readonly StateEntry[]): number | null {
-  const moments = states
-    .map((state) => Date.parse(state.last_reported ?? state.last_updated))
-    .filter((moment) => Number.isFinite(moment));
+  const moments = states.map((state) => momentOf(state.last_reported ?? state.last_updated)).filter(isPresent);
   return moments.length === 0 ? null : Math.max(...moments);
 }
 

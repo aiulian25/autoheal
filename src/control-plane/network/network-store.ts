@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { NETWORK_LIMITS, type NetworkOutageView, type SpeedSource, type SpeedTestView } from "../../shared/network.js";
+import {
+  NETWORK_LIMITS,
+  OTHER_FLOWS,
+  type NetworkOutageView,
+  type SpeedSource,
+  type SpeedTestView,
+} from "../../shared/network.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import type { ExposureSnapshot, RouterClient } from "./router-adapter.js";
 import { isDown } from "./network-rules.js";
@@ -8,6 +14,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 // A longer gap in the readings ends an outage: Autoheal was not watching, so it cannot say.
 const SAMPLE_GAP_MILLISECONDS = 3 * 60_000;
+const ONE_MORE_LINE = "ON CONFLICT (hour, source, destination, port, blocked) DO UPDATE SET lines = lines + 1";
 
 export interface DeviceRow {
   mac: string;
@@ -267,22 +274,43 @@ export class NetworkStore {
       .run();
   }
 
-  addFlow(at: number, source: string, destination: string, port: number, blocked: boolean) {
+  /**
+   * Counts a line of the router's log by who talked to whom, and says whether it could. An hour keeps so many
+   * different flows apart, the first to come: the line of one more is counted with the hour's others, by whether it
+   * was blocked alone. So an hour is never larger than that whatever is sent, a later hour's flood takes nothing from
+   * an earlier one, and the count of what was blocked stays right.
+   */
+  addFlow(at: number, source: string, destination: string, port: number, blocked: boolean): boolean {
+    const flow = { hour: hourOf(at), source, destination, port, blocked: blocked ? 1 : 0 };
+    const kept = this.sqlite
+      .prepare(
+        `INSERT INTO network_flows (hour, source, destination, port, blocked, lines)
+         SELECT @hour, @source, @destination, @port, @blocked, 1
+         WHERE EXISTS (SELECT 1 FROM network_flows WHERE hour = @hour AND source = @source
+                       AND destination = @destination AND port = @port AND blocked = @blocked)
+            OR (SELECT COUNT(*) FROM network_flows WHERE hour = @hour) < @room
+         ${ONE_MORE_LINE}`,
+      )
+      .run({ ...flow, room: NETWORK_LIMITS.flowsAnHour });
+    if (kept.changes > 0) return true;
     this.sqlite
       .prepare(
-        `INSERT INTO network_flows (hour, source, destination, port, blocked, lines) VALUES (?, ?, ?, ?, ?, 1)
-         ON CONFLICT (hour, source, destination, port, blocked) DO UPDATE SET lines = lines + 1`,
+        `INSERT INTO network_flows (hour, source, destination, blocked, lines)
+         VALUES (@hour, @others, @others, @blocked, 1) ${ONE_MORE_LINE}`,
       )
-      .run(hourOf(at), source, destination, port, blocked ? 1 : 0);
+      .run({ hour: flow.hour, others: OTHER_FLOWS, blocked: flow.blocked });
+    return false;
   }
 
+  /** The flows kept apart since then, those of the most lines first. */
   flows(since: number): { source: string; destination: string; port: number; blocked: number; lines: number }[] {
     return this.sqlite
       .prepare(
-        `SELECT source, destination, port, blocked, SUM(lines) AS lines FROM network_flows WHERE hour >= ?
+        `SELECT source, destination, port, blocked, SUM(lines) AS lines FROM network_flows
+         WHERE hour >= ? AND source != ?
          GROUP BY source, destination, port, blocked ORDER BY lines DESC LIMIT ?`,
       )
-      .all(hourOf(since), NETWORK_LIMITS.flowsListed) as {
+      .all(hourOf(since), OTHER_FLOWS, NETWORK_LIMITS.flowsListed) as {
       source: string;
       destination: string;
       port: number;
@@ -295,6 +323,16 @@ export class NetworkStore {
     const row = this.sqlite
       .prepare("SELECT COALESCE(SUM(lines), 0) AS total FROM network_flows WHERE hour >= ? AND blocked = 1")
       .get(hourOf(since)) as { total: number };
+    return row.total;
+  }
+
+  /** The lines counted since then, but not by who talked to whom: of the flows their hours had no room for. */
+  linesNotByFlow(since: number): number {
+    const row = this.sqlite
+      .prepare(
+        "SELECT COALESCE(SUM(lines), 0) AS total FROM network_flows WHERE source = ? AND destination = ? AND hour >= ?",
+      )
+      .get(OTHER_FLOWS, OTHER_FLOWS, hourOf(since)) as { total: number };
     return row.total;
   }
 

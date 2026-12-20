@@ -2,6 +2,7 @@ import {
   COMPOSE_PROJECT_LABEL,
   COMPOSE_PROJECT_PATTERN,
   CONTAINER_STATE_RUNNING,
+  ERROR_TEXT_LIMIT,
   EXIT_CODE_SUCCESS,
   HEALTH_OUTPUT_ENTRIES,
   HEALTH_UNHEALTHY,
@@ -156,7 +157,8 @@ export function summariseState(container: ContainerDetails): string {
 
 /**
  * `projectContainers`: the containers of its compose project, the only ones the model may name as its dependency;
- * `neighbours`: how Docker shows them, a few with their last lines, masked like the container's own.
+ * `neighbours`: how Docker shows them, a few with their last lines, masked like the container's own;
+ * `logsProblem`: why Docker could not give the container's own, where it could not.
  */
 export function buildIncidentReport(
   container: ContainerDetails,
@@ -167,6 +169,7 @@ export function buildIncidentReport(
   otherEnvironment: readonly string[] = [],
   projectContainers: ReadonlySet<string> = new Set(),
   neighbours: readonly NeighbourFacts[] = [],
+  logsProblem?: string,
 ): IncidentReport {
   const environment = [...(container.Config.Env ?? []), ...otherEnvironment];
   const redact = (text: string) => redactSecrets(text, environment);
@@ -183,6 +186,7 @@ export function buildIncidentReport(
     knownContainers: [...knownContainers].sort(),
     protectedContainers: [...protectedContainers].sort(),
     logs: redact(logs).slice(-LOG_CHARACTER_LIMIT),
+    ...(logsProblem === undefined ? {} : { logsProblem: redact(logsProblem).slice(0, ERROR_TEXT_LIMIT) }),
     composeProject: composeProjectOf(container),
     projectContainers: [...projectContainers].filter((member) => member !== name).sort(),
     neighbours: neighbours.map((neighbour) => ({

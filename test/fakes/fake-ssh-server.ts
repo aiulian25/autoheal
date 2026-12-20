@@ -20,6 +20,7 @@ import {
   type Connection,
   type ParsedKey,
   type ServerChannel,
+  type Session,
   type SFTPWrapper,
 } from "ssh2";
 
@@ -125,7 +126,8 @@ export class FakeSshServer {
   readonly shells: { term: string; columns: number; rows: number; resizes: string[] }[] = [];
   // Every SFTP request answered, for a test to count what one reading costs.
   sftpRequests = 0;
-  // The session channels open now, commands, shells and SFTP alike, as sshd counts them against its MaxSessions.
+  // The session channels open now, commands, shells and SFTP alike, as sshd counts them against its MaxSessions: for
+  // each connection, so one that ends takes with it those it left open.
   openSessions = 0;
   // The host's files: SFTP serves this directory as its /. Null answers only REALPATH.
   filesRoot: string | null = null;
@@ -257,8 +259,13 @@ export class FakeSshServer {
     const server = new Server({ hostKeys: [this.hostKey] }, (client) => {
       this.clients.add(client);
       let signedIn = false;
+      // The session channels this connection has open. They are gone when it ends, though ssh2 tells a session it
+      // closed only when its client closed it.
+      const ownSessions = new Set<Session>();
       client.on("close", () => {
         this.clients.delete(client);
+        this.openSessions -= ownSessions.size;
+        ownSessions.clear();
         if (signedIn) this.connections.push("closed");
       });
       client.on("authentication", (context) => {
@@ -284,9 +291,10 @@ export class FakeSshServer {
         this.connections.push("ready");
         client.on("session", (acceptSession) => {
           const session = acceptSession();
+          ownSessions.add(session);
           this.openSessions += 1;
           session.once("close", () => {
-            this.openSessions -= 1;
+            if (ownSessions.delete(session)) this.openSessions -= 1;
           });
           let terminal = { term: "", columns: 0, rows: 0, resizes: [] as string[] };
           session.on("pty", (acceptPty, _rejectPty, info) => {

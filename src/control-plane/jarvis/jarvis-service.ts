@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, max, ne, type InferSelectModel } from "drizzle-orm";
 import { z } from "zod";
-import { API_ERRORS, type ApiErrorCode, type ContainerView } from "../../shared/api.js";
+import { API_ERRORS, type ApiErrorCode, type ContainerView, type HostView } from "../../shared/api.js";
 import {
   AGENT_AUTOHEAL,
   APP_VERSION,
@@ -232,6 +232,13 @@ function yesWords(message: JarvisMessage, replies: JarvisReplies) {
   return replies.updating(message.host, message.names);
 }
 
+// What is said back to a yes whose matter its host has not told yet: a host that is away is not one still looking.
+function notKnownWords(message: JarvisMessage, host: HostView | undefined, replies: JarvisReplies) {
+  if (message.kind !== JARVIS_KIND.reboot) return replies.stillChecking(message.host);
+  const answering = host?.state === HOST_STATE.online;
+  return answering ? replies.restartNotConfirmed(message.host) : replies.hostSilent(message.host);
+}
+
 // A line counts once: one no later than the last counted about its message, as a restart restores, is ignored.
 const isNewer = (at: number | null, last: number | null) => at === null || last === null || at > last;
 const isNewLine = (item: Item, at: number | null) => isNewer(at, item.lastLineAt);
@@ -274,7 +281,10 @@ export class JarvisService {
     private readonly auditLog: AuditLog,
     private readonly inventory: Pick<InventoryService, "hosts" | "containers">,
     private readonly handOver: Pick<DispatchService, "takesUpdate" | "takesTag" | "takesPackages" | "dispatch">,
-    private readonly hostPackages: Pick<HostPackagesService, "plan" | "request" | "requireRestart">,
+    private readonly hostPackages: Pick<
+      HostPackagesService,
+      "plan" | "rebootNeeded" | "takesNeededReboot" | "requestNeededReboot" | "requireRestart"
+    >,
     private readonly homeAssistant: Pick<HomeAssistantConnection, "connected">,
     private readonly tasks: Pick<TasksService, "addActivity">,
     private readonly hostControl: Pick<HostControlService, "ignoreVersions">,
@@ -820,6 +830,7 @@ export class JarvisService {
     if (line.verb === LINE_VERB.no) {
       this.settle(question, line, connector, JARVIS_STATUS.declined);
       this.ignoreVersion(question, connector);
+      this.reply(question, replies.leftForNow);
       return;
     }
     this.takeYes(question, line, connector, replies);
@@ -899,9 +910,11 @@ export class JarvisService {
     // Its container's image moved on since it was last looked at: the yes is to the newest, as a look would make it.
     const question = this.follow(asked, askableNow(candidates)) ?? asked;
     const message = this.messageOf(question);
+    const first = candidates.find(({ taskId }) => taskId === this.taskIdsOf(question)[0]);
+    const host = this.activeHosts().find(({ id }) => id === first?.hostId);
     const notKnownYet = notKnownYetOf(candidates);
     if (this.taskIdsOf(question).some((taskId) => notKnownYet.has(taskId))) {
-      this.reply(question, replies.stillChecking(message.host));
+      this.reply(question, notKnownWords(message, host, replies));
       this.refuse(question, line);
       return;
     }
@@ -911,8 +924,6 @@ export class JarvisService {
       this.reply(question, changed);
       return;
     }
-    const first = candidates.find(({ taskId }) => taskId === this.taskIdsOf(question)[0])!;
-    const host = this.activeHosts().find(({ id }) => id === first.hostId);
     if (host?.state !== HOST_STATE.online) {
       this.reply(question, replies.hostSilent(message.host));
       this.refuse(question, line);
@@ -925,7 +936,7 @@ export class JarvisService {
     }
     // Its moment is before the hand-over, which may make its jobs at once: each job a yes made comes after it.
     const at = this.clock();
-    const refusal = this.carryOut(question, connector, first);
+    const refusal = this.carryOut(question, connector, first!);
     if (refusal !== null) {
       this.reply(question, refusalWords(refusal, message.host, replies));
       this.refuse(question, line);
@@ -938,12 +949,15 @@ export class JarvisService {
   // Each update as it was asked about: its task open, still one a yes is taken for (its kind still asked about, still
   // waiting on a person), with the same newer image. Otherwise, what a yes is told.
   private changeSince(question: Item, candidates: readonly JarvisCandidate[], replies: JarvisReplies) {
+    const { kind, host } = this.messageOf(question);
+    const restart = kind === JARVIS_KIND.reboot;
     const asks = new Map(candidates.map(({ taskId, ask }) => [taskId, ask ?? null]));
     const members = (this.membersOf(question) ?? []).map(memberOf);
     const now = members.map(({ taskId, brings }) => ({ brings, ask: asks.get(taskId) ?? null }));
-    if (now.some(({ ask }) => ask === null)) return replies.gone;
+    if (now.some(({ ask }) => ask === null)) return restart ? replies.restartNotNeeded(host) : replies.gone;
     if (now.some(({ ask }) => ask?.askable !== true)) return replies.noLongerOpen;
-    return now.some(({ brings, ask }) => ask?.brings !== brings) ? replies.newerOut : null;
+    if (now.every(({ brings, ask }) => ask?.brings === brings)) return null;
+    return restart ? replies.restartedSince(host) : replies.newerOut;
   }
 
   // What a yes was to, as whoever connected the assistant; the refusal it met, or null once it is under way.
@@ -963,8 +977,7 @@ export class JarvisService {
   private act(question: Item, connector: Actor, first: JarvisCandidate) {
     const kind = kindOf(first.detectorKey);
     if (kind === JARVIS_KIND.reboot) {
-      const author: TaskAuthor = { kind: "user", actor: connector };
-      this.hostPackages.request(author, first.hostId, JOB_ACTION.reboot, [], first.taskId);
+      this.hostPackages.requestNeededReboot({ kind: "user", actor: connector }, first.hostId, first.taskId);
       return;
     }
     const nothing = { updates: [], packages: [], incidents: [], tags: [] };
@@ -1385,11 +1398,11 @@ export class JarvisService {
     const containers = new Map(
       this.inventory.containers().map((container) => [`${container.hostId}/${container.name}`, container]),
     );
-    const online = new Set(
-      this.activeHosts()
-        .filter(({ state }) => state === HOST_STATE.online)
-        .map(({ id }) => id),
-    );
+    const active = this.activeHosts();
+    const online = new Set(active.filter(({ state }) => state === HOST_STATE.online).map(({ id }) => id));
+    // Clean since its restart: that is over now, though its task closes a moment later.
+    const restartOver = (hostId: string) =>
+      active.some((host) => host.id === hostId && this.hostPackages.rebootNeeded(host) === false);
     const stored = this.connection();
     const connected = stored !== null && this.connector(stored) !== null ? stored : null;
     const proven = isProven(connected);
@@ -1416,6 +1429,7 @@ export class JarvisService {
       .where(and(isNull(tasks.closedAt), eq(hosts.status, HOST_STATUS_ACTIVE)))
       .all()
       .filter((row) => row.detectorKey !== null && (row.snoozedUntil === null || row.snoozedUntil <= now))
+      .filter((row) => kindOf(row.detectorKey!) !== JARVIS_KIND.reboot || !restartOver(row.hostId!))
       .filter((row) => {
         if (row.resourceKind !== TASK_RESOURCE.container || row.resource === null) return true;
         const container = containers.get(`${row.hostId}/${row.resource}`);
@@ -1471,11 +1485,13 @@ export class JarvisService {
   }
 
   // A restart, for the boot it is asked on: once the host has booted again, it is another question. Not on a host that
-  // only reports; a package job on its way ends by itself.
+  // only reports; a package job on its way ends by itself. Not known while the host does not say it needs one.
   private restartAsked(hostId: string, wanted: boolean) {
     const host = this.activeHosts().find(({ id }) => id === hostId);
-    const bootId = host?.health?.bootId ?? null;
-    if (host === undefined || bootId === null) return null;
+    if (host === undefined) return null;
+    if (!this.hostPackages.takesNeededReboot(host)) return { brings: NOT_KNOWN_YET, askable: wanted };
+    const bootId = host.health?.bootId ?? null;
+    if (bootId === null) return null;
     const restartable = () =>
       host.dryRun !== true && accepts(() => this.hostPackages.requireRestart(hostId), [API_ERRORS.hostPackagesBusy]);
     return { brings: bootId, askable: wanted && restartable() };

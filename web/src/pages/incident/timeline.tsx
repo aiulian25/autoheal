@@ -79,13 +79,21 @@ function Neighbours({ report }: { report: NonNullable<IncidentDetailView["report
   );
 }
 
+// The end of its logs, or why there is none to show.
+function LogExcerpt({ report }: { report: NonNullable<IncidentDetailView["report"]> }) {
+  if (report.logsProblem !== null) {
+    return <p className="small text-warning">{text.logsUnread(report.logsProblem)}</p>;
+  }
+  return <PlainText className="log excerpt" text={lastLines(report.logs)} />;
+}
+
 function ReportStep({ incident }: { incident: IncidentDetailView }) {
   const [open, setOpen] = useState(false);
   const report = incident.report;
   return (
     <Step marker="neutral" title={text.reportWritten}>
       <p className="muted">{text.reportText}</p>
-      {report !== null && <PlainText className="log excerpt" text={lastLines(report.logs)} />}
+      {report !== null && <LogExcerpt report={report} />}
       <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? text.hideReport : text.readReport}
       </button>
@@ -100,8 +108,12 @@ function ReportStep({ incident }: { incident: IncidentDetailView }) {
             </>
           )}
           <Neighbours report={report} />
-          <h4>{text.allLogs}</h4>
-          <PlainText text={report.logs} />
+          {report.logsProblem === null && (
+            <>
+              <h4>{text.allLogs}</h4>
+              <PlainText text={report.logs} />
+            </>
+          )}
           <h4>{text.record}</h4>
           <ul className="record">
             {incident.trace.map((event) => (

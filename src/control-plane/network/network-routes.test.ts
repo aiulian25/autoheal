@@ -45,6 +45,12 @@ describe("the router's settings and the network's pages", () => {
     expect(stopped).toHaveBeenCalledOnce();
   });
 
+  it("lets the socket the router's log lines come in on go when a restore begins, for the next minute to open anew", async () => {
+    const released = vi.spyOn(controlPlane.services.networkWatch, "releaseLogReceiver");
+    await controlPlane.services.databaseHandle.restore.exclusive(async () => undefined);
+    expect(released).toHaveBeenCalledOnce();
+  });
+
   it("stores a router only once it signs in, with its password sealed and never given back", async () => {
     const refused = await admin.put(API_ROUTES.routerSettings, await approved({ password: "wrong" }));
     expect(refused.json<{ error: string }>().error).toBe(API_ERRORS.routerLoginRefused);

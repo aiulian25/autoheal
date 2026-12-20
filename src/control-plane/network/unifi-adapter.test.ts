@@ -1,5 +1,8 @@
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_UNIFI_CLIENTS_PATH, FAKE_UNIFI_LOGIN, FakeUnifi } from "../../../test/fakes/fake-unifi.js";
+import { startNoisyRelay } from "../../../test/fakes/noisy-relay.js";
+import { uncaughtDuring } from "../../../test/support/uncaught-errors.js";
 import { NETWORK_TEXT } from "../../shared/network.js";
 import { RouterCertificateChanged, RouterLoginRefused } from "./router-adapter.js";
 import { UNIFI_ANSWER_LIMITS, UnifiAdapter, routerCertificate } from "./unifi-adapter.js";
@@ -9,6 +12,7 @@ const SWITCH_MAC = "00:00:5E:00:53:0A";
 // Short enough to wait for here, long enough for a sign-in on this machine while every test file runs.
 const SECOND_TO_ANSWER = { ...UNIFI_ANSWER_LIMITS, milliseconds: 1_000 };
 const KIBIBYTE_ANSWER = { ...UNIFI_ANSWER_LIMITS, bytes: 1_024 };
+const MOMENT_TO_ANSWER = { ...UNIFI_ANSWER_LIMITS, milliseconds: 200 };
 const MANY_CLIENTS = 64;
 
 describe("the UniFi adapter", () => {
@@ -161,12 +165,45 @@ describe("the UniFi adapter", () => {
     await vi.waitFor(() => expect(router.openAnswers()).toBe(0));
   });
 
-  it("stops reading an answer larger than it keeps", async () => {
+  it("stops reading an answer larger than it keeps, and tells nobody but the one who asked", async () => {
     router.clients = Array.from({ length: MANY_CLIENTS }, (_, index) => ({
       mac: `00:00:5E:00:53:${index.toString(16).padStart(2, "0")}`,
       hostname: "a-device",
     }));
-    await expect(adapter({}, KIBIBYTE_ANSWER).clients()).rejects.toThrow(NETWORK_TEXT.routerAnswerTooLarge);
+    const reader = adapter({}, KIBIBYTE_ANSWER);
+    // The whole answer has come by the time it is found too large: its connection is no longer the request's to
+    // hear an error from, and one raised on it then would end the process.
+    const uncaught = await uncaughtDuring(() =>
+      expect(reader.clients()).rejects.toThrow(NETWORK_TEXT.routerAnswerTooLarge),
+    );
+    expect(uncaught).toEqual([]);
+    await vi.waitFor(() => expect(router.openAnswers()).toBe(0));
+  });
+
+  it("tells nobody but the one who asked of a connection spoiled right behind its handshake", async () => {
+    const relay = await startNoisyRelay(router.port());
+    const url = `https://127.0.0.1:${relay.port}`;
+    const reader = new UnifiAdapter({ url, ...FAKE_UNIFI_LOGIN, pin }, SECOND_TO_ANSWER);
+
+    const uncaught = await uncaughtDuring(async () => {
+      await expect(reader.clients()).rejects.toThrow();
+      expect(await routerCertificate(url)).toBe(pin);
+    });
+
+    expect(uncaught).toEqual([]);
+    await relay.close();
+  });
+
+  it("asks afresh after an answer it refused as too large", async () => {
+    router.clients = Array.from({ length: MANY_CLIENTS }, (_, index) => ({
+      mac: `00:00:5E:00:53:${index.toString(16).padStart(2, "0")}`,
+      hostname: "a-device",
+    }));
+    const reader = adapter({}, KIBIBYTE_ANSWER);
+    await expect(reader.clients()).rejects.toThrow(NETWORK_TEXT.routerAnswerTooLarge);
+    router.clients = [];
+    const uncaught = await uncaughtDuring(async () => expect(await reader.clients()).toEqual([]));
+    expect(uncaught).toEqual([]);
   });
 
   it("stops what it is still asking when told to, and asks afresh after", async () => {
@@ -179,6 +216,61 @@ describe("the UniFi adapter", () => {
     await vi.waitFor(() => expect(router.openAnswers()).toBe(0));
     router.trickled.clear();
     expect(await reader.clients()).toEqual([]);
+  });
+
+  it("asks again on the connection it has", async () => {
+    const reader = adapter();
+    const before = router.connections;
+    await reader.clients();
+    await reader.devices();
+    await reader.clients();
+    expect(router.connections - before).toBe(1);
+  });
+
+  describe("with a router that takes a connection and never goes on with it", () => {
+    let silent: Server;
+    let taken: number;
+    let open: Set<Socket>;
+    const reader = (limits = UNIFI_ANSWER_LIMITS) => {
+      const url = `https://127.0.0.1:${(silent.address() as AddressInfo).port}`;
+      return new UnifiAdapter({ url, ...FAKE_UNIFI_LOGIN, pin }, limits);
+    };
+
+    beforeEach(async () => {
+      taken = 0;
+      open = new Set();
+      silent = createServer((socket) => {
+        taken += 1;
+        open.add(socket);
+        socket.on("close", () => open.delete(socket));
+        // Read, or it would never hear that the other end closed.
+        socket.resume();
+      });
+      await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    });
+
+    afterEach(async () => {
+      for (const socket of open) socket.destroy();
+      await new Promise((resolve) => silent.close(resolve));
+    });
+
+    it("leaves none of them open once their time is up", async () => {
+      const asking = reader(MOMENT_TO_ANSWER);
+      // Three reads at once, as each look at the router makes.
+      const reads = [asking.clients(), asking.devices(), asking.internet()];
+      await Promise.all(reads.map((read) => expect(read).rejects.toThrow(NETWORK_TEXT.routerTooSlow)));
+      expect(taken).toBe(reads.length);
+      await vi.waitFor(() => expect(open.size).toBe(0));
+    });
+
+    it("closes it at once when told to stop", async () => {
+      const asking = reader();
+      const reading = asking.clients();
+      await vi.waitFor(() => expect(open.size).toBe(1));
+      asking.cancel();
+      await expect(reading).rejects.toThrow(NETWORK_TEXT.routerReadStopped);
+      await vi.waitFor(() => expect(open.size).toBe(0));
+    });
   });
 
   it("takes a refused speed test as a no", async () => {

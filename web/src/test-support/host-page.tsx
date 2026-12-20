@@ -60,6 +60,7 @@ export const packageView: HostPackagesView = {
   facts: null,
   lifecycle: null,
   rebootRequired: false,
+  rebootUnconfirmed: false,
   checkedAt: null,
   refreshed: false,
   refreshProblem: null,

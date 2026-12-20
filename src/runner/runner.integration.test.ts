@@ -1,7 +1,7 @@
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import type { FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDockerEngine, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 import { FakeGotify } from "../../test/fakes/fake-gotify.js";
 import { FakeOllama, answer } from "../../test/fakes/fake-ollama.js";
@@ -47,6 +47,7 @@ describe("the runner, end to end", () => {
   let runnerPort: number;
   let token: string;
   let stopEvents: AbortController;
+  let eventsTaken: number;
 
   const listenRunnerServer = async (port = 0) => {
     runnerServer = await buildRunnerServer(
@@ -74,6 +75,7 @@ describe("the runner, end to end", () => {
     docker.add(exitedContainer("tika", { Config: { Image: "example/tika:1", Env: [], Labels: IN_PROJECT } }));
     docker.add(exitedContainer("npm"));
     stopEvents = new AbortController();
+    eventsTaken = 0;
   });
 
   afterEach(async () => {
@@ -89,7 +91,10 @@ describe("the runner, end to end", () => {
       dryRun?: boolean;
       controlPlaneUrl?: string | null;
       ollamaUrl?: string;
-      deadline?: number;
+      // When the runner stops waiting for the control plane's decision: said by the test, in place of a deadline.
+      stopsWaiting?: AbortSignal;
+      // As an event reaches the watcher, before it has waited for the container to settle.
+      whenTaken?: (guard: RemedyGuard) => void;
       settleMilliseconds?: number;
       // How time passes while a restarted container is watched: at once, unless a test says otherwise.
       watchTime?: { wait: (milliseconds: number) => Promise<unknown>; clock: () => number };
@@ -99,18 +104,21 @@ describe("the runner, end to end", () => {
     const guard = new RemedyGuard(PROTECTED);
     const controlPlaneUrl =
       options.controlPlaneUrl === undefined ? `https://localhost:${runnerPort}` : options.controlPlaneUrl;
-    const decider = new Decider(
-      controlPlaneUrl === null ? null : new ControlPlaneClient({ url: controlPlaneUrl, token, pin: null }),
-      () => ({
-        client: new OllamaClient(() => ({
-          url: options.ollamaUrl ?? ollama.url(),
-          model: "qwen3:4b-instruct",
-          contextTokens: 16_384,
-        })),
+    const controlPlaneClient =
+      controlPlaneUrl === null ? null : new ControlPlaneClient({ url: controlPlaneUrl, token, pin: null });
+    const { stopsWaiting } = options;
+    if (controlPlaneClient !== null && stopsWaiting !== undefined) {
+      const submitIncident = controlPlaneClient.submitIncident.bind(controlPlaneClient);
+      controlPlaneClient.submitIncident = (submission) => submitIncident(submission, stopsWaiting);
+    }
+    const decider = new Decider(controlPlaneClient, () => ({
+      client: new OllamaClient(() => ({
+        url: options.ollamaUrl ?? ollama.url(),
+        model: "qwen3:4b-instruct",
         contextTokens: 16_384,
-      }),
-      options.deadline,
-    );
+      })),
+      contextTokens: 16_384,
+    }));
     const watchTime = options.watchTime ?? instantTime();
     const dependencies: WatcherDependencies = {
       docker: dockerClient,
@@ -137,6 +145,8 @@ describe("the runner, end to end", () => {
     void (async () => {
       for await (const event of events) {
         watcher.handleEvent(event);
+        eventsTaken += 1;
+        options.whenTaken?.(guard);
       }
     })().catch(() => undefined);
     await docker.waitForEventStream();
@@ -144,6 +154,9 @@ describe("the runner, end to end", () => {
   };
 
   const die = (name: string) => docker.emit({ Type: "container", Action: "die", Actor: { Attributes: { name } } });
+  // Every event Docker has told of so far has reached the watcher: only then does asking whether it has settled say
+  // anything about them.
+  const taken = () => vi.waitFor(() => expect(eventsTaken).toBe(docker.emitted));
   const eventually = async (check: () => Promise<boolean>) => {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (await check()) {
@@ -161,7 +174,7 @@ describe("the runner, end to end", () => {
     ollama.handler = () => answer({ action: "restart", target: "paperless", diagnosis: "Transient database timeout." });
     const { watcher } = await startRunner();
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
 
     expect(docker.restarts).toEqual(["paperless"]);
@@ -182,6 +195,29 @@ describe("the runner, end to end", () => {
     expect(JSON.stringify(ollama.requests)).not.toContain(SECRET);
   });
 
+  it("heals a container whose logs Docker cannot give, and its incident says why they are missing", async () => {
+    ollama.handler = () => answer({ action: "restart", target: "paperless", diagnosis: "A one-off crash." });
+    docker.unreadableLogs.add("paperless");
+    const { watcher } = await startRunner();
+    die("paperless");
+    await taken();
+    await watcher.settled();
+    expect(docker.restarts).toEqual(["paperless"]);
+    const [unread] = await incidents();
+    expect(unread).toMatchObject({ status: "resolved", verdict: "restarted", decidedBy: "model" });
+    expect((await incidentDetail(unread!.id)).report).toMatchObject({
+      logs: "",
+      logsProblem: expect.stringContaining("configured logging driver does not support reading"),
+    });
+
+    // One that wrote nothing is told apart from it.
+    die("tika");
+    await taken();
+    await watcher.settled();
+    const silent = (await incidents()).find((incident) => incident.containerName === "tika");
+    expect((await incidentDetail(silent!.id)).report).toMatchObject({ logs: "", logsProblem: null });
+  });
+
   it("comes back to you when the container stops again within the minute after its restart", async () => {
     ollama.handler = () => answer({ action: "restart", target: "paperless", diagnosis: "Transient database timeout." });
     const time = instantTime();
@@ -200,7 +236,7 @@ describe("the runner, end to end", () => {
       },
     });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
 
     expect(docker.restarts).toEqual(["paperless"]);
@@ -236,7 +272,7 @@ describe("the runner, end to end", () => {
       },
     });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
 
     expect(docker.restarts).toEqual(["tika"]);
@@ -249,7 +285,7 @@ describe("the runner, end to end", () => {
     ollama.handler = () => answer({ action: "restart_dependency", target: "tika", diagnosis: "Tika is down." });
     const { watcher } = await startRunner({ dryRun: true });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.restarts).toEqual([]);
     expect(gotify.messages[0]).toMatchObject({ title: "Autoheal HP: paperless would restart" });
@@ -261,7 +297,7 @@ describe("the runner, end to end", () => {
     await runnerServer.close();
     const { watcher, decider } = await startRunner();
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.restarts).toEqual(["paperless"]);
     expect(decider.pendingHandled).toBe(1);
@@ -278,7 +314,7 @@ describe("the runner, end to end", () => {
     await runnerServer.close();
     const { watcher } = await startRunner({ ollamaUrl: "https://localhost:1" });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.restarts).toEqual([]);
     expect(gotify.messages[0]).toMatchObject({ title: "Autoheal HP: paperless needs you", priority: 8 });
@@ -293,7 +329,7 @@ describe("the runner, end to end", () => {
       decidedBy: "model",
     });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.restarts).toEqual([]);
     expect(gotify.messages[0]).toMatchObject({ title: "Autoheal HP: paperless needs you" });
@@ -305,7 +341,7 @@ describe("the runner, end to end", () => {
     docker.add(exitedContainer("paperless"), "calling tika with shared-with-paperless-1\nfailed\n");
     const { watcher } = await startRunner();
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     const [incident] = await incidents();
     expect((await incidentDetail(incident!.id)).report!.logs).toContain("[REDACTED:TIKA_API_KEY]");
@@ -319,7 +355,7 @@ describe("the runner, end to end", () => {
     const { watcher } = await startRunner();
     die("nightly-backup");
     die("web");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     const handled = await incidents();
     expect(handled.map((incident) => incident.containerName)).toEqual(["web"]);
@@ -327,13 +363,25 @@ describe("the runner, end to end", () => {
   });
 
   it("closes the control plane's record when the runner stops waiting and decides on its own", async () => {
+    // The control plane asks the model once it has the runner's request. The runner stops waiting at that question,
+    // and not at a moment by which its request may or may not have arrived; the question stays open meanwhile.
+    const stopsWaiting = new AbortController();
+    let questions = 0;
+    let answerTheFirst = () => undefined as void;
+    const firstHeld = new Promise<void>((resolve) => {
+      answerTheFirst = resolve;
+    });
     ollama.handler = async () => {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      questions += 1;
+      if (questions === 1) {
+        stopsWaiting.abort();
+        await firstHeld;
+      }
       return answer({ action: "restart", target: "paperless", diagnosis: "Crashed once." });
     };
-    const { watcher, decider } = await startRunner({ deadline: 50 });
+    const { watcher, decider } = await startRunner({ stopsWaiting: stopsWaiting.signal });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.restarts).toEqual(["paperless"]);
     await decider.flushOutbox();
@@ -347,14 +395,17 @@ describe("the runner, end to end", () => {
       (await incidentDetail(abandoned.id)).trace.some((event) => event.kind === "runner_gave_up"),
     );
     expect(gotify.messages).toHaveLength(1);
+    answerTheFirst();
   });
 
   it("stands aside when a person's action starts on the container while it settles", async () => {
     ollama.handler = () => answer({ action: "restart", target: "paperless", diagnosis: "Transient database timeout." });
-    const { watcher, dependencies } = await startRunner({ settleMilliseconds: 200 });
+    const { watcher, dependencies } = await startRunner({
+      settleMilliseconds: 200,
+      whenTaken: (guard) => guard.hold("paperless"),
+    });
     die("paperless");
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    dependencies.guard.hold("paperless");
+    await taken();
     await watcher.settled();
     dependencies.guard.release("paperless");
     expect(docker.restarts).toEqual([]);
@@ -367,7 +418,7 @@ describe("the runner, end to end", () => {
     die("paperless");
     docker.add(exitedContainer("tika", { State: { Status: "running", Running: true } }));
     die("tika");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await taken();
     await watcher.settled();
     expect(docker.inspected).toEqual(["tika"]);
     expect(await incidents()).toEqual([]);

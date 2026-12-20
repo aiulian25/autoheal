@@ -185,6 +185,8 @@ describe("staged immutable rollouts", () => {
       automatic: true,
       rollout: { targetReference: digest, expectedSourceContainerId: "1".repeat(64), requireStateless: true },
     });
+    // A person asked for it, yet it is a rollout's: it does not go ahead where its data cannot be copied first.
+    expect(canary).not.toHaveProperty("allowWithoutCheckpoint");
     expect(await work()).toEqual([]);
     // An ordinary update cannot attach a sequential mutable-tag run to this rollout job.
     const normal = await admin.post(apiPath(API_ROUTES.containerActions, { hostId, containerName: "canary" }), {

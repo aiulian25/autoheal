@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { cleansOn, controlOf, isDatabaseImage, nextCleanupAt, policyOf } from "./host-control.js";
+import type { OldImageView } from "../../shared/api.js";
+import { cleansOn, controlOf, imagesPastKeeping, isDatabaseImage, nextCleanupAt, policyOf } from "./host-control.js";
 
 const WINDOW = { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" };
 const LONDON = "Europe/Lisbon";
@@ -104,6 +105,28 @@ describe("what a container may have Autoheal do on its own", () => {
     ["ghcr.io/lmmendes/attic:2.7.0", false],
   ])("knows %s as a database's image: %s", (image, database) => {
     expect(isDatabaseImage(image)).toBe(database);
+  });
+});
+
+describe("the images containers ran before an update", () => {
+  const image = (id: string, keptByUpdate: boolean, unusedSince: number | null): OldImageView => ({
+    id,
+    tags: [],
+    repository: null,
+    sizeBytes: 1,
+    createdAt: 0,
+    keptByUpdate,
+    unusedSince,
+  });
+
+  it("have been kept long enough after three days, and so has one unused since before that was noted", () => {
+    const images = [
+      image("three-days", true, THURSDAY - 3 * DAY),
+      image("almost", true, THURSDAY - 3 * DAY + 1),
+      image("before-it-was-noted", true, null),
+      image("never-kept", false, THURSDAY - 30 * DAY),
+    ];
+    expect(imagesPastKeeping(images, THURSDAY)).toEqual(["three-days", "before-it-was-noted"]);
   });
 });
 

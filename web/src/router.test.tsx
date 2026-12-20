@@ -13,9 +13,6 @@ const fixtures = vi.hoisted(() => ({
   attention: "The Attention page",
 }));
 const REACT_ROUTER_FALLBACK = "Unexpected Application Error!";
-// A page's code loads the first time it is opened: in a test, while other files run, that first load can take over
-// the second a find waits by default.
-const FIRST_PAGE_LOAD = { timeout: 5_000 };
 
 // Two screens that throw while rendering, as one would given data in a shape it does not expect, and an Attention
 // page that needs no data to come back to.
@@ -41,6 +38,16 @@ vi.mock("./pages/board-page.js", async (importOriginal) => {
   loaded.add("board");
   return importOriginal<typeof import("./pages/board-page.js")>();
 });
+// The code of each page opened here. It arrives the first time its page is opened, and how long that takes is the
+// machine's affair, not the page's: with every other test file running it can take longer than any wait for a page
+// to be drawn. So a test asks for the code too, which waits for it however long it takes, and looks for the page
+// after.
+const pageCode = {
+  attention: () => import("./pages/attention-page.js"),
+  board: () => import("./pages/board-page.js"),
+  fleet: () => import("./pages/fleet-page.js"),
+  signIn: () => import("./pages/auth-pages.js"),
+};
 
 const session: SessionView = {
   user: { id: "u", username: "admin", mustChangePassword: false, totpEnabled: true },
@@ -83,20 +90,24 @@ afterEach(() => {
 
 it("loads a page's code the first time it is opened, not with the dashboard", async () => {
   const router = show(PATHS.home, session);
-  expect(await screen.findByText(fixtures.attention, {}, FIRST_PAGE_LOAD)).toBeTruthy();
+  await pageCode.attention();
+  expect(await screen.findByText(fixtures.attention)).toBeTruthy();
   expect(loaded.has("board")).toBe(false);
   await router.navigate(PATHS.board);
-  await waitFor(() => expect(loaded.has("board")).toBe(true), FIRST_PAGE_LOAD);
+  // Asked for by the page being opened: this test asks only after.
+  await waitFor(() => expect(loaded.has("board")).toBe(true));
+  await pageCode.board();
   // Drawn, not only loaded: its columns, and no notice that it failed.
   const column = TEXT.board.columns.needsYou.title;
-  expect(await screen.findByRole("region", { name: column }, FIRST_PAGE_LOAD)).toBeTruthy();
+  expect(await screen.findByRole("region", { name: column })).toBeTruthy();
   expect(screen.queryByText(TEXT.routeError.message)).toBeNull();
 });
 
 it("keeps the navigation and the session when a page fails to render, says so, and lets the person move on", async () => {
   const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
   const router = show(PATHS.hosts, session);
-  const notice = await screen.findByText(TEXT.routeError.message, {}, FIRST_PAGE_LOAD);
+  await pageCode.fleet();
+  const notice = await screen.findByText(TEXT.routeError.message);
   expect(notice.getAttribute("role")).toBe("alert");
   expect(screen.getByRole("navigation", { name: TEXT.nav.label })).toBeTruthy();
   expect(screen.getByRole("button", { name: TEXT.signOut })).toBeTruthy();
@@ -106,7 +117,8 @@ it("keeps the navigation and the session when a page fails to render, says so, a
   const page = within(screen.getByRole("main"));
   expect(page.getByRole("button", { name: TEXT.routeError.reload })).toBeTruthy();
   fireEvent.click(page.getByRole("link", { name: TEXT.nav.attention }));
-  expect(await screen.findByText(fixtures.attention, {}, FIRST_PAGE_LOAD)).toBeTruthy();
+  await pageCode.attention();
+  expect(await screen.findByText(fixtures.attention)).toBeTruthy();
   expect(screen.queryByText(TEXT.routeError.message)).toBeNull();
   expect(router.state.location.pathname).toBe(PATHS.home);
 });
@@ -114,7 +126,8 @@ it("keeps the navigation and the session when a page fails to render, says so, a
 it("shows the same notice, never a stack trace, when a screen outside the dashboard fails to render", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   show(PATHS.login, null);
-  const notice = await screen.findByText(TEXT.routeError.message, {}, FIRST_PAGE_LOAD);
+  await pageCode.signIn();
+  const notice = await screen.findByText(TEXT.routeError.message);
   expect(notice.closest("main")!.className).toBe("centered");
   expect(screen.queryByText(REACT_ROUTER_FALLBACK)).toBeNull();
   expect(document.querySelector("pre")).toBeNull();
@@ -122,5 +135,5 @@ it("shows the same notice, never a stack trace, when a screen outside the dashbo
 
 it("leads nowhere from the address the Users page had: Autoheal is one person's", async () => {
   show("/users", session);
-  expect(await screen.findByText(TEXT.notFound, {}, FIRST_PAGE_LOAD)).toBeTruthy();
+  expect(await screen.findByText(TEXT.notFound)).toBeTruthy();
 });

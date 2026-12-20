@@ -66,6 +66,18 @@ describe("buildPrompt", () => {
     expect(prompt.userPrompt).not.toContain("compose project");
   });
 
+  it("says that the logs could not be read, rather than showing none, and leaves out why: it is no clue", () => {
+    const logsProblem = "configured logging driver does not support reading";
+    const { userPrompt } = buildPrompt({ ...report(""), logsProblem }, 16_384);
+    expect(userPrompt).toMatch(/\nIts last log lines could not be read\. Decide without them: .+$/);
+    expect(userPrompt).not.toContain("<<<LOGS");
+    expect(userPrompt).not.toContain(logsProblem);
+
+    const wroteNothing = buildPrompt(report(""), 16_384).userPrompt;
+    expect(wroteNothing.endsWith("<<<LOGS\n\nLOGS>>>")).toBe(true);
+    expect(wroteNothing).not.toContain("could not be read");
+  });
+
   it("identifies the instructions, not the incident", () => {
     expect(buildPrompt(report("a"), 16_384).promptHash).toBe(buildPrompt(report("b"), 16_384).promptHash);
     expect(buildPrompt(report("a"), 16_384, "other rules").promptHash).not.toBe(

@@ -104,6 +104,8 @@ export class NetworkWatch {
   private logWindow = { second: 0, lines: 0 };
   private logRefused: { sender: string; at: number; lines: number } | null = null;
   private receiver: Socket | null = null;
+  // From the start to the stop: a receiver lost in between is opened again.
+  private listening = false;
   private readonly logSenders: RouterLogSenders;
   // The router a poll under way is reading.
   private polling: RouterAdapter | null = null;
@@ -139,6 +141,7 @@ export class NetworkWatch {
 
   // One poll at a time: a minute that finds the last one still reading lets it be, and the next minute reads.
   async tick() {
+    this.openReceiver();
     if (this.polling !== null) return;
     const adapter = this.dependencies.settings.adapter();
     if (adapter === null) {
@@ -304,19 +307,41 @@ export class NetworkWatch {
 
   /** Listens only if asked to, and only to the router's own addresses. */
   startLogReceiver() {
+    this.listening = true;
+    this.openReceiver();
+  }
+
+  stopLogReceiver() {
+    this.listening = false;
+    this.receiver?.close();
+    this.receiver = null;
+  }
+
+  /**
+   * Lets the socket go, still listening: the next minute opens another. Before a restore, as what a socket hears is
+   * taken for work of the moment it was opened in, and a restore refuses the work of every moment before it: a line
+   * heard on the old socket afterwards would be refused where nothing catches it.
+   */
+  releaseLogReceiver() {
+    if (this.receiver !== null) this.letGo(this.receiver);
+  }
+
+  private openReceiver() {
     const { logPort } = this.dependencies;
-    if (logPort == null || this.receiver !== null) return;
+    if (!this.listening || logPort == null || this.receiver !== null) return;
     const socket = createSocket("udp4");
     socket.on("message", (message, sender) => this.logLine(String(message), sender.address));
-    socket.on("error", () => socket.close());
+    socket.on("error", () => this.letGo(socket));
     socket.bind(logPort);
     this.receiver = socket;
     void this.logSenders.refresh();
   }
 
-  stopLogReceiver() {
-    this.receiver?.close();
+  // A socket that failed, as on a port something else holds: the next minute opens another in its place.
+  private letGo(socket: Socket) {
+    if (this.receiver !== socket) return;
     this.receiver = null;
+    socket.close();
   }
 
   /** One line from the network: refused unless from the router, capped in length and in rate, and only ever counted. */
@@ -336,12 +361,17 @@ export class NetworkWatch {
     // Scans from outside would fill the table one address at a time, so they count as one.
     const source = LOCAL_ADDRESS.test(flow.source) ? flow.source : OUTSIDE;
     const destination = LOCAL_ADDRESS.test(flow.destination) ? flow.destination : OUTSIDE;
-    if (!flow.blocked) this.noteFirstCrossing(source, destination, at);
-    this.store.addFlow(at, source, destination, flow.port, flow.blocked);
+    const firstCrossing = !flow.blocked && this.neverCrossed(source, destination);
+    const keptApart = this.store.addFlow(at, source, destination, flow.port, flow.blocked);
+    // Told only of a flow that is kept: one that is not would cross for the first time again at its every line.
+    if (firstCrossing && keptApart) this.noteFirstCrossing(source, destination, at);
+  }
+
+  private neverCrossed(source: string, destination: string) {
+    return source !== OUTSIDE && destination !== OUTSIDE && !this.store.flowSeenBefore(source, destination);
   }
 
   private noteFirstCrossing(source: string, destination: string, at: number) {
-    if (source === OUTSIDE || destination === OUTSIDE || this.store.flowSeenBefore(source, destination)) return;
     const rows = this.store.devices();
     const from = rows.find(({ ip }) => ip === source);
     const to = rows.find(({ ip }) => ip === destination);
@@ -542,6 +572,7 @@ export class NetworkWatch {
         isNew: !latest?.confirmed && !knownForwards.has(`${name}|${detail}`),
       })),
       blocked7Days: logging ? this.store.blockedSince(at - NETWORK_PERIODS.week) : null,
+      linesNotByFlow7Days: logging ? this.store.linesNotByFlow(at - NETWORK_PERIODS.week) : 0,
       crossing: flows
         .filter(({ source, destination }) => source !== OUTSIDE && destination !== OUTSIDE)
         .map(({ source, destination, port, lines, blocked }) => ({

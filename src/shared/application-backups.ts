@@ -18,6 +18,8 @@ export const APPLICATION_BACKUPS = {
   // A writer review stays good for this long: a restore must follow it at once.
   reviewMilliseconds: 60_000,
   format: "autoheal-application-rsync-v1",
+  // A restored database is checked as a copy of this name in the helper's own work folder.
+  integrityCopyName: "sqlite-check",
 } as const;
 // An artifact in transit is one tar entry of this name holding an age file, checked once this much of it has arrived.
 export const APPLICATION_ARTIFACT = {

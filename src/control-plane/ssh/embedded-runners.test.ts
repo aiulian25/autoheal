@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FakeDockerEngine } from "../../../test/fakes/fake-docker-engine.js";
 import type { FakeSshServer } from "../../../test/fakes/fake-ssh-server.js";
 import type { TestClient, TestControlPlane } from "../../../test/support/control-plane.js";
@@ -64,7 +64,10 @@ describe("an SSH host's runner inside the control plane", () => {
       await startEmbeddedSshHost());
   });
 
-  afterEach(() => stop());
+  afterEach(() => {
+    vi.useRealTimers();
+    return stop();
+  });
 
   const host = async () =>
     (await admin.get(API_ROUTES.hosts)).json<HostView[]>().find((candidate) => candidate.id === hostId)!;
@@ -184,8 +187,11 @@ describe("an SSH host's runner inside the control plane", () => {
     await until(host, (latest) => latest.lastHeartbeatAt !== lastHeartbeat);
   });
 
-  // The host's date, as far from the control plane's clock as given, and systemd's list of what runs there.
+  // The host's date, as far from the control plane's clock as given, and systemd's list of what runs there. This
+  // process's own clock stands still at the control plane's meanwhile: its runner reads the difference against that
+  // clock, and running on, it added the time a report took, a second of it on a busy machine.
   const hostClockOff = (milliseconds: number, runningUnits: readonly string[]) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: controlPlane.clock.now });
     const reading = controlPlane.clock.now + milliseconds;
     const answered = server.exec;
     server.exec = (command) =>
@@ -456,8 +462,15 @@ describe("an SSH host's runner inside the control plane", () => {
     handedOver({ at: Date.now() });
     await admin.put(apiPath(API_ROUTES.sshHostRoot, { hostId }), { password: "alex's own" });
     await until(host, (view) => view.ssh?.reason?.includes("needs operator reconciliation") === true);
-    // What the session keeps open of its own: each try has to give back what it opened, or sshd soon refuses more.
-    const kept = server.openSessions;
+    // Each try has to give back what it opened, or sshd soon refuses more: once it is over, the session has nothing
+    // open. The reason shows before the host has seen the failed start's file channel closed, and a try asked for
+    // while a start is still under way is not made: so each is over once the host says so, not before.
+    const givenBack = () =>
+      until(
+        () => server.openSessions,
+        (open) => open === 0,
+      );
+    await givenBack();
     for (let tries = 0; tries < 4; tries += 1) {
       const before = server.sftpRequests;
       runners.tick();
@@ -465,10 +478,7 @@ describe("an SSH host's runner inside the control plane", () => {
         () => server.sftpRequests,
         (requests) => requests > before,
       );
-      await until(
-        () => server.openSessions,
-        (open) => open <= kept,
-      );
+      await givenBack();
     }
     // Still the full runner it tries, its Docker still asked for: not the host's system alone, for want of a channel.
     expect((await host()).ssh?.reason).toContain("needs operator reconciliation");

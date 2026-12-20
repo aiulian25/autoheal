@@ -157,6 +157,9 @@ export const joinRequestSchema = z
 export type JoinRequest = z.infer<typeof joinRequestSchema>;
 
 const containerName = z.string().min(1).max(REPORT_LIMITS.nameCharacters);
+// What a host says of its containers by name: of no more of them than it may report, as a list of them is held to.
+const perContainer = <Value extends z.ZodType>(value: Value) =>
+  z.record(containerName, value).refine((named) => Object.keys(named).length <= REPORT_LIMITS.containers);
 const byteCount = z.number().int().min(0);
 const timestamp = z.number().int().positive().nullable();
 const count = z.number().int().min(0);
@@ -477,12 +480,12 @@ export const heartbeatSchema = z.object({
   eventStreamConnected: z.boolean(),
   protectedContainers: z.array(containerName).max(REPORT_LIMITS.containers),
   // Restarts used per container in the current window.
-  restartBudget: z.record(containerName, z.number().int().min(0)),
+  restartBudget: perContainer(z.number().int().min(0)),
   // Why it restarts nothing on its own just now; null while it may, absent from runners from before it.
   recoveryHold: recoveryHoldSchema.nullable().optional(),
   // The containers whose restarts are used up, or that Autoheal waits on; absent from runners from before it,
   // which take no reset either.
-  restartWait: z.record(containerName, restartWaitSchema).optional(),
+  restartWait: perContainer(restartWaitSchema).optional(),
   // Null when the host could not be read this time; the dashboard keeps showing the last good one.
   host: hostHealthSchema.nullable(),
   // Every container on the host, every time: a full picture can't drift the way changes can.

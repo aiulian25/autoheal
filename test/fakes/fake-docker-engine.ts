@@ -98,6 +98,8 @@ export class FakeDockerEngine {
   readonly volumes = new Map<string, DockerVolume>();
   readonly containers = new Map<string, ContainerDetails>();
   readonly logs = new Map<string, string>();
+  // Containers whose logs Docker refuses to give, as it does where logging is turned off.
+  readonly unreadableLogs = new Set<string>();
   readonly stats = new Map<string, ContainerStatsSample>();
   readonly restarts: string[] = [];
   // Holds a restart's answer until it settles, for a test that needs a runner's work still going.
@@ -130,6 +132,8 @@ export class FakeDockerEngine {
   readonly pulls: string[] = [];
   // What a pull was given for a private registry, as Docker reads it: by image, decoded from its own header.
   readonly pullCredentials = new Map<string, { username: string; password: string; serveraddress: string }>();
+  // How many events it has told of, to know when a runner has taken them all.
+  emitted = 0;
   private readonly streams = new Set<ServerResponse>();
   // How many times an event stream was opened, and the container list asked for.
   eventStreamsOpened = 0;
@@ -195,6 +199,7 @@ export class FakeDockerEngine {
   }
 
   emit(event: DockerEvent) {
+    this.emitted += 1;
     for (const stream of this.streams) {
       stream.write(`${JSON.stringify(event)}\n`);
     }
@@ -562,6 +567,9 @@ export class FakeDockerEngine {
       return json(200, this.stats.get(name) ?? {});
     }
     if (match[2] === "logs") {
+      if (this.unreadableLogs.has(name)) {
+        return json(501, { message: "configured logging driver does not support reading" });
+      }
       response.writeHead(200);
       return response.end(frame(this.logs.get(name) ?? ""));
     }

@@ -4,6 +4,7 @@ import { API_ERRORS, type RecoveryCodesView, type TotpSetupView } from "../../sh
 import {
   AUDIT_ACTIONS,
   SECOND_FACTOR_MAXIMUM_FAILURES,
+  SIGN_IN_STEP,
   TARGET_USER,
   TOTP_ALLOWED_DRIFT_STEPS,
   TOTP_CODE_PATTERN,
@@ -207,7 +208,7 @@ export class SecondFactorService {
   // A code from the authenticator in use, or an unused recovery code. Wrong ones count as failed
   // sign-ins, so no page here gives free guesses.
   private checkCode(user: UserRow, code: string, context: RequestContext): CodeCheck {
-    const retryAfterSeconds = this.throttle.retryAfterSeconds(user.username, context.ip);
+    const retryAfterSeconds = this.throttle.retryAfterSeconds(user.username, context.ip, SIGN_IN_STEP.secondStep);
     if (retryAfterSeconds > 0) {
       return { kind: "throttled", retryAfterSeconds };
     }
@@ -217,7 +218,7 @@ export class SecondFactorService {
     const totpSecret = isTotpCode && user.totpSecret !== null ? this.opened(user.totpSecret) : null;
     const step = totpSecret === null ? null : matchTotp(totpSecret, typed, this.clock(), user.totpLastStep);
     const passed = step !== null || usedRecoveryCode;
-    this.throttle.record(user.username, context.ip, passed);
+    this.throttle.record(user.username, context.ip, passed, SIGN_IN_STEP.secondStep);
     if (!passed) {
       const failure =
         totpSecret === null

@@ -161,7 +161,7 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
     const changed = services.inventoryService.recordHeartbeat(request.runnerHost!, heartbeat);
     if (heartbeat.stackDrift !== undefined) services.stackDrift.record(request.runnerHost!.id, heartbeat.stackDrift);
     services.live.publish({ kind: LIVE_EVENT.inventory, hostId: request.runnerHost!.id, changed });
-    services.jobsService.noteBoot(request.runnerHost!, heartbeat.host?.bootId);
+    services.jobsService.noteBoot(request.runnerHost!);
     if (heartbeat.probeResults !== undefined) {
       services.probes.recordReports(request.runnerHost!.id, heartbeat.probeResults);
     }

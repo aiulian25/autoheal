@@ -7,6 +7,7 @@ import {
   API_ROUTES,
   INCIDENT_QUERY,
   apiPath,
+  staleHealthAt,
   type HostHealthView,
   type HostView,
   type IncidentSummaryView,
@@ -61,7 +62,6 @@ import { PowerButtons, PowerStrip } from "./host-power.js";
 import { CheckUpdates, TerminalButton } from "./host-page-actions.js";
 import { DiskWarning, DockerLost, InPlaceWaiting, ContainersStale, ReportTrimmed } from "./host-notices.js";
 import { HostTabs } from "./host-tabs.js";
-import { staleHealthAt } from "./host-dial-values.js";
 
 const taskLink = (taskId: string) => apiPath(PATHS.task, { taskId });
 

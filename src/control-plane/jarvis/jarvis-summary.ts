@@ -10,7 +10,7 @@ import {
   type JarvisSummary,
 } from "../../shared/jarvis.js";
 import { isCounted } from "../inventory/host-views.js";
-import { isBuildContainer, kindOf, type JarvisCandidate } from "./jarvis-filter.js";
+import { isBuildContainer, isKnown, kindOf, type JarvisCandidate } from "./jarvis-filter.js";
 
 type Facts = { say: string[]; text: string[] };
 
@@ -39,7 +39,9 @@ function concerns(containers: readonly ContainerView[], tasks: readonly JarvisCa
   }
   const hostsOf = (kind: string) => [
     ...new Set(
-      tasks.filter(({ detectorKey }) => kindOf(detectorKey) === kind).map(({ hostLabel }) => safeName(hostLabel)),
+      tasks
+        .filter((task) => kindOf(task.detectorKey) === kind && isKnown(task))
+        .map(({ hostLabel }) => safeName(hostLabel)),
     ),
   ];
   const told = (hosts: readonly string[], sentence: (names: string) => string) => {

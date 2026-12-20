@@ -1,7 +1,7 @@
 import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { utils } from "ssh2";
 import { FakeDockerEngine } from "../../../test/fakes/fake-docker-engine.js";
 import { FakeSshServer } from "../../../test/fakes/fake-ssh-server.js";
@@ -49,6 +49,7 @@ describe("an SSH host's session", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     sessions.splice(0).forEach((session) => session.close());
     await server.stop();
     engine.close();
@@ -248,6 +249,9 @@ describe("an SSH host's session", () => {
       expect(await files.readText("/text")).toBeNull();
       expect(await files.readEnd("/text", 10)).toBeNull();
       server.stallFiles = false;
+      // The host answers this one, so the time a read is given must not run out on it. A fifth of a second can, on a
+      // machine too busy with other tests to get to this one in that time: the clock that counts it stands still.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       expect(await files.readText("/text")).toBe("hello");
     });
 

@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { copyFile, lstat, mkdir, open, readdir, readlink, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Decrypter, Encrypter } from "age-encryption";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { APPLICATION_BACKUPS, applicationPlanDefinitionSchema } from "../shared/application-backups.js";
-import { CHECKPOINT } from "../shared/constants.js";
+import { CHECKPOINT, SQLITE_READ_WITH } from "../shared/constants.js";
 import { requireCopier, runCopier, scanMount } from "./volume-copy.js";
 
 const flags = [
@@ -104,6 +104,21 @@ async function validateRoots(roots: ApplicationCopyRoots) {
   }
   await requireCopier(roots.program ?? CHECKPOINT.copyProgram);
   await mkdir(roots.work, { recursive: true });
+}
+/**
+ * A restored database copied into the helper's own work folder, with what SQLite reads beside it. Opened where it was
+ * put back, a database in WAL mode gets a -shm and a -wal even from a reader, and the mount then holds what its backup
+ * never did.
+ */
+async function copyToCheck(path: string, work: string) {
+  const copy = join(work, APPLICATION_BACKUPS.integrityCopyName);
+  const there = new Set(await readdir(dirname(path)));
+  const readWith = SQLITE_READ_WITH.filter((suffix) => there.has(`${basename(path)}${suffix}`));
+  for (const suffix of ["", ...readWith]) {
+    if (!(await lstat(`${path}${suffix}`)).isFile()) throw new Error("SQLite integrity path must be a regular file.");
+    await copyFile(`${path}${suffix}`, `${copy}${suffix}`, constants.COPYFILE_EXCL);
+  }
+  return copy;
 }
 /** Plaintext batches exist only in the helper's bounded tmpfs; both manifest and payload are age encrypted. */
 export async function captureApplication(roots: ApplicationCopyRoots, recipient: string) {
@@ -229,13 +244,13 @@ export async function restoreApplication(
     if (!root) throw new Error("SQLite integrity mount is missing.");
     const path = resolve(root, sqlite.path);
     if (!path.startsWith(`${resolve(root)}/`)) throw new Error("SQLite path is outside the restored mount.");
-    // Refuse symlink traversal, then open an immutable isolated file. No SQL, extensions or paths come from a model.
+    // Refuse symlink traversal, then open an isolated copy. No SQL, extensions or paths come from a model.
     let current = root;
     for (const segment of sqlite.path.split("/")) {
       current = join(current, segment);
       if ((await lstat(current)).isSymbolicLink()) throw new Error("SQLite integrity path cannot contain symlinks.");
     }
-    const db = new Database(path, { readonly: true, fileMustExist: true });
+    const db = new Database(await copyToCheck(path, roots.work), { readonly: true, fileMustExist: true });
     try {
       db.pragma("trusted_schema = OFF");
       if (db.pragma("integrity_check", { simple: true }) !== "ok")

@@ -63,6 +63,16 @@ describe("a runner whose join code works once", () => {
     expect(traded).toHaveLength(1);
   });
 
+  it("trades it knowing the control plane as it will after: with the authorities its configuration was given", async () => {
+    const given = ["an authority's certificate"];
+    const shown: (readonly string[])[] = [];
+    const redeemSeeing = async (_code: EnrolmentDetails, _token: string, authorities: readonly string[]) => {
+      shown.push(authorities);
+    };
+    await withRunnerToken({ ...configWith(FIRST), givenAuthorities: given }, docker, redeemSeeing, noPause);
+    expect(shown).toEqual([given]);
+  });
+
   it("trades a new code put in its .env, keeping each code's token apart", async () => {
     const first = await withRunnerToken(configWith(FIRST), docker, redeem, noPause);
     const second = await withRunnerToken(configWith(SECOND), docker, redeem, noPause);

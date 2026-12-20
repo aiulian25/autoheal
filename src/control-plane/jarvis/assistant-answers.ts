@@ -50,6 +50,7 @@ export function sameCode(kept: string | null, given: string): boolean {
 export function refusalWords(code: ApiErrorCode, host: string, replies: JarvisReplies) {
   if (code === API_ERRORS.handsOff) return replies.handsOff(host);
   if (code === API_ERRORS.hostPackagesBusy) return replies.busy(host);
+  if (code === API_ERRORS.rebootNotConfirmed) return replies.restartNotConfirmed(host);
   return GONE.includes(code) ? replies.gone : replies.notHandedOver;
 }
 

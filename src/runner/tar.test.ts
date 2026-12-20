@@ -14,6 +14,8 @@ const streamOf = (archive: Buffer, pieceBytes = 100) =>
   );
 
 const OWNER = { uid: 1000, gid: 1001 };
+// Past the seven octal digits a header's owner fields hold: what a directory service or a user namespace hands out.
+const FAR_OWNER = { uid: 1_000_650_000, gid: 3_000_000_000 };
 
 describe("the tar archives Docker's archive calls speak", () => {
   it("writes one file that tar itself unpacks, with its owner and mode, and reads it back", async () => {
@@ -76,5 +78,56 @@ describe("the tar archives Docker's archive calls speak", () => {
     expect(recorded!.content!.toString()).toBe(bytes.toString());
     expect(counted!.header.size).toBe(bytes.length);
     expect(counted!.content!.toString()).toBe(bytes.toString());
+  });
+
+  it("keeps an owner whose numbers are past what a header's own fields hold, as tar reads them and as it does", async () => {
+    const archive = singleEntryArchive(
+      { name: "paperless.env", type: TAR.types.file, mode: 0o640, ...FAR_OWNER },
+      Buffer.from("x"),
+    );
+
+    expect(execFileSync("tar", ["-tvf", "-", "--numeric-owner"], { input: archive }).toString()).toMatch(
+      /^-rw-r----- 1000650000\/3000000000\s+1 .* paperless\.env\n$/u,
+    );
+    expect((await readFirstEntry(streamOf(archive), 1024))!.header).toMatchObject({
+      name: "paperless.env",
+      ...FAR_OWNER,
+      size: 1,
+    });
+  });
+
+  it("keeps such an owner beside a name that needs a record of its own", async () => {
+    const name = `${"ä".repeat(60)}.txt`;
+    const archive = singleEntryArchive({ name, type: TAR.types.file, mode: 0o644, ...FAR_OWNER }, Buffer.from("x"));
+
+    expect(execFileSync("tar", ["-tvf", "-", "--numeric-owner"], { input: archive }).toString()).toMatch(
+      new RegExp(`^-rw-r--r-- 1000650000/3000000000\\s+1 .* ${name}\\n$`, "u"),
+    );
+    expect((await readFirstEntry(streamOf(archive, 7), 1024))!.header).toMatchObject({ name, ...FAR_OWNER });
+  });
+
+  it("takes an owner from its PAX records, as Go writes one its header cannot hold, leaving 0 there", async () => {
+    const fromDocker = Buffer.concat([
+      paxHeader([
+        ["uid", String(FAR_OWNER.uid)],
+        ["gid", String(FAR_OWNER.gid)],
+      ]),
+      ustarHeader("paperless.env", TAR.types.file, 1),
+      content(Buffer.from("x")),
+      END_OF_ARCHIVE,
+    ]);
+
+    expect((await readFirstEntry(streamOf(fromDocker), 1024))!.header).toMatchObject(FAR_OWNER);
+  });
+
+  it("reads an owner nobody can make a number of as no owner at all, never as root", async () => {
+    const unreadable = Buffer.concat([
+      paxHeader([["uid", "-1"]]),
+      ustarHeader("paperless.env", TAR.types.file, 1),
+      content(Buffer.from("x")),
+      END_OF_ARCHIVE,
+    ]);
+
+    expect((await readFirstEntry(streamOf(unreadable), 1024))!.header.uid).toBeNaN();
   });
 });

@@ -11,6 +11,7 @@ import type { SshHostSettings } from "./ssh-hosts.js";
 import {
   CONTAINER_STATE_RESTARTING,
   CONTAINER_STATE_RUNNING,
+  HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   IGNORE_EVERY_VERSION,
   RESTART_CHOICE,
   SSH_STATE,
@@ -543,6 +544,8 @@ export const API_ERRORS = {
   hostPackagesBusy: "host_packages_busy",
   // An upgrade may name only what the host's last check offered.
   packagesNotOffered: "packages_not_offered",
+  // A reminder's reboot is taken only while the host itself says it needs one.
+  rebootNotConfirmed: "reboot_not_confirmed",
   // A tick the host's .env, the container's label or the database rule fixes.
   controlLocked: "control_locked",
   // A removal may name only images the host's runner last reported unused.
@@ -1068,6 +1071,17 @@ export const isStoppable = ({ state }: Pick<ContainerView, "state">) =>
 export const heldBackBy = (host: HostView): readonly InterruptedOperationView[] =>
   host.ssh?.state === SSH_STATE.connected ? host.ssh.interrupted : [];
 
+/** When the host's system details were read, while they are older than its last report allows; null while current. */
+export function staleHealthAt({ healthAt, lastHeartbeatAt }: Pick<HostView, "healthAt" | "lastHeartbeatAt">) {
+  const readAt = healthAt ?? null;
+  if (readAt === null || lastHeartbeatAt === null) return null;
+  return lastHeartbeatAt - readAt > HOST_HEALTH_STALE_AFTER_MILLISECONDS ? readAt : null;
+}
+
+/** The host says now that it needs a reboot: what its warning, its reminder and its button on every page go by. */
+export const needsRebootNow = (view: HostPackagesView | undefined) =>
+  view !== undefined && view.rebootRequired && !view.rebootUnconfirmed;
+
 /** A newer image waits behind its tag, and its label lets someone update it. */
 export const hasUpdate = (container: ContainerView) =>
   container.update.status === UPDATE_STATUS.available && container.update.policy !== UPDATE_POLICY.off;
@@ -1386,6 +1400,8 @@ export interface IncidentDetailView extends IncidentSummaryView {
     knownContainers: string[];
     protectedContainers: string[];
     logs: string;
+    // Why Docker could not give the logs; null when it could, and from runners from before it.
+    logsProblem: string | null;
     // Its compose project, and the others in it as Docker showed them; none from runners from before them.
     composeProject: string | null;
     neighbours: { name: string; status: string; logs: string | null }[];
@@ -1673,6 +1689,9 @@ export interface TaskSummaryView {
   heldBecause: HeldReason | null;
   // What a detector opened it about, where a page draws that kind its own way; null for the rest.
   about: TaskAbout | null;
+  // On the board, for a reboot its host does not say now that it needs: it waits for the host's next check, and asks
+  // nothing of anyone meanwhile. Absent otherwise.
+  awaitingHost?: boolean;
   // Put off by a person until then: it waits among what was noticed. Null when it is not, or no longer.
   snoozedUntil: number | null;
   // The incident that opened it, or the newest one that joined it.
@@ -1920,8 +1939,12 @@ export interface HostPackagesView {
   hostId: string;
   // What the host's files say; null until its runner reports them.
   facts: PackageFacts | null;
-  // The host, or dnf since it last booted, says a reboot is needed, with or without naming packages.
+  // The host's last word is that it needs a reboot: its marker, a newer kernel installed, or dnf since it last booted,
+  // with or without naming packages.
   rebootRequired: boolean;
+  // Whether that still holds is for its next usable reading to say: it is quiet, could not be read lately, or goes down
+  // for the reboot asked of it. Nothing offers a reboot meanwhile.
+  rebootUnconfirmed: boolean;
   // Null when endoflife.date does not know the host's release.
   lifecycle: LifecycleView | null;
   // The last check; null before the first.

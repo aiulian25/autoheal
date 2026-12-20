@@ -32,6 +32,7 @@ describe("an SSH host's runner configuration", () => {
       controlPlane: { ...CONTROL_PLANE, token: "the host's runner token" },
       enrolment: null,
       joinFile: null,
+      givenAuthorities: [],
       publicBaseUrl: null,
       ollama: null,
       gotify: null,

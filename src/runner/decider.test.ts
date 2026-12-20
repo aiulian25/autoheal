@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { SilentServer } from "../../test/fakes/silent-server.js";
 import { OllamaClient } from "../ollama/ollama-client.js";
 import type { IncidentSubmission, Outcome } from "../shared/protocol.js";
 import { ControlPlaneClient, ControlPlaneError } from "./control-plane-client.js";
@@ -56,6 +57,19 @@ describe("the outbox of incidents handled while the control plane was away", () 
     expect(sent).toEqual(["accepted", "later", "refused", "rate-limited"]);
     expect(decider.pendingHandled).toBe(0);
   });
+});
+
+it("decides on its own when the control plane takes its connection and says nothing", async () => {
+  const silent = await SilentServer.start();
+  const controlPlane = new ControlPlaneClient({ url: silent.url(), token: "unused", pin: "the-key-it-joined-by" });
+  const decider = new Decider(controlPlane, () => null, 200);
+
+  await expect(decider.decide(submissionFor("app"))).resolves.toMatchObject({
+    incidentId: null,
+    decidedBy: "agent_fallback",
+  });
+
+  await silent.close();
 });
 
 it("retries a known incident outcome after delivery fails", async () => {

@@ -6,7 +6,9 @@ import {
   composeAgrees,
   editedCompose,
   editedImageTag,
+  howComposeDisagrees,
   isEmptyChange,
+  leavesOthersAlone,
   servicesMovedByTag,
   settingsChange,
   type SettingsChange,
@@ -275,6 +277,81 @@ volumes:
   });
 });
 
+describe("a value that is not the edited service's alone", () => {
+  const set = (name: string, value: string) => ({ environment: { set: [{ name, value }], removed: [] } });
+  const taken = (name: string) => ({ environment: { set: [], removed: [name] } });
+  const SHARED_ENV = "TZ=Europe/Lisbon\n";
+  const sharing = (wiki: string, db: string) =>
+    `services:\n  wiki:\n    image: wiki:2\n${wiki}  db:\n    image: postgres:16\n${db}`;
+  const OWN_VARIABLE = "    environment:\n      - TZ=${TZ}\n";
+  const STACK_ENV = `${FOLDER}/stack.env`;
+  const NAMES_STACK_ENV = "    env_file: stack.env\n";
+
+  it.each([
+    ["another service reads the same variable", sharing(OWN_VARIABLE, OWN_VARIABLE)],
+    ["another service builds a longer value of it", sharing(OWN_VARIABLE, "    command: serve --zone $TZ\n")],
+    ["another service leaves it to the shell", sharing(OWN_VARIABLE, "    environment:\n      - TZ\n")],
+    ["another service leaves it to the shell, in a map", sharing(OWN_VARIABLE, "    environment:\n      TZ:\n")],
+    ["another service is handed the whole .env", sharing(OWN_VARIABLE, "    env_file: .env\n")],
+    [
+      "the service itself reads it in a second place",
+      sharing(`${OWN_VARIABLE}    labels:\n      zone: "\${TZ:-Etc/UTC}"\n`, ""),
+    ],
+    ["a part of the file outside its services reads it", `${sharing(OWN_VARIABLE, "")}x-zone: \${TZ}\n`],
+  ])("is left as it was when %s, and says whose it is", (_what, file) => {
+    const result = edit(set("TZ", "Asia/Tokyo"), file, [[ENV, SHARED_ENV]]);
+    expect(result).toEqual({ problem: COMPOSE_EDIT_PROBLEMS.readElsewhere("TZ") });
+  });
+
+  it.each([
+    ["a variable of a longer name", "    environment:\n      - ZONE=${TZ_NAME}\n      - OTHER=$TZ2\n"],
+    ["a doubled dollar, which is a dollar", "    environment:\n      - NOTE=$$TZ and $${TZ}\n"],
+    ["a line that is a comment", "    # environment:\n    #   - TZ=${TZ}\n"],
+    ["the same name with a value of its own", "    environment:\n      - TZ=Etc/UTC\n"],
+  ])("is changed in the .env when all another service has is %s", (_what, db) => {
+    const result = edited(set("TZ", "Asia/Tokyo"), sharing(OWN_VARIABLE, db), [[ENV, SHARED_ENV]]);
+    expect(result.envTexts.get(ENV)).toBe("TZ=Asia/Tokyo\n");
+  });
+
+  it("is left as it was when the service leaves it to the shell and another reads it", () => {
+    const file = sharing("    environment:\n      - TZ\n", OWN_VARIABLE);
+    expect(edit(set("TZ", "Asia/Tokyo"), file, [[ENV, SHARED_ENV]]).problem).toBe(
+      COMPOSE_EDIT_PROBLEMS.readElsewhere("TZ"),
+    );
+  });
+
+  it("is left in a settings file another service names too, whether changed or taken away", () => {
+    const file = sharing(NAMES_STACK_ENV, NAMES_STACK_ENV);
+    const envs: [string, string][] = [[STACK_ENV, "FROM_FILE=1\n"]];
+
+    expect(edit(set("FROM_FILE", "2"), file, envs).problem).toBe(COMPOSE_EDIT_PROBLEMS.readElsewhere("FROM_FILE"));
+    expect(edit(taken("FROM_FILE"), file, envs).problem).toBe(COMPOSE_EDIT_PROBLEMS.readElsewhere("FROM_FILE"));
+  });
+
+  it("is changed and taken away in a settings file only the service names", () => {
+    const file = sharing(NAMES_STACK_ENV, "    env_file: other.env\n");
+    const envs: [string, string][] = [[STACK_ENV, "FROM_FILE=1\nKEPT=1\n"]];
+
+    expect(edited(set("FROM_FILE", "2"), file, envs).envTexts.get(STACK_ENV)).toBe("FROM_FILE=2\nKEPT=1\n");
+    expect(edited(taken("FROM_FILE"), file, envs).envTexts.get(STACK_ENV)).toBe("KEPT=1\n");
+  });
+
+  describe("a new password whose name another service already reads", () => {
+    const file = sharing("", "    environment:\n      - API_TOKEN=${API_TOKEN}\n");
+
+    it("is refused when it would give the other a new value", () => {
+      const result = edit(set("API_TOKEN", "mine"), file, [[ENV, "API_TOKEN=theirs\n"]]);
+      expect(result).toEqual({ problem: COMPOSE_EDIT_PROBLEMS.readElsewhere("API_TOKEN") });
+    });
+
+    it("is written as the variable when the .env already holds that very value", () => {
+      const result = edited(set("API_TOKEN", "theirs"), file, [[ENV, "API_TOKEN='theirs'\n"]]);
+      expect(result.text).toContain('      - "API_TOKEN=${API_TOKEN}"\n');
+      expect(result.envTexts.get(ENV)).toBe("API_TOKEN=theirs\n");
+    });
+  });
+});
+
 describe("what changed", () => {
   const settings: ContainerSettings = {
     environment: [{ name: "A", value: "1" }],
@@ -377,6 +454,35 @@ describe("whether the edit changed anything else", () => {
   it("has when Compose could not read either side", () => {
     expect(changesNothingElse(undefined, after, change)).toBe(false);
     expect(changesNothingElse(before, undefined, change)).toBe(false);
+  });
+
+  describe("for the other services of the app", () => {
+    const db = { image: "postgres:16", environment: { TZ: "Etc/UTC" } };
+    const dbMoved = { db: { ...db, environment: { TZ: "Asia/Tokyo" } } };
+
+    it("has not when Compose reads each of them as it did", () => {
+      expect(leavesOthersAlone({ wiki: before, db }, { wiki: after, db: { ...db } }, "wiki")).toBe(true);
+      expect(howComposeDisagrees({ wiki: before, db }, { wiki: after, db }, "wiki", change)).toBeNull();
+    });
+
+    it.each([
+      ["one reads a value differently", dbMoved],
+      ["one is gone", {}],
+      ["one is new", { db, cache: { image: "redis:7", restart: "always" } }],
+    ])("has when %s, though the edited one reads as asked", (_what, others) => {
+      expect(leavesOthersAlone({ wiki: before, db }, { wiki: after, ...others }, "wiki")).toBe(false);
+      expect(howComposeDisagrees({ wiki: before, db }, { wiki: after, ...others }, "wiki", change)).toBe(
+        COMPOSE_EDIT_PROBLEMS.changedOthers,
+      );
+    });
+
+    it("says first what is wrong with the edited service itself", () => {
+      const moreMoved = { wiki: { ...after, image: "wiki:3" }, ...dbMoved };
+      expect(howComposeDisagrees({ wiki: before, db }, dbMoved, "wiki", change)).toBe(COMPOSE_EDIT_PROBLEMS.disagrees);
+      expect(howComposeDisagrees({ wiki: before, db }, moreMoved, "wiki", change)).toBe(
+        COMPOSE_EDIT_PROBLEMS.changedMore,
+      );
+    });
   });
 });
 

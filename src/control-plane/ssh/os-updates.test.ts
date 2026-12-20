@@ -217,7 +217,7 @@ describe("operating system updates on an SSH host, as root with its saved passwo
       expect(job()).toEqual(settled);
       expect(unitStarts.count).toBe(1);
       expect(setup.server.rootCommands).toHaveLength(1);
-    }, 30_000);
+    });
 
     it("runs without a root password saved after the backup, as the restored file says", async () => {
       const unitStarts = await prepare(true, false, databaseFile());

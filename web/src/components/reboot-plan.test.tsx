@@ -153,6 +153,25 @@ describe("planning reboots from the fleet page", () => {
     expect(sent[1]).toMatchObject({ url: REBOOT_PLAN_ROUTES.plans, body: { probeIds: ["probe-1"] } });
   });
 
+  it("says of each host whether it needs a reboot, and which have not said lately", async () => {
+    const word = (hostId: string, label: string, rebootRequired: boolean | null) => ({
+      hostId,
+      label,
+      problem: null,
+      rebootRequired,
+      openJobs: 0,
+    });
+    preview = {
+      ...previewWith(null),
+      hosts: [word("h2", "Two", true), word("h1", "One", null), word("h3", "Six", false)],
+    };
+    await fillIn();
+    const said = (label: string) => screen.getByText(label, { selector: "strong" }).closest("li")!.textContent;
+    await waitFor(() => expect(said("Two")).toContain("needs a reboot"));
+    expect(said("One")).toContain("waiting for host check");
+    expect(said("Six")).toContain("no reboot waiting");
+  });
+
   it("offers the fleet's hosts but not the machine Autoheal runs on", async () => {
     show();
     expect(await screen.findByRole("checkbox", { name: "One" })).toBeTruthy();

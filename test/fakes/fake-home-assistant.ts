@@ -7,7 +7,7 @@ import type {
   DeviceEntry,
   EntityEntry,
   StateEntry,
-} from "../../src/control-plane/home-assistant/home-assistant-views.js";
+} from "../../src/control-plane/home-assistant/home-assistant-entries.js";
 
 const fixture = (name: string) => readFileSync(`test/fixtures/tls/${name}`);
 
@@ -26,6 +26,8 @@ export class FakeHomeAssistant {
   readonly devices: DeviceEntry[] = [];
   readonly entities: EntityEntry[] = [];
   readonly states = new Map<string, StateEntry>();
+  // What its own log holds, as given: a record there need not be one Home Assistant would write.
+  readonly logRecords: unknown[] = [];
   // Every command type received after authentication, in order.
   readonly received: string[] = [];
   authAttempts = 0;
@@ -80,6 +82,8 @@ export class FakeHomeAssistant {
       unique_id: `${entityId}-unique`,
       disabled_by: null,
       translation_key: null,
+      area_id: null,
+      entity_category: null,
       ...registry,
     });
     this.setState(entityId, state, attributes);
@@ -94,6 +98,8 @@ export class FakeHomeAssistant {
       unique_id: `${entityId}-unique`,
       disabled_by: "integration",
       translation_key: null,
+      area_id: null,
+      entity_category: null,
       ...registry,
     });
   }
@@ -155,6 +161,7 @@ export class FakeHomeAssistant {
       "config/area_registry/list": () => this.areas,
       "config/device_registry/list": () => this.devices,
       "config/entity_registry/list": () => this.entities,
+      "system_log/list": () => this.logRecords,
     };
     socket.on("message", (raw) => {
       const command = JSON.parse(String(raw)) as Command;

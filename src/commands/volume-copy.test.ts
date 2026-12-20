@@ -21,6 +21,7 @@ import { runVolumeCopy } from "./volume-copy.js";
 
 const MODE_BITS = 0o7777;
 const KEPT_AT = new Date(Date.UTC(2026, 9, 24, 3, 12));
+const REAL_RSYNC = "/usr/bin/rsync";
 
 describe("volume-copy", () => {
   let root: string;
@@ -45,11 +46,7 @@ describe("volume-copy", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  async function run(
-    commandArguments: string[],
-    roots = { from: at("from"), to: at("to") },
-    program = "/usr/bin/rsync",
-  ) {
+  async function run(commandArguments: string[], roots = { from: at("from"), to: at("to") }, program = REAL_RSYNC) {
     const printed: string[] = [];
     const output = { log: (line: string) => printed.push(line), error: (line: string) => printed.push(line) };
     const code = await runVolumeCopy(commandArguments, output, roots, program);
@@ -251,6 +248,56 @@ esac
     ).toBe(true);
   });
 
+  // An rsync that reads a file for its checksum without O_NOATIME (3.4.1 does so, 3.5.0 does not) moves the access time
+  // of every file the check after a restore compares: the second name of a hard-linked file is looked at after the
+  // first was read. The helper mounts what was kept read-only; here nothing is, so the copy's own reading moves the
+  // kept access times as well.
+  it("counts hard-linked data last read long ago as put back", async () => {
+    mkdirSync(at("from", "0"));
+    mkdirSync(at("to", "0"));
+    writeFileSync(at("from", "0", "first"), "original");
+    linkSync(at("from", "0", "first"), at("from", "0", "second"));
+    utimesSync(at("from", "0", "first"), KEPT_AT, KEPT_AT);
+    expect((await run(["keep", "10000"])).code).toBe(0);
+    expect(lstatSync(at("to", "0", "second")).atime).toEqual(KEPT_AT);
+
+    const back = await run(["restore"], { from: at("to"), to: at("from") });
+
+    expect(JSON.parse(back.printed)).toMatchObject({ outcome: "restored", reason: null });
+    expect(lstatSync(at("from", "0", "first")).ino).toBe(lstatSync(at("from", "0", "second")).ino);
+    expect(lstatSync(at("from", "0", "second")).mtime).toEqual(KEPT_AT);
+    expect(readFileSync(at("from", "0", "second"), "utf8")).toBe("original");
+  });
+
+  it("sets access times with the copy and leaves them out of the check after it", async () => {
+    mkdirSync(at("from", "0"));
+    mkdirSync(at("to", "0"));
+    writeFileSync(at("from", "0", "state"), "old");
+    const tool = at("fake-recording");
+    const calls = at("calls");
+    writeFileSync(
+      tool,
+      `#!/bin/sh
+case "$1" in
+--version) printf 'rsync  version 3.4.1\nCapabilities: ACLs xattrs hardlinks hardlink-symlinks symtimes atimes\n';;
+*) echo "$*" >> "${calls}";;
+esac
+`,
+    );
+    chmodSync(tool, 0o700);
+
+    expect((await run(["keep", "10000"], undefined, tool)).code).toBe(0);
+    expect((await run(["restore"], undefined, tool)).code).toBe(0);
+
+    const made = readFileSync(calls, "utf8").trim().split("\n");
+    const checks = made.filter((call) => call.includes("--dry-run"));
+    const copies = made.filter((call) => !call.includes("--dry-run"));
+    expect(checks).toHaveLength(2);
+    expect(copies).toHaveLength(2);
+    expect(copies.every((call) => call.includes("--atimes"))).toBe(true);
+    expect(checks.some((call) => call.includes("--atimes"))).toBe(false);
+  });
+
   it("treats tool warnings and verification differences as failures without printing their private diagnostics", async () => {
     mkdirSync(at("from", "0"));
     mkdirSync(at("to", "0"));
@@ -337,8 +384,7 @@ exit 23`,
   });
 
   it("names a real rsync's failure by its code and error, never by the file", async (context) => {
-    // Root reads any file, so this one is unreadable only to another user.
-    if (process.getuid?.() === 0) context.skip();
+    if (process.getuid?.() === 0) context.skip("Root reads any file, so none here is unreadable to it.");
     mkdirSync(at("from", "0"));
     mkdirSync(at("to", "0"));
     writeFileSync(at("from", "0", "private-file-secret"), "kept from everyone");
@@ -363,6 +409,28 @@ exit 23`,
     expect(await keptWith(fakeCopier("fake-one-difference", "", "printf '.f.......a.\\n'"))).toBe(
       "the copy did not match its data: 1 entry differs in ACLs",
     );
+  });
+
+  // Access times aside, the check is the one it was: a real rsync makes both runs, and a file appears between them.
+  it("still calls hard-linked data different when a file appeared after the copy put it back", async () => {
+    mkdirSync(at("from", "0"));
+    mkdirSync(at("to", "0"));
+    writeFileSync(at("from", "0", "first"), "original");
+    linkSync(at("from", "0", "first"), at("from", "0", "second"));
+    expect((await run(["keep", "10000"])).code).toBe(0);
+    const meddling = fakeCopier(
+      "meddling-rsync",
+      `${REAL_RSYNC} "$@" || exit $?; for last; do :; done; : > "$last"appeared`,
+      `${REAL_RSYNC} "$@"`,
+    );
+
+    const back = await run(["restore"], { from: at("to"), to: at("from") }, meddling);
+
+    expect(back.code).toBe(1);
+    expect(JSON.parse(back.printed)).toMatchObject({
+      outcome: "failed",
+      reason: "the copy did not match its data: 1 entry differs in modification time; 1 entry is only in the copy",
+    });
   });
 
   it("round-trips file/root xattrs and ACLs and removes metadata added by the replacement", async (context) => {

@@ -14,6 +14,7 @@ import {
 import type { ContainerView, HostView } from "../../shared/api.js";
 import {
   isBuildContainer,
+  NOT_KNOWN_YET,
   planJarvis,
   type JarvisCandidate,
   type JarvisPlanned,
@@ -302,6 +303,17 @@ describe("what Jarvis asks", () => {
     const told = planJarvis([{ ...restart, ask: { brings: "boot-1", askable: false, ready: true } }], [], NOW);
     expect(told.map(({ tier, kind }) => [tier, kind])).toEqual([["say", "reboot"]]);
   });
+
+  it.each([true, false])(
+    "neither asks nor tells of what its host has not said lately, a yes to it wanted (%s) or not",
+    (askable) => {
+      const notSaid = { brings: NOT_KNOWN_YET, askable, ready: false };
+      const restart = candidate("reboot:h1", { priority: "low", ask: notSaid });
+      expect(planJarvis([restart], [], NOW)).toEqual([]);
+      expect(planJarvis([update("whoami", notSaid)], [], NOW)).toEqual([]);
+      expect(fleetSummary([], [], [restart], null).say).not.toContain("restart");
+    },
+  );
 
   it("asks again about an update only once its newer image changed", () => {
     const [first] = planJarvis([update("whoami")], [], NOW);

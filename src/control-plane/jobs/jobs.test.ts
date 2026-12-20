@@ -136,6 +136,22 @@ describe("container actions", () => {
     expect(controlPlane.stdout.join("")).toContain('"action":"container.action_requested"');
   });
 
+  it("tells of an action's end once, however late its result is posted again", async () => {
+    const heard: boolean[] = [];
+    controlPlane.services.jobsService.onFinished((_job, succeeded) => heard.push(succeeded));
+    const restarted = { succeeded: true, outcome: "Restarted paperless.", output: null };
+    const job = (await ask("paperless", { action: "restart" })).json<JobView>();
+    await takeWork();
+    expect((await answer(job.id, restarted)).statusCode).toBe(204);
+
+    // Long after the time it had to answer: the sweep that gives up on silent actions has run since.
+    controlPlane.clock.now += JOB_ANSWER_MILLISECONDS;
+    await takeWork();
+    expect((await answer(job.id, restarted)).statusCode).toBe(204);
+    expect((await answer(job.id, { ...restarted, succeeded: false })).statusCode).toBe(409);
+    expect(heard).toEqual([true]);
+  });
+
   describe("what waited for a person about a container", () => {
     const waitingAbout = (containerName: string) =>
       controlPlane.services.incidentsService.create(
@@ -545,6 +561,26 @@ describe("container actions", () => {
       await controlPlane.services.detectorService.run();
       return (await openTasks()).find((candidate) => candidate.title === "Update whoami on Alder")!;
     };
+    const updatesOnTheirWay = (count: number) =>
+      vi.waitFor(async () => {
+        const listed = await admin.get(`${API_ROUTES.jobs}?hostId=${hostId}&containerName=whoami`);
+        const open = listed.json<JobView[]>();
+        expect(open).toHaveLength(count);
+        return open;
+      });
+    const GOING_AHEAD: Assessment = { decision: "update", reason: "A web demo with no data." };
+    const FAILED = { succeeded: false, outcome: "Could not pull whoami: manifest unknown", output: null };
+    const UPDATED = { succeeded: true, outcome: "Updated whoami.", output: null };
+    const stateOf = async (taskId: string) => {
+      const { status, checkedOut, assignee } = await detail(taskId);
+      return { status, checkedOut, assignee: assignee?.kind };
+    };
+    // What a task's activity gained since it was looked at.
+    const gainedSince = async (before: TaskDetailView) => {
+      const known = new Set(before.activity.map(({ id }) => id));
+      const { activity } = await detail(before.id);
+      return activity.filter(({ id }) => !known.has(id)).map(({ kind }) => kind);
+    };
 
     it("updates when nothing says to wait, and holds on to the task until the runner answers", async () => {
       const task = await whoamiTask();
@@ -561,6 +597,171 @@ describe("container actions", () => {
       const handedOver = await detail(task.id);
       expect(handedOver).toMatchObject({ status: "todo", checkedOut: false, heldBecause: null });
       expect(handedOver.assignee).toMatchObject({ kind: "user", name: "admin" });
+    });
+
+    it("asks for an update of its own beside a person's own on its way, and ends its task by its own answer", async () => {
+      const task = await whoamiTask();
+      const own = (await ask("whoami", { action: "update" })).json<JobView>();
+      await workerWith(GOING_AHEAD).run();
+      const autoheals = (await updatesOnTheirWay(2)).find(({ id }) => id !== own.id)!;
+
+      const sent = new Map((await takeWork()).jobs.map((job) => [job.id, job]));
+      expect(sent.get(own.id)).toMatchObject({ requestedBy: "admin", allowWithoutCheckpoint: true });
+      expect(sent.get(own.id)).not.toHaveProperty("automatic");
+      expect(sent.get(autoheals.id)).toMatchObject({ requestedBy: "Autoheal", automatic: true });
+      expect(sent.get(autoheals.id)).not.toHaveProperty("allowWithoutCheckpoint");
+
+      // The person's own went first and failed: Autoheal's task is still its own, until its own update answers.
+      await answer(own.id, { succeeded: false, outcome: "Could not pull whoami: manifest unknown", output: null });
+      expect(await detail(task.id)).toMatchObject({ status: "in_progress", checkedOut: true });
+      await answer(autoheals.id, { succeeded: true, outcome: "Updated whoami.", output: null });
+      expect(await detail(task.id)).toMatchObject({ status: "done", checkedOut: false });
+    });
+
+    it("lets a person's own update go ahead without a copy of its data, though Autoheal's is on its way", async () => {
+      await whoamiTask();
+      await workerWith(GOING_AHEAD).run();
+      const [autoheals] = await updatesOnTheirWay(1);
+
+      const own = (await ask("whoami", { action: "update" })).json<JobView>();
+      expect(own.id).not.toBe(autoheals!.id);
+      expect((await ask("whoami", { action: "update" })).json<JobView>().id).toBe(own.id);
+      const sent = new Map((await takeWork()).jobs.map((job) => [job.id, job]));
+      expect(sent.get(own.id)).toMatchObject({ requestedBy: "admin", allowWithoutCheckpoint: true });
+      expect(sent.get(autoheals!.id)).not.toHaveProperty("allowWithoutCheckpoint");
+    });
+
+    describe("the answer that comes after all, for an update given up on", () => {
+      // Each job's end, as the parts that follow jobs are told of it.
+      const endsHeard = () => {
+        const heard: boolean[] = [];
+        controlPlane.services.jobsService.onFinished((_job, succeeded) => heard.push(succeeded));
+        return heard;
+      };
+      // Its runner collects the update and never says how it went.
+      const givenUpOn = async () => {
+        const [job] = (await takeWork()).jobs;
+        controlPlane.clock.now += JOB_ANSWER_MILLISECONDS;
+        expect((await takeWork()).jobs).toEqual([]);
+        return job!;
+      };
+      const handToAutoheal = (taskId: string) =>
+        admin.request({
+          method: "PATCH",
+          url: apiPath(API_ROUTES.task, { taskId }),
+          payload: { assignee: { kind: "agent", id: "autoheal" } },
+        });
+
+      it("is heard once more, and ends the task where the update went through", async () => {
+        const heard = endsHeard();
+        const task = await whoamiTask();
+        await workerWith(GOING_AHEAD).run();
+        const job = await givenUpOn();
+        expect(await stateOf(task.id)).toEqual({ status: "todo", checkedOut: false, assignee: "user" });
+
+        expect((await answer(job.id, UPDATED)).statusCode).toBe(204);
+        expect(await stateOf(task.id)).toEqual({ status: "done", checkedOut: false, assignee: "user" });
+        expect((await answer(job.id, UPDATED)).statusCode).toBe(204);
+        expect(heard).toEqual([false, true]);
+      });
+
+      it("is written into a task Autoheal is trying again, and takes that try from nobody", async () => {
+        const task = await whoamiTask();
+        await workerWith(GOING_AHEAD).run();
+        const first = await givenUpOn();
+        await handToAutoheal(task.id);
+        await workerWith(GOING_AHEAD).run();
+        const [again] = (await takeWork()).jobs;
+        const trying = await detail(task.id);
+        expect(await stateOf(task.id)).toEqual({ status: "in_progress", checkedOut: true, assignee: "agent" });
+
+        expect((await answer(first.id, FAILED)).statusCode).toBe(204);
+        expect(await stateOf(task.id)).toEqual({ status: "in_progress", checkedOut: true, assignee: "agent" });
+        expect(await gainedSince(trying)).toEqual(["job_finished"]);
+        await answer(again!.id, UPDATED);
+        expect(await stateOf(task.id)).toEqual({ status: "done", checkedOut: false, assignee: "agent" });
+      });
+
+      it("does not open a task again that the next try has done", async () => {
+        const task = await whoamiTask();
+        await workerWith(GOING_AHEAD).run();
+        const first = await givenUpOn();
+        await handToAutoheal(task.id);
+        await workerWith(GOING_AHEAD).run();
+        const [again] = (await takeWork()).jobs;
+        await answer(again!.id, UPDATED);
+        const done = await detail(task.id);
+        expect(await stateOf(task.id)).toEqual({ status: "done", checkedOut: false, assignee: "agent" });
+
+        expect((await answer(first.id, FAILED)).statusCode).toBe(204);
+        expect(await stateOf(task.id)).toEqual({ status: "done", checkedOut: false, assignee: "agent" });
+        expect(await gainedSince(done)).toEqual(["job_finished"]);
+      });
+
+      it("leaves a person's own next try at work on the task", async () => {
+        const task = await whoamiTask();
+        await ask("whoami", { action: "update", taskId: task.id });
+        const first = await givenUpOn();
+        await ask("whoami", { action: "update", taskId: task.id });
+        const trying = await detail(task.id);
+        expect(trying.status).toBe("in_progress");
+
+        expect((await answer(first.id, FAILED)).statusCode).toBe(204);
+        expect((await detail(task.id)).status).toBe("in_progress");
+        expect(await gainedSince(trying)).toEqual(["job_finished"]);
+      });
+    });
+
+    describe("a job that fails once another has done its task", () => {
+      const DONE = { status: "done", checkedOut: false, assignee: "agent" };
+      // A person's own update and Autoheal's for the one task, both collected by its runner.
+      const bothOnTheirWay = async (taskId: string) => {
+        const own = (await ask("whoami", { action: "update", taskId })).json<JobView>();
+        await workerWith(GOING_AHEAD).run();
+        const autoheals = (await updatesOnTheirWay(2)).find(({ id }) => id !== own.id)!;
+        await takeWork();
+        return { own, autoheals };
+      };
+
+      it.each([
+        ["a person's own went through and Autoheal's then failed", "own", "autoheals"],
+        ["Autoheal's went through and a person's own then failed", "autoheals", "own"],
+      ] as const)("leaves the task done where %s", async (_case, first, then) => {
+        const task = await whoamiTask();
+        const updates = await bothOnTheirWay(task.id);
+        await answer(updates[first].id, UPDATED);
+        const done = await detail(task.id);
+        expect(await stateOf(task.id)).toEqual(DONE);
+
+        expect((await answer(updates[then].id, FAILED)).statusCode).toBe(204);
+        expect(await stateOf(task.id)).toEqual(DONE);
+        expect(await gainedSince(done)).toEqual(["job_finished"]);
+      });
+
+      it("leaves the task done where the other is given up on, its runner never saying how it went", async () => {
+        const task = await whoamiTask();
+        const { own } = await bothOnTheirWay(task.id);
+        await answer(own.id, UPDATED);
+        const done = await detail(task.id);
+
+        controlPlane.clock.now += JOB_ANSWER_MILLISECONDS;
+        await takeWork();
+        expect(await stateOf(task.id)).toEqual(DONE);
+        expect(await gainedSince(done)).toEqual(["job_finished"]);
+      });
+
+      it("leaves a task cancelled that a person cancelled while Autoheal's update was on its way", async () => {
+        const task = await whoamiTask();
+        await workerWith(GOING_AHEAD).run();
+        const [job] = (await takeWork()).jobs;
+        const change = { method: "PATCH", url: apiPath(API_ROUTES.task, { taskId: task.id }) } as const;
+        expect((await admin.request({ ...change, payload: { status: "cancelled" } })).statusCode).toBe(200);
+        const cancelled = await detail(task.id);
+
+        expect((await answer(job!.id, FAILED)).statusCode).toBe(204);
+        expect(await stateOf(task.id)).toEqual({ status: "cancelled", checkedOut: false, assignee: "agent" });
+        expect(await gainedSince(cancelled)).toEqual(["job_finished"]);
+      });
     });
 
     it("says an update came back to a person because its data could not be copied first, until a try fails otherwise", async () => {
@@ -729,6 +930,42 @@ describe("container actions", () => {
           containerName: "whoami",
           expectedDigest: update.remoteDigest,
         });
+      });
+
+      it("sends its update to that image alone beside a person's own update on its way, and ends its task by its own answer", async () => {
+        const task = await whoamiTask();
+        const own = (await ask("whoami", { action: "update" })).json<JobView>();
+        handOver(task.id, update.remoteDigest);
+        await controlPlane.services.autohealWorker.run();
+        const autoheals = (await updatesOnTheirWay(2)).find(({ id }) => id !== own.id)!;
+
+        const sent = new Map((await takeWork()).jobs.map((job) => [job.id, job]));
+        expect(sent.get(own.id)).toMatchObject({ action: "update", allowWithoutCheckpoint: true });
+        expect(sent.get(own.id)).not.toHaveProperty("expectedDigest");
+        expect(sent.get(own.id)).not.toHaveProperty("undoIfUnhealthy");
+        expect(sent.get(autoheals.id)).toMatchObject({
+          action: "update",
+          undoIfUnhealthy: true,
+          expectedDigest: update.remoteDigest,
+        });
+
+        // The person's own went first: Autoheal's finds the image there already, and its answer is what ends its task.
+        await answer(own.id, { succeeded: true, outcome: "Updated whoami.", output: null });
+        expect(await detail(task.id)).toMatchObject({ status: "in_progress", checkedOut: true });
+        await answer(autoheals.id, { succeeded: true, outcome: JOB_OUTCOMES.alreadyCurrent("whoami"), output: null });
+        expect(await detail(task.id)).toMatchObject({ status: "done", checkedOut: false });
+      });
+
+      it("sends a person's own update beside it as an update of its own, once however often it is asked for", async () => {
+        const task = await whoamiTask();
+        handOver(task.id, update.remoteDigest);
+        await controlPlane.services.autohealWorker.run();
+        const [autoheals] = await updatesOnTheirWay(1);
+
+        const own = (await ask("whoami", { action: "update" })).json<JobView>();
+        expect(own.id).not.toBe(autoheals!.id);
+        expect((await ask("whoami", { action: "update" })).json<JobView>().id).toBe(own.id);
+        await updatesOnTheirWay(2);
       });
 
       it("gives it back, asking nothing of the runner, once a newer image is out than the one it said yes to", async () => {

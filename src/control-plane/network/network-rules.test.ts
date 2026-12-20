@@ -69,4 +69,11 @@ describe("network rules", () => {
     });
     expect(flowInLine("a client disconnected")).toBeNull();
   });
+
+  it("takes for an address only what can be read as one, however long a line makes it", () => {
+    const written = "2001:0db8:0000:0000:0000:0000:0000:0001";
+    expect(flowInLine(`SRC=${written} DST=192.0.2.2 DPT=22`)?.source).toBe(written);
+    expect(flowInLine(`SRC=fd00:${"a".repeat(NETWORK_LIMITS.logLineCharacters)} DST=192.0.2.2 DPT=22`)).toBeNull();
+    expect(flowInLine("SRC=192.0.2.1 DST=192.0.2.999 DPT=22")).toBeNull();
+  });
 });

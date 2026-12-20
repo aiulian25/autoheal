@@ -159,6 +159,10 @@ export const NETWORK_TEXT = {
         `Log lines are arriving from ${sender}, which is not the router's address, so they are not read. If that is the router, set it by that address, or point its name there.`,
       logsNameUnresolved: "The router's name could not be looked up just now, so its log lines may not be read.",
       blockedNote: "Only what the router blocked. It says nothing of what it let through.",
+      linesNotByFlow: (lines: number, room: number) => {
+        const one = lines === 1;
+        return `${lines.toLocaleString()} log ${one ? "line" : "lines"} in the last 7 days came after ${one ? "its" : "their"} hour had already shown ${room.toLocaleString()} different connections, so ${one ? "it is" : "they are"} counted, but not by who talked to whom.`;
+      },
       to: "to",
       crossing: (port: number, lines: number, blocked: boolean) =>
         `${blocked ? "blocked" : "allowed"}${port === 0 ? "" : `, port ${port}`} · ${lines} seen`,

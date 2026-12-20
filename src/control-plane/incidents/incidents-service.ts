@@ -530,6 +530,7 @@ export class IncidentsService {
               knownContainers: report.knownContainers,
               protectedContainers: report.protectedContainers,
               logs: report.logs,
+              logsProblem: report.logsProblem ?? null,
               composeProject: report.composeProject ?? null,
               neighbours: report.neighbours ?? [],
             },

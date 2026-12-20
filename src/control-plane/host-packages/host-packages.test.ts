@@ -5,7 +5,7 @@ import {
   type TestClient,
   type TestControlPlane,
 } from "../../../test/support/control-plane.js";
-import { heartbeatWith, hostHealth } from "../../../test/support/inventory.js";
+import { heartbeatWith, hostHealth, hostMetrics } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import {
   API_ROUTES,
@@ -19,8 +19,11 @@ import {
 } from "../../shared/api.js";
 import type { PackageCheck, PackageFacts, WorkResponse } from "../../shared/protocol.js";
 import {
+  HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_PACKAGE_FIRST_CHECK_RETRY_MILLISECONDS,
   HOST_PACKAGE_QUIET_MILLISECONDS,
+  HOST_SILENT_AFTER_MILLISECONDS,
+  POWER,
   TASK_ABOUT,
 } from "../../shared/constants.js";
 import { osUpdatesTaskKey } from "../tasks/detectors.js";
@@ -28,8 +31,14 @@ import { RUNNER_ROUTES } from "../../shared/protocol.js";
 
 const BOOT = "8c2f3c1e-5b7a-4d36-9e0f-1a2b3c4d5e6f";
 const NEXT_BOOT = "1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a";
+// How long a host says it has been up when it reports moments after a reboot.
+const JUST_BOOTED_SECONDS = 20;
 // 21 October 2026, 03:30 in London: inside the default window.
 const IN_WINDOW = Date.UTC(2026, 9, 21, 2, 30);
+// The same night an hour later: 03:30 by UTC, which a host is read in when its own zone is not known.
+const IN_WINDOW_BY_UTC = Date.UTC(2026, 9, 21, 3, 30);
+// As a runner on newer time-zone data may name one: nothing this machine has heard of.
+const ZONE_NOT_KNOWN_HERE = "Mars/Jezero";
 
 const facts = (overrides: Partial<PackageFacts> = {}): PackageFacts => ({
   setting: "apply",
@@ -378,6 +387,20 @@ describe("a host's own packages", () => {
     expect(await takeWork()).toEqual([]);
   });
 
+  it("opens the window by UTC for a host that names a time zone this machine does not know", async () => {
+    await checked();
+    await report({ timeZone: ZONE_NOT_KNOWN_HERE });
+
+    controlPlane.clock.now = IN_WINDOW;
+    controlPlane.services.hostPackages.tick();
+    expect(await takeWork()).toEqual([]);
+
+    controlPlane.clock.now = IN_WINDOW_BY_UTC;
+    await report({ timeZone: ZONE_NOT_KNOWN_HERE });
+    controlPlane.services.hostPackages.tick();
+    expect(await takeWork()).toMatchObject([{ action: "check_packages", requestedBy: "Autoheal" }]);
+  });
+
   it("outside the window, or when the owner said no, takes nothing by itself", async () => {
     await checked();
     controlPlane.services.hostPackages.tick();
@@ -487,12 +510,93 @@ describe("a host's own packages", () => {
     expect((await window("23:00", "01:00")).statusCode).toBe(200);
   });
 
+  describe("a reboot a reminder asks for", () => {
+    const REMINDED = { action: "reboot", packages: [], onlyIfNeeded: true };
+    const REFUSED = { error: "reboot_not_confirmed" };
+    const needy = { kernelWaiting: "6.12.57+deb13-amd64" };
+    const rebootsWaiting = async () => (await takeWork()).filter(({ action }) => action === "reboot").length;
+
+    it("is taken only while the host says it needs one, and a person's own at any time", async () => {
+      expect(await view()).toMatchObject({ rebootRequired: false, rebootUnconfirmed: false });
+      const refused = await ask(REMINDED);
+      expect([refused.statusCode, refused.json()]).toEqual([409, expect.objectContaining(REFUSED)]);
+      expect(await rebootsWaiting()).toBe(0);
+
+      expect((await ask({ action: "reboot" })).statusCode).toBe(200);
+      expect(await rebootsWaiting()).toBe(1);
+    });
+
+    it("is taken once for one need: not again while the host goes down, is away, or is back clean", async () => {
+      await report(needy);
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: false });
+      expect((await ask(REMINDED)).statusCode).toBe(200);
+      expect((await ask(REMINDED)).json()).toMatchObject({ error: "host_packages_busy" });
+      const [job] = await takeWork();
+      await answer(job!.id, { succeeded: true, outcome: "Rebooting the host now.", output: null });
+
+      controlPlane.clock.now += 5_000;
+      await report(needy);
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: true });
+      expect((await ask(REMINDED)).json()).toMatchObject(REFUSED);
+
+      controlPlane.clock.now += HOST_SILENT_AFTER_MILLISECONDS + 1;
+      expect((await ask(REMINDED)).json()).toMatchObject(REFUSED);
+
+      await report({}, NEXT_BOOT, JUST_BOOTED_SECONDS);
+      expect(await view()).toMatchObject({ rebootRequired: false, rebootUnconfirmed: false });
+      expect((await ask(REMINDED)).json()).toMatchObject(REFUSED);
+      expect(await rebootsWaiting()).toBe(0);
+    });
+
+    it("is taken between reports while the host's live stats show it is there", async () => {
+      await report(needy);
+      controlPlane.clock.now += POWER.silentAfterMilliseconds;
+      await runner("POST", RUNNER_ROUTES.metrics, { host: hostMetrics(), containers: [] });
+      expect((await ask(REMINDED)).statusCode).toBe(200);
+    });
+
+    it("is not left waiting for a host that went down by hand: it would take it down again once back", async () => {
+      await report(needy);
+      controlPlane.clock.now += POWER.silentAfterMilliseconds;
+      // Its page still shows it online, by a report that is no older than most.
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: false });
+      expect((await ask(REMINDED)).json()).toMatchObject(REFUSED);
+      await report({}, NEXT_BOOT, JUST_BOOTED_SECONDS);
+      expect(await rebootsWaiting()).toBe(0);
+    });
+
+    it("is taken again when the host refused the first, and when it came back still needing one", async () => {
+      await report(needy);
+      await ask(REMINDED);
+      const [refused] = await takeWork();
+      const why = "Not rebooting: a Proxmox backup is running on this node.";
+      await answer(refused!.id, { succeeded: false, outcome: why, output: null });
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: false });
+      expect((await ask(REMINDED)).statusCode).toBe(200);
+      await takeWork();
+
+      controlPlane.clock.now += 3 * 60_000;
+      await report(needy, NEXT_BOOT, JUST_BOOTED_SECONDS);
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: false });
+      expect((await ask(REMINDED)).statusCode).toBe(200);
+    });
+
+    it("waits for a reading of the host: an old one says nothing of what it needs now", async () => {
+      await report(needy);
+      controlPlane.clock.now += HOST_HEALTH_STALE_AFTER_MILLISECONDS + 1;
+      await runner("POST", RUNNER_ROUTES.heartbeat, heartbeatWith({ dryRun: false, host: null }));
+
+      expect(await view()).toMatchObject({ rebootRequired: true, rebootUnconfirmed: true });
+      expect((await ask(REMINDED)).json()).toMatchObject(REFUSED);
+    });
+  });
+
   it("knows a reboot happened when the host comes back from a new boot, if its runner could not say", async () => {
     const reboot = (await ask({ action: "reboot" })).json<JobView>();
     await takeWork();
     controlPlane.clock.now += 3 * 60_000;
 
-    await report({}, NEXT_BOOT);
+    await report({}, NEXT_BOOT, JUST_BOOTED_SECONDS);
 
     const job = (await admin.get(apiPath(API_ROUTES.job, { jobId: reboot.id }))).json<JobView>();
     expect(job).toMatchObject({ status: "succeeded", outcome: "Rebooted: the host was back 3 min later." });

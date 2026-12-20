@@ -9,6 +9,10 @@ import { sshFingerprint } from "./ssh-session.js";
 
 const PASSPHRASE = "the user's own passphrase";
 const SSH_KEYGEN = "/usr/bin/ssh-keygen";
+// Making an encrypted key, and each try at opening one, runs bcrypt's key derivation in plain JavaScript: a quarter
+// of a second alone, many times that while every other file runs. What differs from key to key is the same without
+// a passphrase, where fifty are made.
+const ENCRYPTED_KEYS = 3;
 
 // ssh2's generator makes an unreadable ed25519 key about once in 200, so each test key is read back first.
 function readable(make: () => { private: string; public: string }, passphrase?: string) {
@@ -77,16 +81,17 @@ describe("a key Autoheal makes", () => {
   });
 
   it("is encrypted with the passphrase given, as ssh-keygen encrypts one: opened by it alone", () => {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const made = makeKey("cedar2", PASSPHRASE);
+    const keys = Array.from({ length: ENCRYPTED_KEYS }, () => makeKey("cedar2", PASSPHRASE));
+    for (const made of keys) {
       expect(readUserKey(made.privateKey, PASSPHRASE)).toEqual({
         publicLine: made.publicLine,
         fingerprint: made.fingerprint,
         passphrase: PASSPHRASE,
       });
-      expect(() => readUserKey(made.privateKey, "not it")).toThrow();
-      expect(() => readUserKey(made.privateKey, null)).toThrow();
     }
+    const [made] = keys;
+    expect(() => readUserKey(made!.privateKey, "not it")).toThrow();
+    expect(() => readUserKey(made!.privateKey, null)).toThrow();
   });
 
   // OpenSSH itself reads the file the person downloads: the same public key with the passphrase, nothing without.

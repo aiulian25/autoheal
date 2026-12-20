@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  PUBLIC_HOST,
+  PUBLIC_ORIGIN,
+  TRUSTED_PROXY,
   startTestControlPlane,
   type TestClient,
   type TestControlPlane,
@@ -27,10 +30,15 @@ import {
   NOTIFICATIONS_LOST_WINDOW_MILLISECONDS,
   DETECTOR_KEY_SEPARATOR,
   DETECTOR_KEYS,
+  HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_HEALTH_UNREAD_TASK_AFTER_MILLISECONDS,
   HOST_SILENT_AFTER_MILLISECONDS,
+  LOGIN_FAILURE_WINDOW_MILLISECONDS,
+  LOGIN_FREE_FAILURES_PER_ACCOUNT,
   METRICS_INTERVAL_MILLISECONDS,
   NOTIFY_TEXT,
+  SIGN_IN_GUESSES_TEXT,
+  SIGN_IN_STEP,
   TASK_ABOUT,
   TASK_SNOOZE,
   TASK_TEXT,
@@ -41,7 +49,11 @@ import {
   type DriveHealth,
   type Heartbeat,
   type HostHealth,
+  type PackageCheck,
+  type PackageFacts,
+  type WorkResponse,
 } from "../../shared/protocol.js";
+import type { SignInGuesses } from "../auth/login-throttle.js";
 import { DetectorService, type DetectorDependencies } from "./detector-service.js";
 import { notificationRouting } from "../notifications/delivery-schema.js";
 import type { NotifiedTask } from "../notifications/notifier.js";
@@ -360,6 +372,67 @@ describe("detectors", () => {
     await detector.run();
     expect(await tasks()).toEqual([]);
     expect((await hostOf()).containersStaleSince).toBeNull();
+  });
+
+  describe("wrong tries at the owner's sign-in that keep coming", () => {
+    const title = SIGN_IN_GUESSES_TEXT.title("admin");
+    const FREE_PASSWORDS = LOGIN_FREE_FAILURES_PER_ACCOUNT[SIGN_IN_STEP.password];
+    // As someone with many addresses does: a wrong password for the owner's account from each.
+    const guessFrom = (index: number) =>
+      controlPlane.app.inject({
+        method: "POST",
+        url: API_ROUTES.login,
+        remoteAddress: TRUSTED_PROXY,
+        headers: { host: PUBLIC_HOST, origin: PUBLIC_ORIGIN, "x-forwarded-for": `198.51.100.${index + 1}` },
+        payload: { username: "admin", password: `not-the-password-${index}` },
+      });
+    const watching = (guesses: readonly SignInGuesses[]) =>
+      new DetectorService({ ...dependencies, signInGuesses: () => ({ username: "admin", guesses }) });
+
+    it("open a high task once they have lasted, with how many came from how many places, and close it when they stop", async () => {
+      const { detectorService } = controlPlane.services;
+      for (let index = 0; index <= FREE_PASSWORDS; index += 1) await guessFrom(index);
+      await detectorService.run();
+      expect(await tasks()).toEqual([]);
+
+      later(DETECTOR_GRACE_MILLISECONDS.signInGuesses);
+      await detectorService.run();
+      const [task] = await tasks();
+      expect(task).toMatchObject({ title, priority: "high", hostId: null });
+      const { description } = await detail(task!.id);
+      expect(description).toContain(`${FREE_PASSWORDS + 1} wrong passwords from ${FREE_PASSWORDS + 1} addresses`);
+      expect(description).toContain("audit log");
+
+      later(LOGIN_FAILURE_WINDOW_MILLISECONDS);
+      await detectorService.run();
+      expect(await tasks()).toEqual([]);
+    });
+
+    it("open nothing when they stop before they have lasted, as its owner mistyping does", async () => {
+      const guessed = [{ step: SIGN_IN_STEP.password, failures: FREE_PASSWORDS + 1, addresses: 1 }];
+      await watching(guessed).run();
+      later(DETECTOR_GRACE_MILLISECONDS.signInGuesses / 2);
+      await watching([]).run();
+      later(DETECTOR_GRACE_MILLISECONDS.signInGuesses);
+      await watching([]).run();
+
+      expect(await tasks()).toEqual([]);
+      expect(opened).toEqual([]);
+    });
+
+    it("are urgent when it is codes that are guessed: whoever types them has the password", async () => {
+      const guessed = [{ step: SIGN_IN_STEP.secondStep, failures: 9, addresses: 7 }];
+      const detecting = watching(guessed);
+      await detecting.run();
+      later(DETECTOR_GRACE_MILLISECONDS.signInGuesses);
+      await detecting.run();
+
+      const [task] = await tasks();
+      expect(task).toMatchObject({ title, priority: "urgent" });
+      expect((await detail(task!.id)).description).toContain("9 wrong codes from 7 addresses");
+      expect((await detail(task!.id)).description).toContain("change it");
+      expect(opened).toEqual([[title, false]]);
+    });
   });
 
   it("opens a high task while alerts could not be queued lately, and closes it once a while passes without", async () => {
@@ -908,6 +981,198 @@ describe("detectors", () => {
     await detector.run();
     expect(await detail(task!.id)).toMatchObject({ status: "done" });
     expect(await tasks()).toEqual([]);
+  });
+
+  describe("a host that needs a reboot", () => {
+    const FIRST_BOOT = "0b6c1d2e-5f00-4c4b-9a6e-2d8e7f3a1b90";
+    const NEXT_BOOT = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a";
+    const JUST_BOOTED_SECONDS = 20;
+    const NEXT_KERNEL = "6.8.0-90-generic";
+    const REPORT_GAP = 30_000;
+    const PACKAGES: PackageFacts = {
+      setting: "check",
+      unsupported: null,
+      unattendedUpgrades: false,
+      rebootPackages: [],
+      kernelWaiting: null,
+      timeZone: "UTC",
+      recentChanges: [],
+    };
+    const DNF_SAYS_SO: PackageCheck = {
+      refreshed: true,
+      refreshProblem: null,
+      needsRepair: false,
+      upgradable: [],
+      keptBack: [],
+      removable: [],
+      rebootRequired: true,
+    };
+    const onFirstBoot = { bootId: FIRST_BOOT, packages: PACKAGES };
+    const onNextBoot = { bootId: NEXT_BOOT, uptimeSeconds: JUST_BOOTED_SECONDS, packages: PACKAGES };
+    const says = (health: Partial<HostHealth>, runnerToken = token) =>
+      report([running], { host: hostHealth(health) }, runnerToken);
+    const cannotBeRead = () => report([running], { host: null });
+    const reminders = async () => (await tasks()).filter(({ about }) => about === TASK_ABOUT.reboot);
+    const change = (taskId: string, status: string) =>
+      admin.request({ method: "PATCH", url: apiPath(API_ROUTES.task, { taskId }), payload: { status } });
+    const clearings = async (taskId: string) =>
+      (await detail(taskId)).activity.filter(({ kind }) => kind === "cleared").map(({ data }) => data["closed"]);
+    // Its marker there, its task open and somebody on it.
+    const remindedAndTaken = async (status = "in_progress") => {
+      await says({ ...onFirstBoot, rebootRequired: true });
+      await detector.run();
+      const [task] = await reminders();
+      await change(task!.id, status);
+      later(3 * MINUTE);
+      return task!.id;
+    };
+
+    it.each(["in_progress", "blocked", "in_review"])(
+      "closes its task once the host is clean on its next boot, even %s: nothing is left to do",
+      async (status) => {
+        const taskId = await remindedAndTaken(status);
+        await admin.post(apiPath(API_ROUTES.taskComments, { taskId }), { body: "After the backup." });
+
+        await says(onNextBoot);
+        await detector.run();
+        await detector.run();
+
+        const closed = await detail(taskId);
+        expect(closed.status).toBe("done");
+        expect(closed.comments.map(({ body }) => body)).toEqual(["After the backup."]);
+        expect(await clearings(taskId)).toEqual([true]);
+        expect(resolved).toEqual(["Alder needs a reboot"]);
+
+        // A real need on that boot: the same task, its person's again.
+        later(MINUTE);
+        await says({ ...onNextBoot, rebootRequired: true });
+        await detector.run();
+        expect((await reminders()).map(({ id, status: now }) => [id, now])).toEqual([[taskId, "todo"]]);
+      },
+    );
+
+    it("closes one that was left open before Autoheal closed them by itself", async () => {
+      const taskId = await remindedAndTaken();
+      controlPlane.services.tasksService.addActivity(
+        taskId,
+        "cleared",
+        { kind: "agent", agent: "autoheal" },
+        { closed: false },
+      );
+
+      await says(onNextBoot);
+      await detector.run();
+
+      expect((await detail(taskId)).status).toBe("done");
+      expect(await clearings(taskId)).toEqual([false, true]);
+    });
+
+    it.each<[string, Partial<HostHealth>]>([
+      ["its marker is there", { rebootRequired: true }],
+      ["a newer kernel still waits", { packages: { ...PACKAGES, kernelWaiting: NEXT_KERNEL } }],
+      [
+        "packages are named without the marker they come with",
+        { packages: { ...PACKAGES, rebootPackages: ["libc6"] } },
+      ],
+      ["nothing says either way", { rebootRequired: null, packages: null }],
+    ])("keeps its task on the next boot while %s", async (_why, health) => {
+      const taskId = await remindedAndTaken();
+
+      await says({ ...onNextBoot, ...health });
+      await detector.run();
+
+      expect((await detail(taskId)).status).toBe("in_progress");
+      expect(await clearings(taskId)).toEqual([]);
+    });
+
+    it("waits for a reading of the host before it closes its task, however often its runner reports without one", async () => {
+      const taskId = await remindedAndTaken();
+      for (let reports = 0; reports < 12; reports += 1) {
+        await cannotBeRead();
+        await detector.run();
+        later(REPORT_GAP);
+      }
+      expect((await detail(taskId)).status).toBe("in_progress");
+      expect(await clearings(taskId)).toEqual([]);
+
+      await says(onNextBoot);
+      await detector.run();
+      expect((await detail(taskId)).status).toBe("done");
+    });
+
+    it("opens none for a reading that is old: what the host needs now is not known", async () => {
+      await says({ ...onFirstBoot, rebootRequired: true });
+      later(HOST_HEALTH_STALE_AFTER_MILLISECONDS + 1);
+      await cannotBeRead();
+      await detector.run();
+      expect(await reminders()).toEqual([]);
+    });
+
+    it("holds dnf's word while the host cannot be read, and lets it go on the next boot alone", async () => {
+      const packages = { ...PACKAGES, manager: "dnf" as const };
+      const runner = (method: "GET" | "POST", url: string, payload?: object) =>
+        controlPlane.runnerApp.inject({ method, url, payload, headers: { authorization: `Bearer ${token}` } });
+      const uptimeSeconds = 600;
+      await says({ ...onFirstBoot, uptimeSeconds, packages });
+      await admin.post(apiPath(API_ROUTES.hostActions, { hostId }), { action: "check_packages" });
+      const [check] = (await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+      await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: check!.id }), {
+        succeeded: true,
+        outcome: "Checked.",
+        output: null,
+        packages: DNF_SAYS_SO,
+      });
+      await detector.run();
+      const [task] = await reminders();
+      await change(task!.id, "in_progress");
+
+      // Unread for longer than it had been up: its boot is no later for that.
+      for (let reports = 0; reports < 26; reports += 1) {
+        later(REPORT_GAP);
+        await cannotBeRead();
+        await detector.run();
+      }
+      const unreadSeconds = (26 * REPORT_GAP) / 1000;
+      await says({ ...onFirstBoot, uptimeSeconds: uptimeSeconds + unreadSeconds, packages });
+      await detector.run();
+      expect((await detail(task!.id)).status).toBe("in_progress");
+      expect(await clearings(task!.id)).toEqual([]);
+
+      later(3 * MINUTE);
+      await says({ ...onNextBoot, packages });
+      await detector.run();
+      expect((await detail(task!.id)).status).toBe("done");
+    });
+
+    it("closes its own host's task alone, and leaves every other kind to whoever is on it", async () => {
+      const other = (await admin.post(API_ROUTES.hosts, { label: "Rowan" })).json<EnrolledHostView>();
+      await says(
+        { ...onFirstBoot, bootId: "11111111-5f00-4c4b-9a6e-2d8e7f3a1b90", rebootRequired: true },
+        runnerTokenOf(other),
+      );
+      const taskId = await remindedAndTaken();
+      const { tasksService } = controlPlane.services;
+      const plan = tasksService.openOrJoin({
+        key: `${DETECTOR_KEYS.rebootPlan}plan-1`,
+        title: "The reboot plan Kernel updates stopped",
+        description: "",
+        priority: "high",
+        labels: [],
+        hostId,
+        resource: null,
+        assignee: null,
+        source: "detector",
+      }).task;
+      await change(plan.id, "in_progress");
+
+      await says(onNextBoot);
+      await detector.run();
+      expect(tasksService.clear(plan.detectorKey!)).toMatchObject({ closed: false });
+
+      expect((await detail(taskId)).status).toBe("done");
+      expect((await detail(plan.id)).status).toBe("in_progress");
+      expect((await reminders()).map(({ hostLabel }) => hostLabel)).toEqual(["Rowan"]);
+    });
   });
 
   it("gives a reopened update to whoever has it now, after its container's choice changed to Autoheal applying it", async () => {

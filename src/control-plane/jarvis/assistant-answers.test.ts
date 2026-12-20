@@ -36,12 +36,23 @@ describe("what a yes is told", () => {
     const sir = jarvisReplies("sir");
     expect(refusalWords("hands_off", "Alder", sir).say).toBe("Alder keeps my hands off that now, sir, so I left it.");
     expect(refusalWords("no_update", "Alder", sir).say).toBe("That update is gone, sir, so there is nothing to do.");
+    expect(refusalWords("reboot_not_confirmed", "Alder", sir).say).toBe(
+      "Alder has not said lately whether it still needs a restart, sir, so I left it. I will ask again once it has.",
+    );
     expect(refusalWords("host_not_found", "Alder", sir).say).toBe(
       "I could not hand that over, sir. The dashboard says why.",
     );
     expect(refusalWords("no_update", "Alder", jarvisReplies(null)).say).toBe(
       "That update is gone, so there is nothing to do.",
     );
+  });
+
+  it("says it will leave what was refused, in its form of address", () => {
+    expect(jarvisReplies("sir").leftForNow).toEqual({
+      say: "Understood, sir, I'll leave it for now.",
+      text: "Understood: left for now.",
+    });
+    expect(jarvisReplies(null).leftForNow.say).toBe("Understood, I'll leave it for now.");
   });
 
   it("knows a code only as it was given", () => {

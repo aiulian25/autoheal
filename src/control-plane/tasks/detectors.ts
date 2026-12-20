@@ -36,6 +36,8 @@ import {
   RECOVERY_HOLD,
   RUNNER_MESSAGES,
   SAFETY_PROBLEMS,
+  SIGN_IN_GUESSES_TEXT,
+  SIGN_IN_STEP,
   TASK_LABEL,
   TASK_PRIORITY,
   TASK_RESOURCE,
@@ -53,8 +55,10 @@ import { driveProblems } from "../../shared/drive-health.js";
 import { imageRepository } from "../../shared/image-reference.js";
 import type { UnusedImage } from "../../shared/protocol.js";
 import { utcMinute } from "../../shared/time-zones.js";
+import type { SignInGuesses } from "../auth/login-throttle.js";
 import { lifecycleOf } from "../host-packages/lifecycle.js";
 import type { PackagePlan } from "../host-packages/package-rules.js";
+import { rebootNeedOf } from "../host-packages/reboot-need.js";
 import type { NetworkFinding } from "../network/network-watch.js";
 import type { ProbeFinding } from "../probes/probe-service.js";
 import type { RebootPlanFinding } from "../power/reboot-plans-service.js";
@@ -75,6 +79,9 @@ export interface DetectorInputs {
   // When the notification outbox last could not take an alert; null when it never could not. Absent in a test of
   // something else.
   notificationOverflowAt?: number | null;
+  // The owner's account, and the steps of its sign-in that have more wrong tries from everywhere than go free; null
+  // while Autoheal is nobody's yet. Absent in a test of something else.
+  signInGuesses?: { username: string; guesses: readonly SignInGuesses[] } | null;
   probes?: { findings: () => ProbeFinding[]; judges: (key: string) => boolean };
   rebootPlans?: { findings: () => RebootPlanFinding[] };
   // Who gets a task Autoheal can't do itself.
@@ -377,13 +384,13 @@ function hosts(inputs: DetectorInputs): Detection {
       problems.push(...fullDisk(inputs, online, disk, key));
     }
     const plan = inputs.packagePlan(online);
-    if (health?.rebootRequired !== null && health?.rebootRequired !== undefined) {
+    const reboot = rebootNeedOf(online, plan);
+    if (reboot.confirmed) {
       const key = rebootTaskKey(online.id);
       judged.add(key);
-      // A newer kernel installed waits for a reboot even where no package said so, and dnf says so itself.
-      const kernelWaiting = health.packages?.kernelWaiting ?? null;
-      if (health.rebootRequired || kernelWaiting !== null || plan?.rebootRequired === true) {
-        const packages = health.packages?.rebootPackages ?? [];
+      if (reboot.asked) {
+        const packages = health?.packages?.rebootPackages ?? [];
+        const kernelWaiting = health?.packages?.kernelWaiting ?? null;
         problems.push(
           finding(inputs, {
             key,
@@ -941,6 +948,26 @@ function notificationsLost(inputs: DetectorInputs): Detection {
   return { problems, judges: (key) => key === DETECTOR_KEYS.notificationsLost };
 }
 
+// Wrong tries at the owner's sign-in that keep coming, from however many addresses. Wrong codes come after the right
+// password, so they are the more urgent: whoever types them holds it.
+function signInGuesses(inputs: DetectorInputs): Detection {
+  const judges = (key: string) => key === DETECTOR_KEYS.signInGuesses;
+  const { username, guesses } = inputs.signInGuesses ?? { username: "", guesses: [] };
+  if (guesses.length === 0) return { problems: [], judges };
+  const codesGuessed = guesses.some(({ step }) => step === SIGN_IN_STEP.secondStep);
+  const counts = guesses.map(({ step, failures, addresses }) => SIGN_IN_GUESSES_TEXT.count[step](failures, addresses));
+  const problem = finding(inputs, {
+    key: DETECTOR_KEYS.signInGuesses,
+    title: SIGN_IN_GUESSES_TEXT.title(username),
+    description: [...counts, SIGN_IN_GUESSES_TEXT.details].join(" "),
+    priority: codesGuessed ? TASK_PRIORITY.urgent : TASK_PRIORITY.high,
+    hostId: null,
+    resource: null,
+    graceMilliseconds: DETECTOR_GRACE_MILLISECONDS.signInGuesses,
+  });
+  return { problems: [problem], judges };
+}
+
 export function detect(inputs: DetectorInputs): Detection {
   const view = inputs.homeAssistant;
   const connected = view !== null && view.status.connected;
@@ -956,6 +983,7 @@ export function detect(inputs: DetectorInputs): Detection {
     probes(inputs),
     rebootPlans(inputs),
     notificationsLost(inputs),
+    signInGuesses(inputs),
   ];
   if (connected) {
     detections.push(

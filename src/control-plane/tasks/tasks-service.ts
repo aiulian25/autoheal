@@ -108,6 +108,8 @@ export type TaskAuthor = { kind: "user"; actor: Actor } | { kind: "agent"; agent
 
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
 const isOpen = (status: TaskStatus) => OPEN_TASK_STATUSES.includes(status);
+// Detector keys whose tasks are done once their problem is gone, whoever was on them.
+const DONE_ONCE_CLEAR = [DETECTOR_KEYS.update, DETECTOR_KEYS.reboot].map((kind) => `${kind}${DETECTOR_KEY_SEPARATOR}`);
 const labelOf = (author: TaskAuthor) => (author.kind === "user" ? author.actor.username : AGENT_NAMES[author.agent]);
 const priorityRank = (priority: TaskPriority) => TASK_PRIORITIES.indexOf(priority);
 const PRIORITY_ORDER = sql.join(
@@ -335,15 +337,15 @@ export class TasksService {
   /**
    * The problem behind this key has cleared. Autoheal closes the task, unless someone is working
    * on it: then it only says so, once, and leaves the task to them. An image update that waits no
-   * more is done whoever was on it: nothing is left to do.
+   * more, and a reboot its host no longer needs, are done whoever was on them: nothing is left to do.
    */
   clear(key: string): { task: TaskRow; closed: boolean } | null {
     const task = this.latestFor(key);
     if (task === null || !isOpen(task.status)) {
       return null;
     }
-    const updateGone = key.startsWith(`${DETECTOR_KEYS.update}${DETECTOR_KEY_SEPARATOR}`);
-    if (WORKED_TASK_STATUSES.has(task.status) && !updateGone) {
+    const nothingLeft = DONE_ONCE_CLEAR.some((prefix) => key.startsWith(prefix));
+    if (WORKED_TASK_STATUSES.has(task.status) && !nothingLeft) {
       if (!this.clearedSinceSeen(task)) {
         this.addActivity(task.id, TASK_ACTIVITY.cleared, AUTOHEAL, { closed: false });
       }

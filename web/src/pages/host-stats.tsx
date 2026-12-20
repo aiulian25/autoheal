@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Fragment, useState } from "react";
-import { type HostHealthView, type HostMetricsView, type HostView } from "../../../src/shared/api.js";
+import { staleHealthAt, type HostHealthView, type HostMetricsView, type HostView } from "../../../src/shared/api.js";
 import { DETECTOR_THRESHOLDS, PERCENT, POWER_PHASE, RUNNER_GPU_COMMAND } from "../../../src/shared/constants.js";
 import type { MetricTrendView } from "../../../src/shared/metric-trends.js";
 import { trendQuery, trendReferences, TrendHistory } from "../components/anomaly-explanation.js";
@@ -32,7 +32,6 @@ import {
   type HostNetwork,
   networkCeiling,
   fullestDisk,
-  staleHealthAt,
 } from "./host-dial-values.js";
 
 type Gpu = HostMetricsView["gpus"][number];

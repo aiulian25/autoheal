@@ -7,6 +7,7 @@ import { is } from "drizzle-orm";
 import { SQLiteTable, getTableConfig } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DatabaseHandle, databasePathIn } from "./connection.js";
+import { SIGN_IN_STEP } from "../../shared/constants.js";
 import { REBOOT_PLAN_STATUS, REBOOT_PLAN_UNREADABLE } from "../../shared/reboot-plans.js";
 import { hostControlMigration } from "./migrations/0010-host-control.js";
 import { rebootPlanRetentionMigration } from "./migrations/0060-reboot-plan-retention.js";
@@ -16,6 +17,7 @@ import { widgetKeyScopeMigration } from "./migrations/0035-widget-key-scope.js";
 import { healthReadMigration } from "./migrations/0077-host-health-at.js";
 import { sshKeysOnceMigration } from "./migrations/0078-ssh-keys-once.js";
 import { nobodyActsForTheOwnerMigration } from "./migrations/0080-nobody-acts-for-the-owner.js";
+import { signInStepMigration } from "./migrations/0081-sign-in-step.js";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS, migrate, schemaVersionOf } from "./migrations/index.js";
 import * as schema from "./schema.js";
 
@@ -131,6 +133,76 @@ describe("migrations", () => {
     sqlite.close();
   });
 
+  it("counts the sign-in attempts kept before a step was written with them as the password's", () => {
+    const sqlite = new Database(":memory:");
+    for (const migration of MIGRATIONS.filter(({ version }) => version < signInStepMigration.version)) {
+      sqlite.exec(migration.sql);
+      sqlite.pragma(`user_version = ${migration.version}`);
+    }
+    const addAttempt = sqlite.prepare(
+      "insert into login_attempts (username, ip, succeeded, created_at) values (?, ?, ?, ?)",
+    );
+    addAttempt.run("alex", "192.0.2.7", 0, 1_000);
+
+    migrate(sqlite);
+    // What a version from before the column writes, should it run on this file again.
+    addAttempt.run("alex", "192.0.2.7", 1, 2_000);
+
+    expect(sqlite.prepare("select succeeded, step from login_attempts order by created_at").all()).toEqual([
+      { succeeded: 0, step: SIGN_IN_STEP.password },
+      { succeeded: 1, step: SIGN_IN_STEP.password },
+    ]);
+    sqlite.close();
+  });
+
+  it("knows from the audit log where the account finished a sign-in before, under the name it has now", () => {
+    const sqlite = new Database(":memory:");
+    for (const migration of MIGRATIONS.filter(({ version }) => version < signInStepMigration.version)) {
+      sqlite.exec(migration.sql);
+      sqlite.pragma(`user_version = ${migration.version}`);
+    }
+    sqlite
+      .prepare(
+        "insert into users (id, username, password_hash, role, created_at, password_changed_at) values (?, ?, ?, 'admin', ?, ?)",
+      )
+      .run("u1", "alex", "hash", 1, 1);
+    const addEvent = sqlite.prepare(
+      "insert into audit_events (id, occurred_at, actor_kind, actor_id, actor_label, action, details_json, ip) values (?, ?, 'user', ?, ?, ?, ?, ?)",
+    );
+    let events = 0;
+    const event = (
+      at: number,
+      action: string,
+      ip: string | null,
+      details = "{}",
+      label = "alex",
+      id: string | null = "u1",
+    ) => addEvent.run(`e${(events += 1)}`, at, id, label, action, details, ip);
+    event(1_000, "auth.second_factor_verified", "192.0.2.7", "{}", "admin");
+    event(3_000, "auth.second_factor_verified", "192.0.2.7");
+    event(2_000, "auth.recovery_code_used", "2001:db8:1:2:aaaa:bbbb:cccc:dddd");
+    event(4_000, "auth.login_succeeded", "192.0.2.9", '{"method":"passkey","passkey":"Phone"}', "admin");
+    // The password alone, a wrong code, a wrong password, and a sign-in of nobody the dashboard knows.
+    event(5_000, "auth.login_succeeded", "198.51.100.1");
+    event(6_000, "auth.second_factor_failed", "198.51.100.2");
+    event(7_000, "auth.login_failed", "198.51.100.3", '{"reason":"wrong_credentials"}');
+    event(8_000, "auth.second_factor_verified", "198.51.100.4", "{}", "someone", "gone");
+    event(9_000, "auth.second_factor_verified", null);
+    // Details nobody can read stop no upgrade.
+    event(10_000, "auth.login_succeeded", "198.51.100.5", '{"method":"passkey"');
+
+    migrate(sqlite);
+
+    expect(
+      sqlite.prepare("select username, ip, succeeded, created_at from login_attempts order by created_at").all(),
+    ).toEqual([
+      { username: "alex", ip: "2001:db8:1:2:aaaa:bbbb:cccc:dddd", succeeded: 1, created_at: 2_000 },
+      { username: "alex", ip: "192.0.2.7", succeeded: 1, created_at: 3_000 },
+      { username: "alex", ip: "192.0.2.9", succeeded: 1, created_at: 4_000 },
+    ]);
+    sqlite.close();
+  });
+
   it("keeps each SSH key once, its hosts signing in with the oldest copy, and lets go of keys no active host uses", () => {
     const sqlite = new Database(":memory:");
     for (const migration of MIGRATIONS.filter(({ version }) => version < sshKeysOnceMigration.version)) {
@@ -191,7 +263,7 @@ describe("migrations", () => {
     const columnsOf = (table: string) =>
       (sqlite.prepare(`pragma table_info(${table})`).all() as ColumnInfo[]).map(({ name }) => name);
 
-    expect(migrate(sqlite)).toBe(nobodyActsForTheOwnerMigration.version);
+    expect(migrate(sqlite)).toBe(LATEST_SCHEMA_VERSION);
 
     const grantsTable = sqlite.prepare("select name from sqlite_master where name = 'resource_permissions'").get();
     expect(grantsTable).toBeUndefined();

@@ -316,6 +316,8 @@ export function jarvisReplies(address: string | null) {
         `${host}: installing ${plural(count, "1 update", `${count} updates`)} now.`,
       ),
     restarting: (host: string) => words(`Restarting ${spokenName(host)} now${toYou}.`, `${host}: restarting now.`),
+    // A no, to an update or a restart: nothing is done.
+    leftForNow: words(`Understood${toYou}, I'll leave it for now.`, "Understood: left for now."),
     // Several open questions fit the name heard: nothing is done until one is named.
     whichOne: (choices: readonly { host: string; name: string }[]) =>
       words(
@@ -354,6 +356,21 @@ export function jarvisReplies(address: string | null) {
       words(
         `${spokenName(host)} is still checking its updates${toYou}, so I left it. I will ask again.`,
         `${host} is still checking its updates: nothing changed, and it is asked again.`,
+      ),
+    restartNotNeeded: (host: string) =>
+      words(
+        `${spokenName(host)} no longer waits for a restart${toYou}, so I left it.`,
+        `${host} no longer waits for a restart: nothing changed.`,
+      ),
+    restartedSince: (host: string) =>
+      words(
+        `${spokenName(host)} has restarted since I asked${toYou}, so I left it. I will ask again.`,
+        `${host} has restarted since the question: nothing changed, and it is asked again.`,
+      ),
+    restartNotConfirmed: (host: string) =>
+      words(
+        `${spokenName(host)} has not said lately whether it still needs a restart${toYou}, so I left it. I will ask again once it has.`,
+        `${host} has not said lately whether it still needs a restart: nothing changed, and it is asked again once it has.`,
       ),
     notHandedOver: words(
       `I could not hand that over${toYou}. The dashboard says why.`,

@@ -4,7 +4,12 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { API_ERRORS, API_ROUTES } from "../../../src/shared/api.js";
-import { CHECK_RESULT, type NetworkMapView, type NetworkOverviewView } from "../../../src/shared/network.js";
+import {
+  CHECK_RESULT,
+  NETWORK_LIMITS,
+  type NetworkMapView,
+  type NetworkOverviewView,
+} from "../../../src/shared/network.js";
 import { TEXT } from "../constants.js";
 import { NetworkMap } from "./network-map.js";
 import { NetworkPage } from "./network-page.js";
@@ -55,6 +60,7 @@ const FIREWALL = {
   rules: [],
   forwards: [{ name: "ssh", detail: "22 to 192.0.2.9:22", isNew: true }],
   blocked7Days: null,
+  linesNotByFlow7Days: 0,
   crossing: [],
   checks: [
     { key: "rules", result: CHECK_RESULT.failed },
@@ -271,6 +277,28 @@ describe("the network page", () => {
     openTab(text.tabs.firewall);
     expect(await screen.findByText(text.firewall.logsTrust)).toBeTruthy();
     expect(screen.getByText(new RegExp(text.firewall.logsIgnored(12, "192.0.2.78")))).toBeTruthy();
+  });
+
+  it("says how many log lines were counted without who talked to whom, and nothing of it when none were", async () => {
+    const NOT_BY_FLOW = 1_234;
+    const note = text.firewall.linesNotByFlow(NOT_BY_FLOW, NETWORK_LIMITS.flowsAnHour);
+    const fetched = vi.mocked(fetch).getMockImplementation()!;
+    let firewall = { ...FIREWALL, blocked7Days: 9 };
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      url === API_ROUTES.networkFirewall
+        ? new Response(JSON.stringify(firewall), { status: 200, headers: { "content-type": "application/json" } })
+        : fetched(url, init),
+    );
+    const { unmount } = shown(<NetworkPage />);
+    openTab(text.tabs.firewall);
+    await screen.findByText(text.firewall.blockedNote);
+    expect(screen.queryByText(note)).toBeNull();
+    unmount();
+
+    firewall = { ...firewall, linesNotByFlow7Days: NOT_BY_FLOW };
+    shown(<NetworkPage />);
+    openTab(text.tabs.firewall);
+    expect(await screen.findByText(note)).toBeTruthy();
   });
 
   it("claims nothing of the firewall beyond what was checked", async () => {

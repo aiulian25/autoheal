@@ -54,7 +54,7 @@ TLS_CERTIFICATE_FILE=/certs/control-plane.pem
 TLS_KEY_FILE=/certs/control-plane-key.pem
 ```
 
-Runners need nothing new. A runner trusts the control plane when the key matches its join code, or when its host already trusts the certificate: give a runner `homelab-ca.pem` (mounted, with `NODE_EXTRA_CA_CERTS` pointing at it) and it keeps trusting the control plane even after you issue a certificate with a new key.
+Runners need nothing new. A runner trusts the control plane when the key matches its join code, or when the certificate is under a CA that runner was given, and under no other: give a runner `homelab-ca.pem` (mounted, with `NODE_EXTRA_CA_CERTS` pointing at it) and it keeps trusting the control plane even after you issue a certificate with a new key.
 
 ## Ollama behind TLS
 
@@ -92,4 +92,4 @@ Then use `https://192.168.10.30` as Home Assistant's address in Settings, with t
 
 ## Renewing
 
-Server certificates last 825 days. Run `issue` again and copy the new files, the certificate and its key together. The control plane reads its files again once a day and serves the new certificate within a day, or at once if you restart it; Ollama and Home Assistant need a restart. `issue` makes a new key each time. Runners that trust the CA need nothing, and neither do the runners Autoheal runs itself or this machine's runner container, which take the new key by themselves; any other runner needs a new join code, from **Join code** on its host's page.
+Server certificates last 825 days. Run `issue` again and copy the new files, the certificate and its key together. The control plane reads its files again once a day and serves the new certificate within a day, or at once if you restart it; Ollama and Home Assistant need a restart. `issue` makes a new key each time. Runners that were given the CA, as above, need nothing, and neither do the runners Autoheal runs itself or this machine's runner container, which take the new key by themselves; any other runner needs a new join code, from **Join code** on its host's page.

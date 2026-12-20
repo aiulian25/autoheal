@@ -1,4 +1,5 @@
 import { createSocket } from "node:dgram";
+import { once } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_UNIFI_CLIENTS_PATH, FAKE_UNIFI_LOGIN, FakeUnifi } from "../../../test/fakes/fake-unifi.js";
 import {
@@ -7,6 +8,7 @@ import {
   INTERNET_STATE,
   NETWORK_EVENT,
   NETWORK_LIMITS,
+  OTHER_FLOWS,
 } from "../../shared/network.js";
 import { DatabaseHandle } from "../database/connection.js";
 import { migrate } from "../database/migrations/index.js";
@@ -490,15 +492,17 @@ describe("the network watch", () => {
       expect(named.firewall().logRefusedSender).toBeNull();
     });
 
-    it("works with real lookups and real packets, refusing a stranger", async () => {
-      const port = await new Promise<number>((resolve) => {
+    const freePort = () =>
+      new Promise<number>((resolve) => {
         const probe = createSocket("udp4");
         probe.bind(0, "127.0.0.1", () => {
           const { port: free } = probe.address();
           probe.close(() => resolve(free));
         });
       });
-      const real = new NetworkWatch({
+    // The watch as the application makes it: real lookups of the router's name, and a real socket on the port.
+    const listeningOn = (port: number) =>
+      new NetworkWatch({
         store,
         settings: {
           adapter: () => adapter,
@@ -510,28 +514,103 @@ describe("the network watch", () => {
         ownCheck: async () => true,
         logPort: port,
       });
+    const sendTo = (port: number, from: string) =>
+      new Promise<void>((resolve) => {
+        const sender = createSocket("udp4");
+        sender.bind(0, from, () => sender.send(line, port, "127.0.0.1", () => sender.close(() => resolve())));
+      });
+
+    it("works with real lookups and real packets, refusing a stranger", async () => {
+      const port = await freePort();
+      const real = listeningOn(port);
       real.startLogReceiver();
       await real.tick();
-      const send = (from: string) =>
-        new Promise<void>((resolve) => {
-          const sender = createSocket("udp4");
-          sender.bind(0, from, () => sender.send(line, port, "127.0.0.1", () => sender.close(() => resolve())));
-        });
       try {
-        await send("127.0.0.2");
+        await sendTo(port, "127.0.0.2");
         await vi.waitFor(() => expect(real.firewall().logRefusedSender).toBe("127.0.0.2"));
         expect(real.firewall().logIgnored).toMatchObject({ sender: "127.0.0.2", lines: 1 });
         expect(store.blockedSince(0)).toBe(0);
-        await send("127.0.0.1");
+        await sendTo(port, "127.0.0.1");
         await vi.waitFor(() => expect(store.blockedSince(0)).toBe(1));
       } finally {
         real.stopLogReceiver();
       }
     });
+
+    it("listens again on a later minute when its socket failed, as on a port something else still held", async () => {
+      const port = await freePort();
+      const holder = createSocket("udp4");
+      await new Promise<void>((resolve) => holder.bind(port, resolve));
+      const real = listeningOn(port);
+      real.startLogReceiver();
+      try {
+        // What is sent to the port still reaches its holder: by then the watch's own socket has had its turn, and failed.
+        const heldStill = once(holder, "message");
+        await sendTo(port, "127.0.0.1");
+        await heldStill;
+        expect(store.blockedSince(0)).toBe(0);
+        await new Promise<void>((resolve) => holder.close(() => resolve()));
+        await vi.waitFor(async () => {
+          await real.tick();
+          await sendTo(port, "127.0.0.1");
+          expect(store.blockedSince(0)).toBeGreaterThan(0);
+        });
+      } finally {
+        real.stopLogReceiver();
+      }
+    });
+
+    it("still counts the router's lines once a restore has replaced the database it began on", async () => {
+      const port = await freePort();
+      const lifecycle = new RestoreCoordinator();
+      // As the application makes it: every call into it passes the restore's gate.
+      const real = lifecycle.wrap(listeningOn(port));
+      lifecycle.onPause(() => real.releaseLogReceiver());
+      real.startLogReceiver();
+      await real.tick();
+      try {
+        await lifecycle.exclusive(async () => lifecycle.replaced());
+        // The minute after: a socket opened now, whose lines are the new database's.
+        await vi.waitFor(async () => {
+          await real.tick();
+          await sendTo(port, "127.0.0.1");
+          expect(store.blockedSince(0)).toBeGreaterThan(0);
+        });
+      } finally {
+        real.stopLogReceiver();
+      }
+    });
+
+    it("stays stopped once it is told to stop, whatever minute comes after", async () => {
+      const port = await freePort();
+      const real = listeningOn(port);
+      real.startLogReceiver();
+      real.stopLogReceiver();
+      await real.tick();
+      const stillHeld = await new Promise<boolean>((resolve) => {
+        const other = createSocket("udp4");
+        other.once("error", () => resolve(true));
+        other.bind(port, () => other.close(() => resolve(false)));
+      });
+      expect(stillHeld).toBe(false);
+    });
   });
 
   describe("the router's log lines", () => {
     const blockedLine = (source: string, destination: string) => `D SRC=${source} DST=${destination} DPT=22 drop`;
+    const flowsKept = () =>
+      (handle.sqlite.prepare("SELECT COUNT(*) AS kept FROM network_flows").get() as { kept: number }).kept;
+
+    it("finds whether two addresses crossed before by a search, not by reading every flow it keeps", () => {
+      const prepare = vi.spyOn(handle.sqlite, "prepare");
+      store.flowSeenBefore("192.0.2.5", "192.0.2.6");
+      const [asked] = prepare.mock.calls.at(-1)!;
+      prepare.mockRestore();
+      const plan = handle.sqlite.prepare(`EXPLAIN QUERY PLAN ${asked}`).all("192.0.2.5", "192.0.2.6") as {
+        detail: string;
+      }[];
+      expect(plan.map(({ detail }) => detail)).toEqual([expect.stringMatching(/^SEARCH network_flows USING /)]);
+    });
 
     it("reads only the router's own", () => {
       watch.logLine(blockedLine("192.0.2.5", "192.0.2.6"), "192.0.2.99");
@@ -567,6 +646,70 @@ describe("the network watch", () => {
       expect(eventsOf(NETWORK_EVENT.flowNew).map(({ detail }) => detail)).toEqual(["camera|nas"]);
       expect(findingKeys()).toContain(`crossing:${PHONE}:nas`);
       expect(watch.map().talks).toEqual([{ from: PHONE, to: NAS, lines: 2, blocked: false, firstTime: true }]);
+    });
+
+    describe("in an hour with more different flows than it keeps apart", () => {
+      const OVER = 30;
+      // As a scan of one address is logged: each port another flow.
+      const fillHour = (at: number, flows: number = NETWORK_LIMITS.flowsAnHour) => {
+        for (let port = 1; port <= flows; port += 1) store.addFlow(at, "10.0.0.5", "10.0.0.6", port, true);
+      };
+
+      it("counts the lines of the rest together, so the hour stays as small and what was blocked as right", () => {
+        fillHour(now, NETWORK_LIMITS.flowsAnHour + OVER);
+        expect(flowsKept()).toBe(NETWORK_LIMITS.flowsAnHour + 1);
+        expect(store.blockedSince(0)).toBe(NETWORK_LIMITS.flowsAnHour + OVER);
+        expect(store.linesNotByFlow(0)).toBe(OVER);
+        expect(store.flows(0).map(({ source }) => source)).not.toContain(OTHER_FLOWS);
+      });
+
+      it("still counts a flow it already keeps, and has room for a new one the hour after", () => {
+        fillHour(now);
+        expect(store.addFlow(now, "10.0.0.5", "10.0.0.6", 1, true)).toBe(true);
+        expect(store.addFlow(now, "10.0.0.7", "10.0.0.6", 1, true)).toBe(false);
+        expect(store.addFlow(now + HOUR_MILLISECONDS, "10.0.0.7", "10.0.0.6", 1, true)).toBe(true);
+        expect(store.linesNotByFlow(0)).toBe(1);
+      });
+
+      it("says how many lines it counted without their flow, and shows none of them as one", () => {
+        expect(watch.firewall().linesNotByFlow7Days).toBe(0);
+        fillHour(now);
+        const allowed = "SRC=10.0.0.8 DST=10.0.0.9 DPT=445";
+        watch.logLine(allowed, ROUTER);
+        watch.logLine(allowed, ROUTER);
+        watch.logLine(blockedLine("10.0.0.8", "10.0.0.9"), ROUTER);
+        const { linesNotByFlow7Days, blocked7Days, crossing } = watch.firewall();
+        expect(linesNotByFlow7Days).toBe(3);
+        expect(blocked7Days).toBe(NETWORK_LIMITS.flowsAnHour + 1);
+        expect(crossing.flatMap(({ source, destination }) => [source, destination])).not.toContain(OTHER_FLOWS);
+        expect(watch.map().talks.flatMap(({ from, to }) => [from, to])).not.toContain(OTHER_FLOWS);
+      });
+
+      it("tells of two networks talking for the first time when it can keep that, and then once", async () => {
+        clients = [client(NAS, { ip: "10.0.0.5", name: "nas" })];
+        await tick();
+        clients = [
+          client(NAS, { ip: "10.0.0.5", name: "nas" }),
+          client(PHONE, { ip: "10.0.1.5", name: "camera", network: "IoT" }),
+        ];
+        await tick();
+        fillHour(now);
+        const allowed = "SRC=10.0.1.5 DST=10.0.0.5 DPT=445";
+        watch.logLine(allowed, ROUTER);
+        watch.logLine(allowed, ROUTER);
+        expect(eventsOf(NETWORK_EVENT.flowNew)).toEqual([]);
+        now += HOUR_MILLISECONDS;
+        watch.logLine(allowed, ROUTER);
+        watch.logLine(allowed, ROUTER);
+        expect(eventsOf(NETWORK_EVENT.flowNew).map(({ detail }) => detail)).toEqual(["camera|nas"]);
+      });
+    });
+
+    it("counts no line whose addresses are longer than an address is", () => {
+      const long = `fd00:${"a".repeat(NETWORK_LIMITS.logLineCharacters / 2)}`;
+      watch.logLine(blockedLine(long, "10.0.0.6"), ROUTER);
+      expect(store.blockedSince(0)).toBe(0);
+      expect(flowsKept()).toBe(0);
     });
   });
 

@@ -229,6 +229,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   host_packages_unsupported: "Autoheal cannot reach this host's packages: see why under OS updates.",
   host_packages_busy: "A package job is already on its way to this host, or running there.",
   packages_not_offered: "Check again first: that is not what the host's last check offered.",
+  reboot_not_confirmed:
+    "Not rebooted: this host does not say now that it needs it. Its next check shows whether it still does; Reboot on its page works either way.",
   control_locked:
     "That tick is fixed: the host's .env protects the container, an update keeps it aside, its label turns updates off, or it is a database.",
   volume_not_found:

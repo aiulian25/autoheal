@@ -13,6 +13,8 @@ const TRICKLE_MILLISECONDS = 20;
 /** A UniFi OS router, as much of its API as Autoheal reads, over real TLS. */
 export class FakeUnifi {
   readonly requests: { method: string; path: string; body: string }[] = [];
+  // Every connection it was ever asked over, closed ones too.
+  connections = 0;
   clients: object[] = [];
   devices: object[] = [];
   health: object[] = [];
@@ -47,6 +49,7 @@ export class FakeUnifi {
         });
       },
     );
+    fake.server.on("secureConnection", () => (fake.connections += 1));
     await new Promise<void>((resolve) => fake.server.listen(port, "127.0.0.1", resolve));
     return fake;
   }

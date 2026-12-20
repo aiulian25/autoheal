@@ -3,7 +3,7 @@ import { settleDispatchedWork } from "./settle-dispatched-work.js";
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import { randomUUID } from "node:crypto";
-import { readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type Database from "better-sqlite3";
@@ -18,8 +18,10 @@ import {
   INTEGRITY_OK,
   JOB_CANCELLED_BY_RESTORE,
   JOB_STATUS,
+  RESTORE_JOURNAL_FILE,
   RESTORE_MESSAGES,
   RESTORE_PENDING_MILLISECONDS,
+  RESTORE_PHASE,
   RESTORE_REQUIRED_TABLES,
   RESTORE_SOURCE,
   RESTORE_SUFFIX,
@@ -180,51 +182,24 @@ export class RestoreService {
       const record: RestoreRecord = {
         version: 1,
         restoreId,
-        phase: "safety-backup",
+        phase: RESTORE_PHASE.safetyBackup,
         databasePath: this.databaseHandle.path,
         snapshotPath: pending.snapshotPath,
         rollbackPath,
         safetyBackup: null,
       };
-      this.journal.save(record);
-      let safety;
-      try {
-        safety = await this.backups.create(BACKUP_ORIGIN.preRestore, actor);
-      } catch (error) {
-        this.journal.complete();
+      const { safety, dispatched } = await this.readyToSwap(actor, record).catch(async (error: unknown) => {
+        await this.abandon(record);
         throw error;
-      }
-      record.safetyBackup = safety.fileName;
-      record.phase = "retaining-previous";
-      this.journal.save(record);
-      await rm(rollbackPath, { force: true });
-      this.databaseHandle.sqlite.prepare("VACUUM INTO ?").run(rollbackPath);
-      // The snapshot cannot cancel host processes already dispatched. Retain their identities in the restored audit.
-      const runningJobs = this.databaseHandle.database
-        .select({ id: jobs.id, hostId: jobs.hostId })
-        .from(jobs)
-        .where(eq(jobs.status, JOB_STATUS.delivered))
-        .all();
-      const runningWork = this.databaseHandle.database
-        .select({ id: workItems.id, hostId: workItems.hostId })
-        .from(workItems)
-        .where(eq(workItems.status, WORK_ITEM_STATUS.delivered))
-        .all();
-      const runningApplicationBackups = applicationWorkInFlight(this.databaseHandle);
-      // Those the restored file does not know of would otherwise leave no trace.
-      const runningStackRestarts = this.databaseHandle.database
-        .select({ id: stackRestarts.id, hostId: stackRestarts.hostId, stack: stackRestarts.stack })
-        .from(stackRestarts)
-        .where(eq(stackRestarts.status, UPDATE_RUN_STATUS.running))
-        .all();
+      });
       let swapped = false;
       let cancelledIncidents: number;
       try {
-        record.phase = "swapping";
+        record.phase = RESTORE_PHASE.swapping;
         this.journal.save(record);
         this.databaseHandle.swapFile(pending.snapshotPath, rollbackPath);
         swapped = true;
-        record.phase = "settling";
+        record.phase = RESTORE_PHASE.settling;
         this.journal.save(record);
         cancelledIncidents = this.databaseHandle.database.transaction(() =>
           settleAfterRestore(this.databaseHandle, this.secretBox, this.auditLog, this.clock()),
@@ -241,32 +216,103 @@ export class RestoreService {
             schemaVersion: pending.preview.schemaVersion,
             safetyBackup: safety.fileName,
             cancelledIncidents,
-            runningJobs,
-            runningWork,
-            runningApplicationBackups,
-            runningStackRestarts,
+            ...dispatched,
           },
         );
       } catch (error) {
         if (swapped) this.databaseHandle.restorePrevious(rollbackPath);
+        // Closed, the swap failed and the previous database could not go back: its record and its copy are needed yet.
+        if (this.databaseHandle.isOpen) await this.abandon(record);
         this.databaseHandle.restore.reconcile();
-        this.journal.complete();
         throw error;
       } finally {
         await rm(pending.snapshotPath, { force: true }).catch((error: unknown) =>
           log(`Restore snapshot cleanup: ${describeError(error)}`),
         );
       }
-      record.phase = "committed";
-      this.journal.save(record);
-      // Only after settlement, checks and reconciliation succeed may rollback material be discarded.
-      await rm(rollbackPath, { force: true }).catch((error: unknown) =>
-        log(`Previous database cleanup: ${describeError(error)}`),
-      );
-      this.journal.complete();
+      await this.conclude(record);
       await this.clearPending().catch((error: unknown) => log(`Restore preview cleanup: ${describeError(error)}`));
       return { safetyBackup: safety.fileName, cancelledIncidents };
     });
+  }
+
+  /**
+   * Everything a restore does before it swaps the database: its record, a safety backup, a copy of the live database to
+   * go back to, and the names of the work already handed to hosts. None of it changes the live database.
+   */
+  private async readyToSwap(actor: Actor, record: RestoreRecord) {
+    this.journal.save(record);
+    const safety = await this.backups.create(BACKUP_ORIGIN.preRestore, actor);
+    record.safetyBackup = safety.fileName;
+    record.phase = RESTORE_PHASE.retainingPrevious;
+    this.journal.save(record);
+    await rm(record.rollbackPath, { force: true });
+    this.databaseHandle.sqlite.prepare("VACUUM INTO ?").run(record.rollbackPath);
+    return { safety, dispatched: this.dispatchedWork() };
+  }
+
+  /** The snapshot cannot cancel host processes already dispatched. Retain their identities in the restored audit. */
+  private dispatchedWork() {
+    const runningJobs = this.databaseHandle.database
+      .select({ id: jobs.id, hostId: jobs.hostId })
+      .from(jobs)
+      .where(eq(jobs.status, JOB_STATUS.delivered))
+      .all();
+    const runningWork = this.databaseHandle.database
+      .select({ id: workItems.id, hostId: workItems.hostId })
+      .from(workItems)
+      .where(eq(workItems.status, WORK_ITEM_STATUS.delivered))
+      .all();
+    const runningApplicationBackups = applicationWorkInFlight(this.databaseHandle);
+    // Those the restored file does not know of would otherwise leave no trace.
+    const runningStackRestarts = this.databaseHandle.database
+      .select({ id: stackRestarts.id, hostId: stackRestarts.hostId, stack: stackRestarts.stack })
+      .from(stackRestarts)
+      .where(eq(stackRestarts.status, UPDATE_RUN_STATUS.running))
+      .all();
+    return { runningJobs, runningWork, runningApplicationBackups, runningStackRestarts };
+  }
+
+  /**
+   * A restore that failed with the live database as it was, never moved or put back: nothing is left to recover. Its
+   * record goes first: left behind, it refused every later restore and the next start, over a failure as passing as a
+   * full disk. The snapshot goes too, and whatever was copied to go back to, which is as big as the database.
+   */
+  private async abandon(record: RestoreRecord) {
+    this.removeRecord();
+    await this.removeFile(record.snapshotPath);
+    await this.removeFile(record.rollbackPath);
+  }
+
+  /**
+   * A restore that is done: its database is settled, checked and in use, and nothing that fails from here on makes it
+   * a failed one. Only now is the copy of the previous database no longer needed. Noting that it is done comes first,
+   * so that a start after a power cut clears what is left. Where that cannot be noted, for want of room say, the record
+   * still speaks of the swap and would refuse the next start: it goes at once, before the copy. That needs no room.
+   */
+  private async conclude(record: RestoreRecord) {
+    try {
+      this.journal.save({ ...record, phase: RESTORE_PHASE.committed });
+    } catch (error) {
+      log(RESTORE_MESSAGES.doneNotNoted(describeError(error)));
+      this.removeRecord();
+    }
+    await this.removeFile(record.rollbackPath);
+    this.removeRecord();
+  }
+
+  private removeRecord() {
+    try {
+      this.journal.discard();
+    } catch (error) {
+      log(RESTORE_MESSAGES.leftoverKept(RESTORE_JOURNAL_FILE, describeError(error)));
+    }
+  }
+
+  private async removeFile(path: string) {
+    await rm(path, { force: true }).catch((error: unknown) =>
+      log(RESTORE_MESSAGES.leftoverKept(path, describeError(error))),
+    );
   }
 
   /** Remove every leftover of an unfinished restore, e.g. after the process was restarted. */
@@ -373,6 +419,23 @@ export class RestoreService {
   }
 }
 
+/**
+ * At a start, before the database is opened for use. A restore cut short where it leaves nothing to recover, before
+ * its swap began or after all of it was done, has only its record left: that goes, once the live database reads as
+ * sound. A record from the swap itself stops the start, as it always did.
+ */
+export function clearRestoreLeftover(dataDirectory: string, databasePath: string) {
+  const databaseIsSound = () => {
+    try {
+      return inspectSnapshot(databasePath).integrity === INTEGRITY_OK;
+    } catch {
+      return false;
+    }
+  };
+  const phase = new RestoreJournal(dataDirectory).clearWhatNeedsNoRecovery(databasePath, databaseIsSound);
+  if (phase !== null) log(RESTORE_MESSAGES.leftoverCleared(phase));
+}
+
 // What an offline restore names the database it set aside, before the time it did so.
 const setAsidePrefix = (database: string) => `${database}${ROLLBACK_SUFFIX}-`;
 const DIGITS = /^\d+$/;
@@ -408,6 +471,34 @@ export function forgetSetAsideDatabases(databasePath: string, cutoff: number): n
   return forgotten.size;
 }
 
+/** Where a database set aside now goes: under this moment, or the next one that no other took. */
+function setAsideName(databasePath: string, now: number): string {
+  const prefix = setAsidePrefix(databasePath);
+  let at = now;
+  while (existsSync(`${prefix}${at}`)) at += 1;
+  return `${prefix}${at}`;
+}
+
+// With its write-ahead log, or SQLite would replay that into the file that takes its place.
+const moveDatabase = (from: string, to: string) =>
+  Promise.all(
+    ["", ...SQLITE_SIDE_FILES].map((suffix) => rename(`${from}${suffix}`, `${to}${suffix}`).catch(() => undefined)),
+  );
+
+/**
+ * After a command-line restore: the record an online one left when it was cut short. Whatever it says is about a
+ * database that is no longer in place, and it would refuse the very start this restore was run for. The copy that one
+ * made of the database from before it may still be wanted, so it is set aside like the database just replaced.
+ */
+async function clearInterruptedRestore(dataDirectory: string, databasePath: string, now: number) {
+  const journal = new RestoreJournal(dataDirectory);
+  if (!journal.exists()) return;
+  journal.discard();
+  const copyKeptAt = setAsideName(databasePath, now);
+  await moveDatabase(`${databasePath}${ROLLBACK_SUFFIX}`, copyKeptAt);
+  log(RESTORE_MESSAGES.interruptedCleared(existsSync(copyKeptAt) ? copyKeptAt : null));
+}
+
 /** The command-line path, for when the dashboard cannot start: no live database is needed. */
 export async function restoreOffline(
   databaseHandleFactory: () => DatabaseHandle,
@@ -420,13 +511,8 @@ export async function restoreOffline(
   const secretBox = SecretBox.fromPassphrase(settings.passphrase);
   const snapshotPath = join(settings.temporaryDirectory, `${randomUUID()}${RESTORE_SUFFIX}`);
   const schemaVersion = await validatedSnapshot(backupPath, settings.passphrase, secretBox, snapshotPath);
-  const previousKeptAt = `${setAsidePrefix(settings.databasePath)}${now}`;
-  // The old file's write-ahead log goes with it, or SQLite would replay it into the restored file.
-  const moveAside = (from: string, to: string) =>
-    Promise.all(
-      ["", ...SQLITE_SIDE_FILES].map((suffix) => rename(`${from}${suffix}`, `${to}${suffix}`).catch(() => undefined)),
-    );
-  await moveAside(settings.databasePath, previousKeptAt);
+  const previousKeptAt = setAsideName(settings.databasePath, now);
+  await moveDatabase(settings.databasePath, previousKeptAt);
   await rename(snapshotPath, settings.databasePath);
   let handle: DatabaseHandle;
   try {
@@ -434,13 +520,14 @@ export async function restoreOffline(
   } catch (error) {
     // The restored file would not open: put the previous database back exactly as it was.
     await rm(settings.databasePath, { force: true });
-    await moveAside(previousKeptAt, settings.databasePath);
+    await moveDatabase(previousKeptAt, settings.databasePath);
     throw error;
   }
+  let cancelledIncidents: number;
   try {
     const snapshotApplicationBackups = applicationWorkInFlight(handle);
     const auditLog = auditLogFactory(handle);
-    const cancelledIncidents = handle.database.transaction(() => settleAfterRestore(handle, secretBox, auditLog, now));
+    cancelledIncidents = handle.database.transaction(() => settleAfterRestore(handle, secretBox, auditLog, now));
     auditLog.record({
       actorKind: ACTOR_SYSTEM,
       actorLabel: SYSTEM_ACTOR_LABEL,
@@ -449,8 +536,10 @@ export async function restoreOffline(
       targetId: RESTORE_SOURCE.commandLine,
       details: { source: RESTORE_SOURCE.commandLine, schemaVersion, cancelledIncidents, snapshotApplicationBackups },
     });
-    return { schemaVersion, cancelledIncidents, previousKeptAt };
   } finally {
     handle.close();
   }
+  // Closing it put all of it on the disk: until then that record is what keeps a half-settled database from a start.
+  await clearInterruptedRestore(dirname(settings.temporaryDirectory), settings.databasePath, now);
+  return { schemaVersion, cancelledIncidents, previousKeptAt };
 }

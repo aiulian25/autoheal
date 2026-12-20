@@ -174,6 +174,13 @@ export async function requireCopier(program: string) {
   }
 }
 
+// The copy sets access times; the check after it does not compare them. Reading a file moves its access time, and the
+// check reads every file it compares the contents of: a file's second name, looked at after its first was read, then
+// differed in nothing else, and data put back whole was called different. --open-noatime is no cure: rsync 3.4.1 reads
+// a file for its checksum without it, 3.5.0 with it, and the image holds whichever Debian had when it was built.
+const SET_ACCESS_TIMES = "--atimes";
+const CHECK_WITHOUT_CHANGING = ["--dry-run", "--itemize-changes", "--out-format=%i"];
+
 /**
  * Root attributes are included by trailing-slash directory transfers. Single-file mounts keep their inode. Into an
  * empty checkpoint, contents are not compared beforehand: rsync checks each file it sends as it lands, so reading
@@ -192,7 +199,6 @@ async function copyAndVerify(
     "--hard-links",
     "--acls",
     "--xattrs",
-    "--atimes",
     "--open-noatime",
     "--numeric-ids",
     ...(compareContents ? ["--checksum"] : []),
@@ -202,13 +208,9 @@ async function copyAndVerify(
     ...(inPlace ? ["--inplace"] : []),
   ];
   const paths = ["--", directory ? `${pair.from}/` : pair.from, directory ? `${pair.to}/` : pair.to];
-  await runCopier(program, [...args, ...paths]);
+  await runCopier(program, [...args, SET_ACCESS_TIMES, ...paths]);
   // A zero exit status alone is not proof that ownership, hard links, ACLs and xattrs converged.
-  const differences = await runCopier(
-    program,
-    [...args, "--dry-run", "--itemize-changes", "--out-format=%i", ...paths],
-    COPY_STEP.check,
-  );
+  const differences = await runCopier(program, [...args, ...CHECK_WITHOUT_CHANGING, ...paths], COPY_STEP.check);
   if (differences !== "") throw new Error(VOLUME_COPY_MESSAGES.differs(differencesIn(differences)));
 }
 

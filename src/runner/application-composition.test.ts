@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, statSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,10 +11,12 @@ import { containerSnapshot, heartbeatWith } from "../../test/support/inventory.j
 import { loadRunnerConfig } from "../config/runner-config.js";
 import { ownCertificate } from "../control-plane/tls/certificate.js";
 import {
+  HEARTBEAT_INTERVAL_MILLISECONDS,
   HOST_TERMINAL_HELPER,
   HTTP_HEADERS,
   JOB_ACTION,
   METRICS_INTERVAL_MILLISECONDS,
+  RECOVERY_HOLD,
   REPORT_SCOPE,
   RUNNER_UPDATE_REPORT,
   SELF_UPDATE,
@@ -31,7 +33,7 @@ import {
 import { ApplicationBackupJournal } from "./application-backup-journal.js";
 import { createRuntime, createContainerAccess, fitted, startRunner, watchEvents, widestOf } from "./application.js";
 import { DockerClient } from "./docker-client.js";
-import { ControlPlaneClient } from "./control-plane-client.js";
+import { ControlPlaneClient, PinMismatchError } from "./control-plane-client.js";
 
 describe("application backup runner composition", () => {
   let engine: FakeDockerEngine, root: string;
@@ -320,13 +322,18 @@ describe("what a runner says it can do", () => {
     const runtime = await createRuntime({ ...configuration(), controlPlane: connection });
     let holding = true;
     let finish = () => undefined as void;
-    const delivering = vi.spyOn(runtime.decider, "flushOutbox").mockImplementation(() =>
-      holding
-        ? new Promise<void>((resolve) => {
-            finish = resolve;
-          })
-        : Promise.resolve(),
-    );
+    let underWay = 0;
+    let mostAtOnce = 0;
+    const delivering = vi.spyOn(runtime.decider, "flushOutbox").mockImplementation(async () => {
+      underWay += 1;
+      mostAtOnce = Math.max(mostAtOnce, underWay);
+      if (holding) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      }
+      underWay -= 1;
+    });
     const stop = await startRunner(runtime);
     await vi.waitFor(() => expect(delivering).toHaveBeenCalledTimes(1), { timeout: 5_000 });
     await settled(heartbeats);
@@ -338,8 +345,12 @@ describe("what a runner says it can do", () => {
     holding = false;
     finish();
 
-    await vi.waitFor(() => expect(delivering).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    await vi.waitFor(() => expect(delivering.mock.calls.length).toBeGreaterThan(1), { timeout: 3_000 });
     await stop();
+    // A report answered only after the first delivery ended brings a delivery of its own, so how many there were is
+    // not said here: one for each report at most, with the one a runner makes as it stops, and never two at once.
+    expect(delivering.mock.calls.length).toBeLessThanOrEqual(heartbeats.length + 1);
+    expect(mostAtOnce).toBe(1);
   });
 
   it("sends what the checks found while a report was on its way with the report after it", async () => {
@@ -489,6 +500,55 @@ describe("what a runner says it can do", () => {
       probeAttempts: true,
       tagChanges: changesTags,
     });
+  });
+});
+
+describe("a runner whose control plane shows another key than its join code names", () => {
+  const FIXTURES = join(import.meta.dirname, "../../test/fixtures/tls");
+  const WORK = { items: [], jobs: [] };
+  let engine: FakeDockerEngine, root: string, server: Server;
+  beforeEach(async () => {
+    engine = await FakeDockerEngine.start();
+    root = mkdtempSync(join(tmpdir(), "autoheal-authorities-"));
+    const certificate = {
+      key: readFileSync(join(FIXTURES, "server-key.pem")),
+      cert: readFileSync(join(FIXTURES, "server.pem")),
+    };
+    server = createServer(certificate, (_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify(WORK));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(async () => {
+    server.closeAllConnections();
+    server.close();
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  // Its certificate is under the fixtures' authority: the runner's configuration was given that authority, or not.
+  const runtimeGiven = (givenAuthorities: string[]) =>
+    createRuntime({
+      ...loadRunnerConfig(
+        { OLLAMA_URL: "https://localhost:1", DOCKER_SOCKET_PATH: engine.socketPath, HOST_ROOT: root },
+        join(root, "no-join"),
+      ),
+      controlPlane: {
+        url: `https://localhost:${(server.address() as AddressInfo).port}`,
+        token: "fixture",
+        pin: ownCertificate(join(root, "tls"), ["localhost"], Date.now()).material.pin,
+      },
+      givenAuthorities,
+    });
+
+  it("goes on reporting where its configuration was given the authority that certificate is under", async () => {
+    const runtime = await runtimeGiven([readFileSync(join(FIXTURES, "trusted-ca.pem"), "utf8")]);
+    await expect(runtime.controlPlane!.takeWork()).resolves.toEqual(WORK);
+  });
+
+  it("refuses it where its configuration was given none, though Node itself trusts that authority", async () => {
+    const runtime = await runtimeGiven([]);
+    await expect(runtime.controlPlane!.takeWork()).rejects.toBeInstanceOf(PinMismatchError);
   });
 });
 
@@ -740,6 +800,58 @@ describe("a runner whose clock is off from the control plane's", () => {
     expect(heartbeats[0]!.clockSkewSeconds).toBeUndefined();
     expect(Math.abs(heartbeats.at(-1)!.clockSkewSeconds! - TEN_MINUTES / 1000)).toBeLessThanOrEqual(1);
   });
+
+  // Within the minute that healing goes on with, and the first answer it hears: it has none before to go by.
+  it.each([
+    { off: "behind", aheadSeconds: -45 },
+    { off: "ahead of", aheadSeconds: 45 },
+  ])(
+    "counts the restarts since an admin's reset and none before, that clock $off its own",
+    async ({ aheadSeconds }) => {
+      const SECOND = 1000;
+      const savedAt = Date.now() / SECOND;
+      const saved = {
+        version: 1,
+        revision: 0,
+        bootId: "an-earlier-boot",
+        savedAt,
+        uptime: 0,
+        uncertainAt: null,
+        entries: [{ name: "paperless", killed: null, handled: null, restarts: [savedAt - 40, savedAt - 10] }],
+      };
+      engine.volumes.set("autoheal-guard-0", {
+        Name: "autoheal-guard-0",
+        Labels: { "autoheal.guard.state": "1", "autoheal.guard.record": JSON.stringify(saved) },
+      });
+      const runtime = await createRuntime({
+        ...loadRunnerConfig(
+          { OLLAMA_URL: "https://localhost:1", DOCKER_SOCKET_PATH: engine.socketPath, HOST_ROOT: root },
+          join(root, "no-join"),
+        ),
+        controlPlane: { url: "https://localhost:1", token: "fixture", pin: null },
+      });
+      expect(runtime.guard.restartsUsed()).toEqual({ paperless: 2 });
+      const controlPlaneNow = () => Date.now() + aheadSeconds * SECOND;
+      const resetAt = controlPlaneNow() - 25 * SECOND;
+      vi.spyOn(runtime.controlPlane!, "heartbeat").mockImplementation(async () => ({
+        publicBaseUrl: "https://autoheal.example.test",
+        ollama: { url: "https://ollama.example.test", model: "qwen3:4b-instruct", contextTokens: 16_384 },
+        control: {
+          maintenance: { generation: 1, observedAt: controlPlaneNow(), windows: [] },
+          restartByDefault: true,
+          restart: {},
+          clearBuildCache: false,
+          restartsResetAt: { paperless: resetAt },
+        },
+      }));
+
+      const stop = await startRunner(runtime);
+      await vi.waitFor(() => expect(runtime.fromControlPlane).not.toBeNull(), { timeout: 5_000 });
+
+      expect(runtime.guard.restartsUsed()).toEqual({ paperless: 1 });
+      await stop();
+    },
+  );
 });
 
 describe("a runner whose Docker cannot list its containers for a moment", () => {
@@ -784,19 +896,63 @@ describe("a runner whose Docker cannot list its containers for a moment", () => 
     const changes = () =>
       engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "paperless" } } });
 
+    // Which report is which is told by what each says: one that Docker's events reach the runner may come between.
+    const saysStale = (heartbeat: Heartbeat) => heartbeat.containersStale === true;
     engine.failListings = true;
     changes();
-    await vi.waitFor(() => expect(heartbeats.length).toBeGreaterThan(1), { timeout: 5_000 });
+    await vi.waitFor(() => expect(heartbeats.some(saysStale)).toBe(true), { timeout: 5_000 });
     engine.failListings = false;
     changes();
-    await vi.waitFor(() => expect(heartbeats.length).toBeGreaterThan(2), { timeout: 5_000 });
+    await vi.waitFor(() => expect(saysStale(heartbeats.at(-1)!)).toBe(false), { timeout: 5_000 });
     await stop();
 
-    const [fresh, stale, again] = heartbeats as [Heartbeat, Heartbeat, Heartbeat];
+    const fresh = heartbeats[0]!;
+    const stale = heartbeats.find(saysStale)!;
+    const again = heartbeats.at(-1)!;
     expect(fresh.containersStale).toBeUndefined();
     expect(fresh.containers.map((container) => container.name)).toEqual(["paperless"]);
     expect(stale).toMatchObject({ containersStale: true, containers: fresh.containers });
     expect(again.containersStale).toBeUndefined();
+  });
+});
+
+describe("a runner on its own whose safety state could not be saved", () => {
+  let engine: FakeDockerEngine, root: string;
+
+  beforeEach(async () => {
+    engine = await FakeDockerEngine.start();
+    root = mkdtempSync(join(tmpdir(), "autoheal-app-alone-"));
+    // The heartbeat's timer alone: the engine answers over a real socket.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("tries again at its next heartbeat, though there is no control plane to send one to", async () => {
+    const runtime = await createRuntime(
+      loadRunnerConfig(
+        { OLLAMA_URL: "https://localhost:1", DOCKER_SOCKET_PATH: engine.socketPath, HOST_ROOT: root },
+        join(root, "no-join"),
+      ),
+    );
+    const stop = await startRunner(runtime);
+    // Docker takes each volume and then does not have it, as with its disk full.
+    const diskFull = vi.spyOn(engine.volumes, "set").mockReturnValue(engine.volumes);
+    runtime.guard.noteKill("paperless");
+    await runtime.guard.persisted().catch(() => undefined);
+    expect(runtime.guard.recoveryHold()).toMatchObject({ reason: RECOVERY_HOLD.saveFailed });
+
+    diskFull.mockRestore();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MILLISECONDS);
+
+    // What is left is the first hour of a runner that had no saved state.
+    await vi.waitFor(() => expect(runtime.guard.recoveryHold()).toMatchObject({ reason: RECOVERY_HOLD.noSavedState }));
+    await stop();
   });
 });
 

@@ -125,19 +125,36 @@ interface Block {
   childIndent: number;
 }
 
-function serviceBlock(lines: readonly string[], service: string): Block | null {
+// Where the file's services are written, and how far in each one's name stands.
+function servicesSection(lines: readonly string[]): { top: number; end: number; indent: number } | null {
   const top = lines.findIndex((line) => /^services:\s*(#.*)?$/.test(line));
   if (top < 0) return null;
   const end = blockEnd(lines, top + 1, 0);
   const first = lines.slice(top + 1, end).find((line) => !isBlank(line));
-  if (first === undefined) return null;
-  const indent = indentOf(first);
+  return first === undefined ? null : { top, end, indent: indentOf(first) };
+}
+
+const SERVICE_LINE_END = String.raw`["']?:\s*(&\S+\s*)?(#.*)?$`;
+const ANY_SERVICE_LINE = new RegExp(`^["']?([^"'\\s:]+)${SERVICE_LINE_END}`);
+
+// The services the file defines in the block style this reads, by the names it gives them.
+function serviceNames(lines: readonly string[]): string[] {
+  const section = servicesSection(lines);
+  if (section === null) return [];
+  return lines.slice(section.top + 1, section.end).flatMap((line) => {
+    if (isBlank(line) || indentOf(line) !== section.indent) return [];
+    const name = ANY_SERVICE_LINE.exec(line.trim())?.[1];
+    return name === undefined ? [] : [name];
+  });
+}
+
+function serviceBlock(lines: readonly string[], service: string): Block | null {
+  const section = servicesSection(lines);
+  if (section === null) return null;
+  const { top, end, indent } = section;
+  const named = new RegExp(`^["']?${literally(service)}${SERVICE_LINE_END}`);
   const at = lines.findIndex(
-    (line, index) =>
-      index > top &&
-      index < end &&
-      indentOf(line) === indent &&
-      new RegExp(`^["']?${literally(service)}["']?:\\s*(&\\S+\\s*)?(#.*)?$`).test(line.trim()),
+    (line, index) => index > top && index < end && indentOf(line) === indent && named.test(line.trim()),
   );
   if (at < 0) return null;
   const serviceEnd = blockEnd(lines, at + 1, indent);
@@ -281,21 +298,76 @@ function withoutEnvValue(text: string, name: string): string {
     .join("\n");
 }
 
+// A .env's value of a name, as Compose reads it: the last line naming it, its quotes or its comment taken off.
+function envValueIn(text: string | null, name: string): string | null {
+  const pattern = envLinePattern(name);
+  const line = (text ?? "").split("\n").findLast((each) => pattern.test(each));
+  if (line === undefined) return null;
+  return unquoted(line.slice(line.indexOf("=") + 1));
+}
+
 interface Editing {
   lines: string[];
   envTexts: Map<string, string | null>;
   touched: Set<string>;
 }
 
-function setEnv(editing: Editing, path: string, name: string, value: string) {
-  editing.envTexts.set(path, withEnvValue(editing.envTexts.get(path) ?? null, name, value));
-  editing.touched.add(path);
-}
-
 function namedEnvFiles(input: ComposeEditInput, lines: readonly string[], service: string): string[] {
   const block = serviceBlock(lines, service);
   if (block === null) return [];
   return envFilesNamedIn(lines.slice(block.start, block.end).join("\n")).map((path) => `${input.folder}/${path}`);
+}
+
+// A variable as Compose fills one in, `$NAME` or `${NAME…}`, looked for in a line with its doubled dollars taken out:
+// those are dollars, not variables.
+const referenceTo = (variable: string) => new RegExp(`\\$\\{?${literally(variable)}(?!\\w)`);
+const withoutLiteralDollars = (line: string) => line.replaceAll("$$", "");
+
+// Whether a service names the variable and gives it no value: Compose then takes it from where it fills variables in.
+function leavesToTheShell(lines: readonly string[], service: string, variable: string): boolean {
+  const block = serviceBlock(lines, service);
+  const entry = block === null ? null : entryOf(lines, block, "environment");
+  if (entry === null || isFlowOrAlias(entry)) return false;
+  return itemsOf(lines, entry).some((item) => {
+    const pair = pairOfItem(item);
+    return pair.name === variable && pair.value === null;
+  });
+}
+
+/**
+ * Whether anything beside the edited entry reads this variable from this settings file: another service that names the
+ * file, or, in the file Compose fills variables in from, any other place of the Compose file that names the variable
+ * or leaves it to the shell. A new value there would be theirs too, and they are neither asked about nor recreated.
+ * What the text does not show (a second Compose file, an `extends`) is left to Compose's own reading of every service,
+ * before and after.
+ */
+function readElsewhere(input: ComposeEditInput, lines: readonly string[], place: EnvPlace): boolean {
+  const { path, variable, own } = place;
+  const others = serviceNames(lines).filter((name) => name !== input.service);
+  if (others.some((other) => namedEnvFiles(input, lines, other).includes(path))) return true;
+  if (path !== input.environmentPath) return false;
+  const reference = referenceTo(variable);
+  const isOwn = (at: number) => own !== undefined && at >= own.from && at < own.to;
+  const named = lines.some((line, at) => !isOwn(at) && !isBlank(line) && reference.test(withoutLiteralDollars(line)));
+  return named || others.some((other) => leavesToTheShell(lines, other, variable));
+}
+
+// A variable in a settings file, and the entry of the edited service that reads it from there, when one does.
+interface EnvPlace {
+  path: string;
+  variable: string;
+  own?: Item;
+}
+
+/** A value into a settings file, refused when it is not the edited service's alone; one already there is no change. */
+function setEnv(input: ComposeEditInput, editing: Editing, place: EnvPlace, value: string): string | null {
+  const { path, variable } = place;
+  const text = editing.envTexts.get(path) ?? null;
+  const changes = envValueIn(text, variable) !== value;
+  if (changes && readElsewhere(input, editing.lines, place)) return COMPOSE_EDIT_PROBLEMS.readElsewhere(variable);
+  editing.envTexts.set(path, withEnvValue(text, variable, value));
+  editing.touched.add(path);
+  return null;
 }
 
 function pathHolding(editing: Editing, paths: readonly string[], name: string): string | null {
@@ -314,14 +386,11 @@ function setPair(input: ComposeEditInput, editing: Editing, key: PairsKey, { nam
     entry === null ? undefined : itemsOf(editing.lines, entry).find((each) => pairOfItem(each).name === name);
   if (item !== undefined) {
     const current = pairOfItem(item).value;
-    if (current === null) {
-      setEnv(editing, environmentPath, name, value);
-      return null;
-    }
+    if (current === null) return setEnv(input, editing, { path: environmentPath, variable: name, own: item }, value);
     const variable = WHOLE_VARIABLE.exec(current);
     if (variable !== null) {
-      setEnv(editing, environmentPath, variable[1] ?? variable[2]!, value);
-      return null;
+      const place = { path: environmentPath, variable: variable[1] ?? variable[2]!, own: item };
+      return setEnv(input, editing, place, value);
     }
     if (current.replaceAll("$$", "").includes("$")) return COMPOSE_EDIT_PROBLEMS.variableInside(name);
     const padding = " ".repeat(indentOf(editing.lines[item.from]!));
@@ -334,13 +403,11 @@ function setPair(input: ComposeEditInput, editing: Editing, key: PairsKey, { nam
   }
   if (key === "environment") {
     const holder = pathHolding(editing, namedEnvFiles(input, editing.lines, service), name);
-    if (holder !== null) {
-      setEnv(editing, holder, name, value);
-      return null;
-    }
+    if (holder !== null) return setEnv(input, editing, { path: holder, variable: name }, value);
   }
   const secret = key === "environment" && SECRET_LIKE.test(name);
-  if (secret) setEnv(editing, environmentPath, name, value);
+  const refused = secret ? setEnv(input, editing, { path: environmentPath, variable: name }, value) : null;
+  if (refused !== null) return refused;
   const written = secret ? `\${${name}}` : escapedDollars(value);
   const next = appended(editing.lines, service, key, (isList) => prefixedPairLine(isList, name, written));
   if (typeof next === "string") return next;
@@ -360,6 +427,9 @@ function removePair(input: ComposeEditInput, editing: Editing, key: PairsKey, na
   if (key !== "environment") return null;
   const holder = pathHolding(editing, namedEnvFiles(input, editing.lines, service), name);
   if (holder === null) return null;
+  if (readElsewhere(input, editing.lines, { path: holder, variable: name })) {
+    return COMPOSE_EDIT_PROBLEMS.readElsewhere(name);
+  }
   editing.envTexts.set(holder, withoutEnvValue(editing.envTexts.get(holder) ?? "", name));
   editing.touched.add(holder);
   return null;
@@ -571,14 +641,6 @@ export type TagPlace = { variable: string; path: string } | { variable: null };
 export type ImageTagEditResult =
   { problem: string } | { problem: null; text: string; envTexts: Map<string, string>; place: TagPlace };
 
-// A .env's value of a name, as Compose reads it: the last line naming it, its quotes or its comment taken off.
-function envValueIn(text: string | null, name: string): string | null {
-  const pattern = envLinePattern(name);
-  const line = (text ?? "").split("\n").findLast((each) => pattern.test(each));
-  if (line === undefined) return null;
-  return unquoted(line.slice(line.indexOf("=") + 1));
-}
-
 /**
  * The files with only the image's tag changed: in the image line when it is written there, or in the .env when one
  * variable holds it, the tag alone or the whole image. Anything else (a digest, a tag built of several variables, an
@@ -727,14 +789,29 @@ export function changesNothingElse(
   );
 }
 
+type ResolvedServices = Readonly<Record<string, ResolvedService>>;
+
+/**
+ * Whether Compose reads every other service as it read it before. A value two services take from one place is
+ * written once, and only the edited one is recreated: another that reads differently now would keep running on the
+ * old value and take the new one at its next start, long after the edit that changed it.
+ */
+export function leavesOthersAlone(before: ResolvedServices, after: ResolvedServices, service: string): boolean {
+  const others = new Set([...Object.keys(before), ...Object.keys(after)]);
+  others.delete(service);
+  return [...others].every((other) => isDeepStrictEqual(before[other], after[other]));
+}
+
 /** What Compose's reading of the saved files holds against the change, as it read them before; null when nothing. */
 export function howComposeDisagrees(
-  before: ResolvedService | undefined,
-  after: ResolvedService | undefined,
+  before: ResolvedServices,
+  after: ResolvedServices,
+  service: string,
   change: SettingsChange,
 ): string | null {
-  if (!composeAgrees(after, change)) return COMPOSE_EDIT_PROBLEMS.disagrees;
-  if (!changesNothingElse(before, after, change)) return COMPOSE_EDIT_PROBLEMS.changedMore;
+  if (!composeAgrees(after[service], change)) return COMPOSE_EDIT_PROBLEMS.disagrees;
+  if (!changesNothingElse(before[service], after[service], change)) return COMPOSE_EDIT_PROBLEMS.changedMore;
+  if (!leavesOthersAlone(before, after, service)) return COMPOSE_EDIT_PROBLEMS.changedOthers;
   return null;
 }
 

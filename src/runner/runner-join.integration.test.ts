@@ -16,6 +16,12 @@ import { withRunnerToken } from "./runner-token.js";
 
 const NO_JOIN_FILE = "/nonexistent/runner.join";
 const AN_HOUR = 60 * 60 * 1000;
+// The runner API here shows the fixtures' certificate, whose key is not the one a join code names: the runner is given
+// the authority that certificate is under, as an operator's own CA is given.
+const environmentWith = (joinCode: string) => ({
+  AUTOHEAL_JOIN: joinCode,
+  NODE_EXTRA_CA_CERTS: "test/fixtures/tls/trusted-ca.pem",
+});
 
 let engine: FakeDockerEngine;
 let controlPlane: TestControlPlane;
@@ -44,12 +50,12 @@ afterEach(async () => {
 
 it("joins with the code it was installed with, reports, and starts again on the token it kept", async () => {
   const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Alder", address })).json<EnrolledHostView>();
-  const environment = { AUTOHEAL_JOIN: enrolled.joinCode };
+  const environment = environmentWith(enrolled.joinCode);
   const started = () =>
     withRunnerToken(loadRunnerConfig(environment, NO_JOIN_FILE), new DockerClient(engine.socketPath));
 
   const joined = await started();
-  const client = new ControlPlaneClient(joined.controlPlane!);
+  const client = new ControlPlaneClient(joined.controlPlane!, null, [], joined.givenAuthorities);
   await client.heartbeat(heartbeatWith({}));
   const [host] = (await admin.get(API_ROUTES.hosts)).json<HostView[]>();
   expect(host).toMatchObject({ label: "Alder", state: "online", tokenHint: joined.controlPlane!.token.slice(-4) });
@@ -57,7 +63,7 @@ it("joins with the code it was installed with, reports, and starts again on the 
   // Started again with the same .env, it asks for nothing: the code is used, and its token was kept.
   const again = await started();
   expect(again.controlPlane).toEqual(joined.controlPlane);
-  await new ControlPlaneClient(again.controlPlane!).heartbeat(heartbeatWith({}));
+  await new ControlPlaneClient(again.controlPlane!, null, [], again.givenAuthorities).heartbeat(heartbeatWith({}));
 
   // Its Docker volumes gone, the used code opens nothing, and the runner says what to do.
   const fresh = await FakeDockerEngine.start();
@@ -76,7 +82,7 @@ it("cannot join with a code an hour old", async () => {
   const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Cedar", address })).json<EnrolledHostView>();
   controlPlane.clock.now += AN_HOUR;
   const stopped = await withRunnerToken(
-    loadRunnerConfig({ AUTOHEAL_JOIN: enrolled.joinCode }, NO_JOIN_FILE),
+    loadRunnerConfig(environmentWith(enrolled.joinCode), NO_JOIN_FILE),
     new DockerClient(engine.socketPath),
   ).catch((error: unknown) => error);
   expect((stopped as ConfigError).problems).toEqual([

@@ -51,6 +51,8 @@ import { healthReadMigration } from "./0077-host-health-at.js";
 import { sshKeysOnceMigration } from "./0078-ssh-keys-once.js";
 import { onePersonMigration } from "./0079-one-person.js";
 import { nobodyActsForTheOwnerMigration } from "./0080-nobody-acts-for-the-owner.js";
+import { signInStepMigration } from "./0081-sign-in-step.js";
+import { networkFlowPairsMigration } from "./0082-network-flow-pairs.js";
 import { searchMigration } from "./0027-search.js";
 import { notificationDeliveriesMigration } from "./0026-notification-deliveries.js";
 import { topologyMigration } from "./0025-topology.js";
@@ -168,6 +170,8 @@ export const MIGRATIONS: readonly Migration[] = [
   sshKeysOnceMigration,
   onePersonMigration,
   nobodyActsForTheOwnerMigration,
+  signInStepMigration,
+  networkFlowPairsMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.length;

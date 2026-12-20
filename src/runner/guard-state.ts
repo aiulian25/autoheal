@@ -40,6 +40,9 @@ const schema = z.object({
         killed: timestamp.nullable(),
         handled: timestamp.nullable(),
         restarts: z.array(timestamp).transform((times) => times.slice(-MAX_RESTARTS_PER_WINDOW)),
+        // The admin's reset last taken for it, as the control plane stamped it: on that clock, not this host's, so
+        // it is told apart from the next one and never compared with the times above. Absent from records before it.
+        reset: timestamp.nullable().default(null),
       }),
     )
     .max(MAX_ENTRIES),
@@ -73,6 +76,7 @@ export class GuardState {
   readonly lastKill = new Map<string, number>();
   readonly lastHandled = new Map<string, number>();
   readonly restartTimes = new Map<string, number[]>();
+  readonly resetsTaken = new Map<string, number>();
   private uncertainAt: number | null = null;
   private revision = 0;
   private names: string[] = [];
@@ -133,6 +137,7 @@ export class GuardState {
           if (entry.killed !== null) state.lastKill.set(entry.name, restored(entry.killed));
           if (entry.handled !== null) state.lastHandled.set(entry.name, restored(entry.handled));
           if (entry.restarts.length) state.restartTimes.set(entry.name, entry.restarts.map(restored));
+          if (entry.reset !== null) state.resetsTaken.set(entry.name, entry.reset);
         }
       }
       state.changed();
@@ -259,6 +264,7 @@ export class GuardState {
     const now = this.clock();
     const wall = this.time.wall();
     const at = (value: number) => wall - (now - value);
+    // A reset is saved with what hearing it again could forget: where there is none of that, it need not be known.
     const names = new Set([...this.lastKill.keys(), ...this.lastHandled.keys(), ...this.restartTimes.keys()]);
     if (names.size > MAX_ENTRIES) throw new GuardStateFull();
     const record = schema.parse({
@@ -273,6 +279,7 @@ export class GuardState {
         killed: this.lastKill.has(name) ? at(this.lastKill.get(name)!) : null,
         handled: this.lastHandled.has(name) ? at(this.lastHandled.get(name)!) : null,
         restarts: (this.restartTimes.get(name) ?? []).map(at),
+        reset: this.resetsTaken.get(name) ?? null,
       })),
     });
     const text = JSON.stringify(record);

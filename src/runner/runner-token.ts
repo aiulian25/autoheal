@@ -20,7 +20,8 @@ import { ControlPlaneError, JoinCodeRefusedError, redeemJoinCode } from "./contr
 import type { DockerClient } from "./docker-client.js";
 
 type Store = Pick<DockerClient, "volumes" | "createVolume" | "removeVolume">;
-type Redeem = (code: EnrolmentDetails, token: string) => Promise<void>;
+type Trade = (code: EnrolmentDetails, token: string) => Promise<void>;
+type Redeem = (code: EnrolmentDetails, token: string, authorities: readonly string[]) => Promise<void>;
 type Pause = (milliseconds: number) => Promise<unknown>;
 
 const RETRY_SECONDS = HEARTBEAT_INTERVAL_MILLISECONDS / MILLISECONDS_PER_SECOND;
@@ -59,10 +60,10 @@ const keptIn = (store: Store, name: string, token: string) =>
 
 // Asked again with the same token until the control plane answers, so an answer lost on the way costs nothing. A
 // code it refuses stays refused: the runner stops, saying what to do.
-async function redeemed(code: EnrolmentDetails, token: string, redeem: Redeem, pause: Pause): Promise<void> {
+async function redeemed(code: EnrolmentDetails, token: string, trade: Trade, pause: Pause): Promise<void> {
   for (;;) {
     try {
-      await redeem(code, token);
+      await trade(code, token);
       return;
     } catch (error) {
       if (error instanceof JoinCodeRefusedError) {
@@ -86,14 +87,14 @@ async function traded(
   store: Store,
   code: EnrolmentDetails,
   waiting: string | null,
-  redeem: Redeem,
+  trade: Trade,
   pause: Pause,
 ): Promise<string> {
   const token = waiting ?? newToken();
   const waitingName = waitingVolumeOf(code.enrolment);
   const notWaiting = waiting === null ? await keptIn(store, waitingName, token) : null;
   // A code refused for good opens nothing for this token either: nothing is kept of it.
-  await redeemed(code, token, redeem, pause).catch(async (error: unknown) => {
+  await redeemed(code, token, trade, pause).catch(async (error: unknown) => {
     await store.removeVolume(waitingName).catch(() => undefined);
     throw error;
   });
@@ -124,6 +125,8 @@ export async function withRunnerToken(
   const { kept, waiting } = await savedTokens(store, code.enrolment);
   if (kept !== null && waiting !== null)
     await store.removeVolume(waitingVolumeOf(code.enrolment)).catch(() => undefined);
-  const token = kept ?? (await traded(store, code, waiting, redeem, pause));
+  // Traded knowing the control plane as every request after will: by the authorities this runner was given too.
+  const trade: Trade = (joinCode, madeToken) => redeem(joinCode, madeToken, config.givenAuthorities);
+  const token = kept ?? (await traded(store, code, waiting, trade, pause));
   return { ...config, controlPlane: { url: code.url, pin: code.pin, token }, enrolment: null };
 }

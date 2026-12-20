@@ -1,4 +1,5 @@
 import type { NetworkReport } from "../../shared/networks.js";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   runnerTokenOf,
@@ -21,18 +22,30 @@ import {
 import {
   RUNNER_ROUTES,
   type ContainerSnapshot,
+  type Heartbeat,
   type HeartbeatResponse,
   type PackageFacts,
+  type UnusedImage,
   type WorkResponse,
 } from "../../shared/protocol.js";
-import { IGNORE_EVERY_VERSION, RESTART_CHOICE, UPDATE_CHOICE } from "../../shared/constants.js";
+import {
+  BYTES_PER_GIBIBYTE,
+  IGNORE_EVERY_VERSION,
+  KEPT_IMAGE_TAG_SUFFIX,
+  MILLISECONDS_PER_DAY,
+  MILLISECONDS_PER_HOUR,
+  RESTART_CHOICE,
+  UPDATE_CHOICE,
+} from "../../shared/constants.js";
 import type { Actor } from "../audit/audit-log.js";
-import { auditEvents, ignoredVersions, users } from "../database/schema.js";
+import { auditEvents, hosts, ignoredVersions, users } from "../database/schema.js";
 
 const update = { status: "available" as const, checkedAt: 1, remoteDigest: `sha256:${"c".repeat(64)}` };
 // Sunday 25 October 2026, 03:30 in London: inside the default window, the clocks just gone back.
 const IN_SUNDAY_WINDOW = Date.UTC(2026, 9, 25, 3, 30);
 const NEXT_SUNDAY_OPENS = Date.UTC(2026, 9, 25, 3, 0);
+// As a runner on newer time-zone data may name one: nothing this machine has heard of.
+const ZONE_NOT_KNOWN_HERE = "Mars/Jezero";
 const packages: PackageFacts = {
   setting: "off",
   unsupported: null,
@@ -67,6 +80,7 @@ describe("what each host's page lets Autoheal do on its own", () => {
     dryRun = false,
     more: ContainerSnapshot[] = [],
     networks?: NetworkReport[],
+    facts: PackageFacts = packages,
   ): Promise<HeartbeatResponse> {
     const response = await controlPlane.runnerApp.inject({
       method: "POST",
@@ -74,7 +88,7 @@ describe("what each host's page lets Autoheal do on its own", () => {
       payload: heartbeatWith({
         dryRun,
         protectedContainers: ["autoheal"],
-        host: hostHealth({ packages }),
+        host: hostHealth({ packages: facts }),
         ...(networks === undefined ? {} : { networks }),
         containers: [
           containerSnapshot({ name: "paperless", image: "ghcr.io/paperless-ngx/paperless-ngx:2", update }),
@@ -314,6 +328,18 @@ describe("what each host's page lets Autoheal do on its own", () => {
     expect((await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), {})).statusCode).toBe(400);
   });
 
+  it("reads a host's clock in UTC when it names a time zone this machine does not know, as when it names none", async () => {
+    const facts = { ...packages, timeZone: ZONE_NOT_KNOWN_HERE };
+    await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+    await report(false, [], undefined, facts);
+
+    expect(await control()).toMatchObject({ timeZone: "UTC", nextCleanupAt: NEXT_SUNDAY_OPENS });
+    controlPlane.clock.now = IN_SUNDAY_WINDOW;
+    await report(false, [], undefined, facts);
+    controlPlane.services.hostControl.tick();
+    expect((await takeWork()).map(({ action }) => action)).toEqual(["prune_images"]);
+  });
+
   describe("networks left behind", () => {
     const left: NetworkReport = {
       name: "wyrmrss_default",
@@ -376,6 +402,115 @@ describe("what each host's page lets Autoheal do on its own", () => {
     expect(controlPlane.services.hostControl.view(hostId).lastCleanup).toMatchObject({
       status: "succeeded",
       outcome: "Removed 3 images (24 MB).",
+    });
+  });
+
+  describe("cleaning up by itself", () => {
+    const image = (digit: string, keptByUpdate: boolean): UnusedImage => ({
+      id: `sha256:${digit.repeat(64)}`,
+      tags: [`example/app:${digit}${keptByUpdate ? KEPT_IMAGE_TAG_SUFFIX : ""}`],
+      repository: "example/app",
+      sizeBytes: 22 * BYTES_PER_GIBIBYTE,
+      createdAt: 1,
+      keptByUpdate,
+    });
+    const [earlier, later, ordinary] = [image("1", true), image("2", true), image("3", false)];
+    // Wednesday 4 November 2026, 03:30 in Lisbon: a night on which no schedule cleans.
+    const A_WEDNESDAY_NIGHT = Date.UTC(2026, 10, 4, 3, 30);
+    const reportAt = async (moment: number, unusedImages: UnusedImage[], overrides: Partial<Heartbeat> = {}) => {
+      controlPlane.clock.now = moment;
+      const response = await controlPlane.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.heartbeat,
+        payload: heartbeatWith({ dryRun: false, host: hostHealth({ packages }), unusedImages, ...overrides }),
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+    };
+    const nightly = async () => {
+      controlPlane.services.hostControl.tick();
+      return (await takeWork()).map((job) => [job.action, job.requestedBy, "images" in job ? job.images : []]);
+    };
+    const finishWork = async (id: string) =>
+      controlPlane.runnerApp.inject({
+        method: "POST",
+        url: apiPath(RUNNER_ROUTES.jobResult, { jobId: id }),
+        payload: { succeeded: true, outcome: "Removed 1 image (23.6 GB).", output: null },
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const lastRemovalId = () => controlPlane.services.inventoryService.hostImages(hostId).lastRemoval!.id;
+
+    it("removes what a container ran before an update after three days, on any night, asking once a night", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "monthly" });
+      await reportAt(A_WEDNESDAY_NIGHT - 3 * MILLISECONDS_PER_DAY, [earlier, ordinary]);
+      await reportAt(A_WEDNESDAY_NIGHT - 2 * MILLISECONDS_PER_DAY, [earlier, later, ordinary]);
+      expect(await nightly()).toEqual([]);
+
+      // What a person removes by hand just before does not put it off.
+      const userId = controlPlane.services.databaseHandle.database.select().from(users).get()!.id;
+      const person = { userId, username: "admin", ip: "127.0.0.1", requestId: "fixture" };
+      await reportAt(A_WEDNESDAY_NIGHT - MILLISECONDS_PER_HOUR, [earlier, later, ordinary]);
+      controlPlane.services.jobsService.request({ kind: "user", actor: person }, hostId, "", "remove_images", null, {
+        images: [ordinary.id],
+      });
+      await takeWork();
+      await finishWork(lastRemovalId());
+      await reportAt(A_WEDNESDAY_NIGHT, [earlier, later, ordinary]);
+      expect(await nightly()).toEqual([["remove_images", "Autoheal", [earlier.id]]]);
+      expect(await nightly()).toEqual([]);
+      // Done, though the host has not listed its images since.
+      await finishWork(lastRemovalId());
+      expect(await nightly()).toEqual([]);
+
+      // Docker would not let go of it: asked again the next night, with the one whose days are over by then.
+      await reportAt(A_WEDNESDAY_NIGHT + MILLISECONDS_PER_DAY, [earlier, later, ordinary]);
+      expect(await nightly()).toEqual([["remove_images", "Autoheal", [earlier.id, later.id]]]);
+    });
+
+    it("leaves it with the clean-up off, while the host only watches, and outside its nightly window", async () => {
+      await reportAt(A_WEDNESDAY_NIGHT - 4 * MILLISECONDS_PER_DAY, [earlier]);
+      await reportAt(A_WEDNESDAY_NIGHT, [earlier]);
+      expect(await nightly()).toEqual([]);
+
+      controlPlane.services.databaseHandle.database
+        .update(hosts)
+        .set({ imageCleanup: "weekly" })
+        .where(eq(hosts.id, hostId))
+        .run();
+      await reportAt(A_WEDNESDAY_NIGHT, [earlier], { dryRun: true });
+      expect(await nightly()).toEqual([]);
+      await reportAt(A_WEDNESDAY_NIGHT + 3 * MILLISECONDS_PER_HOUR, [earlier]);
+      expect(await nightly()).toEqual([]);
+    });
+
+    it("cleans each Sunday all the same when a full disk had it clean up in between", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      const monday = IN_SUNDAY_WINDOW + MILLISECONDS_PER_DAY + 6 * MILLISECONDS_PER_HOUR;
+      const full = {
+        path: "/",
+        totalBytes: 100 * BYTES_PER_GIBIBYTE,
+        usedBytes: 93 * BYTES_PER_GIBIBYTE,
+        availableBytes: 7 * BYTES_PER_GIBIBYTE,
+      };
+      await reportAt(monday, [ordinary, earlier], {
+        host: hostHealth({ packages, disks: [full], imageStore: "/var/lib/docker" }),
+      });
+      await controlPlane.services.detectorService.run();
+      await controlPlane.services.autohealWorker.run();
+      const [atOnce] = await takeWork();
+      expect(atOnce).toMatchObject({ action: "prune_images" });
+      await finishWork(atOnce!.id);
+
+      const nextSunday = NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY;
+      expect(controlPlane.services.hostControl.view(hostId)).toMatchObject({
+        lastCleanup: { id: atOnce!.id },
+        nextCleanupAt: nextSunday,
+      });
+      await reportAt(nextSunday, [earlier]);
+      expect(await nightly()).toEqual([
+        ["prune_images", "Autoheal", []],
+        ["remove_images", "Autoheal", [earlier.id]],
+      ]);
     });
   });
 

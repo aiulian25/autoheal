@@ -5,6 +5,7 @@ import {
   type HostRestartChoice,
   type HostUpdateChoice,
   type ImageCleanup,
+  KEPT_IMAGE_DAYS,
   type LifecycleStatus,
   RECOVERY_HOLD,
   type RecoveryHoldReason,
@@ -41,6 +42,7 @@ export const HOSTS_TEXT = {
     healthy: "healthy now",
     needsReboot: "needs a reboot",
     noReboot: "no reboot waiting",
+    rebootUnknown: "waiting for host check",
     openJobs: (count: number) => `${count} ${count === 1 ? "job" : "jobs"} still open`,
     wouldNotStart: (problem: string) => `It would not start now: ${problem}`,
     wouldStart: "Nothing stops it starting now.",
@@ -367,6 +369,8 @@ export const HOSTS_TEXT = {
       ]
         .filter((sentence) => sentence !== "")
         .join(" "),
+    rebootUnnamed: "The host says it needs one, without naming what for.",
+    waitingForHostCheck: "Waiting for host check",
     running: "On its way to the host, or running there…",
     // A package run as a terminal shows it.
     run: {
@@ -434,6 +438,7 @@ export const HOSTS_TEXT = {
     leftNetworksNote: "Only when nobody is on them, nothing stopped needs them, and their containers are gone.",
     nextRun: (when: string) => `Next run ${when}.`,
     keeps: "Images still in use are always kept.",
+    replacedGo: `The image an update replaced is kept for ${KEPT_IMAGE_DAYS} days, then removed at night.`,
     never: "Unused images stay until you remove them.",
     watchOnly: "Nothing is removed while this host only watches.",
     last: "Last clean-up:",
@@ -489,8 +494,7 @@ export const HOSTS_TEXT = {
   },
   hostImages: {
     title: "Old images",
-    explanation:
-      "No container on this host uses these, not even a stopped one: mostly what updates left behind. Docker pulls one again if a container needs it later.",
+    explanation: `No container on this host uses these, not even a stopped one: mostly what updates left behind. Docker pulls one again if a container needs it later. With Clean up old images on, the one an update replaced is removed automatically after ${KEPT_IMAGE_DAYS} days.`,
     summary: (count: number, size: string) => `${count} ${count === 1 ? "image" : "images"}, ${size}`,
     none: "None: every image on this host is used by a container.",
     notReported:

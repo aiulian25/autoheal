@@ -1080,12 +1080,15 @@ describe("saving several files as one", () => {
     membersAfterUp,
     details = WIKI_DETAILS,
     droppedBySave = {},
+    movesAnotherService = false,
   }: {
     agreeingCompose?: boolean;
     membersAfterUp?: ContainerSummary[];
     details?: never;
     // Variables Compose reads before the save that the saved file no longer gives the service.
     droppedBySave?: Record<string, string>;
+    // Whether Compose reads a second service of the app differently once the settings are saved.
+    movesAnotherService?: boolean;
   } = {}) {
     let composeRan = false;
     const composeCommands: string[] = [];
@@ -1141,7 +1144,9 @@ exec /usr/bin/mv "$@"
         // The service with whatever the settings wanted once they are saved: Compose reads it as it was asked to.
         const saved = readFileSync(composeFile, "utf8").includes("ADDED");
         const environment = saved ? { ADDED: "1" } : droppedBySave;
-        const config = { services: { wiki: { image: "wiki:2", environment } } };
+        const zone = saved ? "Asia/Tokyo" : "Etc/UTC";
+        const another = movesAnotherService ? { db: { image: "postgres:16", environment: { TZ: zone } } } : {};
+        const config = { services: { wiki: { image: "wiki:2", environment }, ...another } };
         return agreeingCompose && marker !== undefined
           ? { exitCode: 0, output: `${marker}\n${encoded(JSON.stringify(config))}` }
           : { exitCode: 0, output: "" };
@@ -1489,6 +1494,15 @@ exec /usr/bin/mv "$@"
       const applied = await host.stacks.applySettings("Wiki", withAdded());
 
       expect(applied).toEqual({ written: false, reason: COMPOSE_EDIT_PROBLEMS.changedMore });
+      expect(host.contents()).toEqual(OLD);
+      expect(host.composeCommands).toEqual([]);
+    });
+
+    it("puts the files back when Compose reads another service as changed by them, and recreates nothing", async () => {
+      const host = onDisk({ agreeingCompose: true, movesAnotherService: true });
+      const applied = await host.stacks.applySettings("Wiki", withAdded());
+
+      expect(applied).toEqual({ written: false, reason: COMPOSE_EDIT_PROBLEMS.changedOthers });
       expect(host.contents()).toEqual(OLD);
       expect(host.composeCommands).toEqual([]);
     });

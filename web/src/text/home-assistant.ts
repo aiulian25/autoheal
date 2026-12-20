@@ -38,7 +38,7 @@ export const HOME_ASSISTANT_TEXT = {
     showWebhookId: "Show the webhook ID",
     testQuestion: "Send a test question",
     testQuestionHint: (name: string | null) =>
-      `“This is a test from Autoheal. Can you hear me?” Answer ${called(name)} aloud, or on the phone.`,
+      `“This is a test from Autoheal. Can you hear me?” Answer ${called(name)} aloud, “yes update” or “no”, or on the phone.`,
     testNeedsHomeAssistant:
       "Autoheal is not connected to Home Assistant, so no answer could come back. See Home Assistant's card.",
     asking: "Asked. Waiting for the answer…",

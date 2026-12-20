@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   API_ERRORS,
@@ -20,6 +20,7 @@ import {
   HOST_STATUS_REVOKED,
   JOIN_CODE_LIFETIME_MILLISECONDS,
   JOIN_FILE_NAME,
+  JOIN_FILE_PARTIAL_SUFFIX,
   JOIN_MESSAGES,
   LABEL_COPY_SEPARATOR,
   LOCAL_RUNNER_URL,
@@ -33,6 +34,7 @@ import {
   TOKEN_HINT_LENGTH,
 } from "../../shared/constants.js";
 import { decodeJoinCode, encodeJoinCode, newEnrolment, newToken, type JoinDetails } from "../../shared/join-code.js";
+import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import {
   imageCanBePulled,
@@ -299,19 +301,36 @@ export class HostsService {
     if (!host.namedByRunner || reported === undefined) {
       return;
     }
-    const taken = new Set(
+    // The name is a courtesy: a host that could not take one keeps the one it has, and its report still counts.
+    try {
+      const label = this.freeLabelLike(host.id, reported);
       this.databaseHandle.database
-        .select({ label: hosts.label })
-        .from(hosts)
-        .all()
-        .map((row) => row.label),
-    );
-    let label = reported;
-    for (let copy = FIRST_LABEL_COPY; taken.has(label); copy += 1) {
-      const suffix = `${LABEL_COPY_SEPARATOR}${copy}`;
-      label = `${reported.slice(0, HOST_LABEL_MAXIMUM_LENGTH - suffix.length)}${suffix}`;
+        .update(hosts)
+        .set({ label, namedByRunner: false })
+        .where(eq(hosts.id, host.id))
+        .run();
+    } catch (error) {
+      log(JOIN_MESSAGES.nameNotAdopted(reported, describeError(error)));
     }
-    this.databaseHandle.database.update(hosts).set({ label, namedByRunner: false }).where(eq(hosts.id, host.id)).run();
+  }
+
+  private freeLabelLike(hostId: string, wanted: string): string {
+    let label = wanted;
+    for (let copy = FIRST_LABEL_COPY; this.heldByAnother(hostId, label); copy += 1) {
+      const suffix = `${LABEL_COPY_SEPARATOR}${copy}`;
+      label = `${wanted.slice(0, HOST_LABEL_MAXIMUM_LENGTH - suffix.length)}${suffix}`;
+    }
+    return label;
+  }
+
+  // Asked of the database, which compares names as its rule against two alike does: without regard to case.
+  private heldByAnother(hostId: string, label: string): boolean {
+    const holder = this.databaseHandle.database
+      .select({ id: hosts.id })
+      .from(hosts)
+      .where(and(eq(hosts.label, label), ne(hosts.id, hostId)))
+      .get();
+    return holder !== undefined;
   }
 
   /**
@@ -382,7 +401,7 @@ export class HostsService {
     const neverJoined = and(eq(hosts.id, hostId), eq(hosts.status, HOST_STATUS_ACTIVE), eq(hosts.tokenHint, ""));
     const host = this.databaseHandle.database
       .update(hosts)
-      .set({ ...this.revocationOf(current), joinCodeHash: null, joinCodeExpiresAt: null })
+      .set(this.revocationOf(current))
       .where(neverJoined)
       .returning()
       .get();
@@ -391,11 +410,17 @@ export class HostsService {
     return { cancelled: true };
   }
 
-  private revocationOf(current: HostRow): Pick<HostRow, "status" | "revokedAt" | "label"> {
+  // A join code not traded yet goes with the host: it opens nothing while the host is revoked, and must not open it
+  // either should the host be let back in before the code's hour is over.
+  private revocationOf(
+    current: HostRow,
+  ): Pick<HostRow, "status" | "revokedAt" | "label" | "joinCodeHash" | "joinCodeExpiresAt"> {
     return {
       status: HOST_STATUS_REVOKED,
       revokedAt: this.clock(),
       label: current.status === HOST_STATUS_REVOKED ? current.label : revokedLabel(current),
+      joinCodeHash: null,
+      joinCodeExpiresAt: null,
     };
   }
 
@@ -500,9 +525,14 @@ export class HostsService {
     return code === null || host === undefined ? null : { path, code, host };
   }
 
-  // Readable by its owner alone: it holds a runner's token.
+  // Readable by its owner alone: it holds a runner's token. A mode is given to a file only as it is made, so the
+  // code is written to a new file and moved over the one before it, which may have been left open to others; a
+  // runner reading meanwhile finds the old code or the new one, never half of either.
   private writeJoinCode(path: string, code: JoinDetails) {
-    writeFileSync(path, encodeJoinCode(code), { mode: SECRET_FILE_MODE });
+    const partial = `${path}${JOIN_FILE_PARTIAL_SUFFIX}`;
+    rmSync(partial, { force: true });
+    writeFileSync(partial, encodeJoinCode(code), { mode: SECRET_FILE_MODE });
+    renameSync(partial, path);
   }
 
   private hostWithToken(token: string): HostRow | undefined {

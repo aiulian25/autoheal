@@ -251,6 +251,7 @@ export const INCIDENTS_TEXT = {
     reportWritten: "Report written, secrets removed",
     reportText:
       "The last log lines, the container's settings and its health, with anything that looks like a secret replaced.",
+    logsUnread: (problem: string) => `This one is without its log lines, which Docker could not give: ${problem}`,
     readReport: "Read the whole report",
     hideReport: "Hide the report",
     stateLine: "State",

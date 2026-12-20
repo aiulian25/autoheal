@@ -1,9 +1,21 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
+import {
+  PUBLIC_HOST,
+  PUBLIC_ORIGIN,
+  TRUSTED_PROXY,
+  startTestControlPlane,
+  type TestClient,
+  type TestControlPlane,
+} from "../../../test/support/control-plane.js";
 import { NEW_ADMIN_PASSWORD, currentCode, fullySignedInAdmin } from "../../../test/support/second-factor.js";
-import { API_ROUTES, type SessionView, type TotpSetupView } from "../../shared/api.js";
-import { SESSION_COOKIE_NAME, TOTP_PERIOD_SECONDS } from "../../shared/constants.js";
+import { API_ROUTES, CSRF_HEADER, type SessionView, type TotpSetupView } from "../../shared/api.js";
+import {
+  LOGIN_FREE_FAILURES_PER_ACCOUNT,
+  SESSION_COOKIE_NAME,
+  SIGN_IN_STEP,
+  TOTP_PERIOD_SECONDS,
+} from "../../shared/constants.js";
 import { sha256Hex } from "../../shared/hash.js";
 import { recoveryCodes, users } from "../database/schema.js";
 import { SecretBox } from "../database/secret-box.js";
@@ -210,6 +222,29 @@ describe("TOTP for every account", () => {
     const right = await second.post(API_ROUTES.secondFactor, { code: currentCode(secret, controlPlane.clock.now) });
     expect(right.statusCode).toBe(204);
     expect((await controlPlane.client().signIn("admin", NEW_ADMIN_PASSWORD)).statusCode).toBe(200);
+  });
+
+  it("looks at no more wrong codes sent at once, each after the right password and from its own address", async () => {
+    await fullySignedInAdmin(controlPlane);
+    const post = (address: string, url: string, payload: object, headers: Record<string, string> = {}) =>
+      controlPlane.app.inject({
+        method: "POST",
+        url,
+        remoteAddress: TRUSTED_PROXY,
+        headers: { host: PUBLIC_HOST, origin: PUBLIC_ORIGIN, "x-forwarded-for": address, ...headers },
+        payload,
+      });
+    const guessFrom = async (address: string) => {
+      const signedIn = await post(address, API_ROUTES.login, { username: "admin", password: NEW_ADMIN_PASSWORD });
+      const cookie = `${SESSION_COOKIE_NAME}=${signedIn.cookies[0]!.value}`;
+      const headers = { cookie, [CSRF_HEADER]: signedIn.json<SessionView>().csrfToken };
+      return (await post(address, API_ROUTES.secondFactor, { code: "000000" }, headers)).statusCode;
+    };
+    const answers = await Promise.all(Array.from({ length: 12 }, (_, index) => guessFrom(`198.51.100.${index + 1}`)));
+
+    const free = LOGIN_FREE_FAILURES_PER_ACCOUNT[SIGN_IN_STEP.secondStep];
+    expect(answers.filter((status) => status === 400)).toHaveLength(free + 1);
+    expect(answers.filter((status) => status === 429)).toHaveLength(answers.length - free - 1);
   });
 
   it("keeps the TOTP secret out of every response after enrolment", async () => {

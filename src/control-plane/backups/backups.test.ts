@@ -82,7 +82,9 @@ describe("backups", () => {
     expect(readdirSync(offbox).sort()).toEqual([backup.fileName, `${backup.fileName}.json`]);
   });
 
-  const SLOW_TEST_MILLISECONDS = 60_000;
+  // One more backup than is kept, each of them encrypted: three quarters of a minute's work on a machine busy with
+  // other tests, so its limit is longer than every other test's.
+  const SLOW_TEST_MILLISECONDS = 120_000;
 
   it(
     "keeps the newest local backups only",

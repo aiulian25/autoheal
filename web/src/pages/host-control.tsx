@@ -148,6 +148,9 @@ export function HostControl({ host }: { host: HostView }) {
             </label>
           )}
           <p className="small faint cleanup-line">{cleanupLine(view, host)}</p>
+          {view.imageCleanup !== IMAGE_CLEANUP.off && host.dryRun === false && (
+            <p className="small faint">{text.replacedGo}</p>
+          )}
           <LastCleanup job={view.lastCleanup} />
         </section>
       </div>

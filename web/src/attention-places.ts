@@ -1,5 +1,6 @@
 import {
   hasNewerVersion,
+  needsRebootNow,
   type BoardView,
   type ContainerView,
   type HomeAssistantUpdateView,
@@ -47,6 +48,8 @@ export interface NeedsYouPlace {
   // Tasks a restart cannot solve, most pressing first: a runner gone silent before all.
   problems: TaskSummaryView[];
   updates: UpdateGroupFacts | null;
+  // Its host says it needs a reboot now: the same word its reminder goes by.
+  rebootNeeded: boolean;
   homeAssistantUpdates: HomeAssistantUpdateView[];
 }
 
@@ -156,6 +159,7 @@ export function needsYouPlaces(input: PlacesInput): NeedsYouPlace[] {
       decisions: [],
       problems: [],
       updates: null,
+      rebootNeeded: needsRebootNow(input.packages.get(key)),
       homeAssistantUpdates: [],
     };
     places.set(key, place);

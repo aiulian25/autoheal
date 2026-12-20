@@ -2,7 +2,7 @@ import { RUNNING_VERSION } from "../shared/build-version.js";
 import { NOTIFICATION_DELIVERY_INTERVAL_MILLISECONDS } from "../shared/constants.js";
 import { PROBE_TICK_MILLISECONDS } from "../shared/probes.js";
 import { REBOOT_PLAN } from "../shared/reboot-plans.js";
-import { RestoreJournal } from "./backups/restore-journal.js";
+import { clearRestoreLeftover } from "./backups/restore-service.js";
 import { existsSync, statSync } from "node:fs";
 import type { Server as TlsServer } from "node:tls";
 import { dirname, join } from "node:path";
@@ -232,7 +232,7 @@ export async function runControlPlane(): Promise<number> {
   if (isPlainHttp(config.ollama.url)) {
     log(PLAIN_HTTP_MESSAGES.ollama);
   }
-  new RestoreJournal(config.dataDirectory).assertClean();
+  clearRestoreLeftover(config.dataDirectory, databasePathIn(config.dataDirectory));
   const { databaseHandle, auditLog } = await openOwnedDatabase(databasePathIn(config.dataDirectory), log, clock);
   const services = createControlPlaneServices(databaseHandle, auditLog, {
     ollama: config.ollama,

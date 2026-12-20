@@ -190,6 +190,8 @@ describe("the helper's copying", () => {
       await chmod(mounted(), 0o640);
       await utimes(mounted(), PAST, PAST);
     };
+    const NO_ACCESS_LISTS = "setfacl is not on this machine, or its files keep no access lists";
+    const NO_ATTRIBUTES = "this machine's files keep no extended attributes of a user's";
     const canSetAcl = () => shell("setfacl", "-m", "u:65534:r", mounted()).status === 0;
     const canSetAttribute = (name: string, value: string) =>
       shell(
@@ -222,7 +224,7 @@ describe("the helper's copying", () => {
 
     it("brings back its access list", async (context) => {
       await backedUp();
-      if (!canSetAcl()) return context.skip();
+      if (!canSetAcl()) return context.skip(NO_ACCESS_LISTS);
       await captured();
       shell("setfacl", "-b", mounted());
       await putBack();
@@ -232,7 +234,7 @@ describe("the helper's copying", () => {
     it("takes away an access list that came after the backup", async (context) => {
       await backedUp();
       await captured();
-      if (!canSetAcl()) return context.skip();
+      if (!canSetAcl()) return context.skip(NO_ACCESS_LISTS);
       await putBack();
       expect(shell("getfacl", "-cn", mounted()).stdout).not.toContain("user:65534");
       expect((await stat(mounted())).mode & 0o7777).toBe(0o640);
@@ -240,7 +242,7 @@ describe("the helper's copying", () => {
 
     it("accepts extended attributes the file still has, as they stay with it", async (context) => {
       await backedUp();
-      if (!canSetAttribute("user.note", "kept")) return context.skip();
+      if (!canSetAttribute("user.note", "kept")) return context.skip(NO_ATTRIBUTES);
       await captured();
       await writeFile(mounted(), "broken");
       await putBack();
@@ -249,7 +251,7 @@ describe("the helper's copying", () => {
 
     it("refuses when an extended attribute it had is gone, as it cannot be put back on this file", async (context) => {
       await backedUp();
-      if (!canSetAttribute("user.note", "kept")) return context.skip();
+      if (!canSetAttribute("user.note", "kept")) return context.skip(NO_ATTRIBUTES);
       await captured();
       const removed = shell("python3", "-c", "import os,sys; os.removexattr(sys.argv[1], 'user.note')", mounted());
       expect(removed.status).toBe(0);

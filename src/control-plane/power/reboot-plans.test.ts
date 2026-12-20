@@ -9,10 +9,10 @@ import {
   type TestClient,
   type TestControlPlane,
 } from "../../../test/support/control-plane.js";
-import { EVERY_RUNNER_CAPABILITY, heartbeatWith, hostHealth } from "../../../test/support/inventory.js";
+import { EVERY_RUNNER_CAPABILITY, heartbeatWith, hostHealth, hostMetrics } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView, type TaskSummaryView } from "../../shared/api.js";
-import { HOST_KIND, HTTP_HEADERS, JOB_ACTION } from "../../shared/constants.js";
+import { HOST_KIND, HTTP_HEADERS, JOB_ACTION, JOB_OUTCOMES } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type PackageFacts, type WorkResponse } from "../../shared/protocol.js";
 import type { ProbeView } from "../../shared/probes.js";
 import {
@@ -41,6 +41,15 @@ const PACKAGES: PackageFacts = {
   recentChanges: [],
 };
 const MINUTE = 60_000;
+// What a host says of how long it has been up: a day on the boot it was enrolled on, moments on any since.
+const UP_A_DAY_SECONDS = 86_400;
+const JUST_BOOTED_SECONDS = 5;
+const healthOn = (host: number, boot: number) =>
+  hostHealth({
+    bootId: bootId(host, boot),
+    uptimeSeconds: boot === 1 ? UP_A_DAY_SECONDS : JUST_BOOTED_SECONDS,
+    packages: PACKAGES,
+  });
 
 interface Fixture {
   plane: TestControlPlane;
@@ -76,9 +85,8 @@ describe("a plan of reboots across three hosts", () => {
       },
     });
   const report = async (index: number) => {
-    const boot = bootId(index, world.boots[index]!);
     const response = await runner(index, "POST", RUNNER_ROUTES.heartbeat, {
-      ...heartbeatWith({ dryRun: false, containers: [], host: hostHealth({ bootId: boot, packages: PACKAGES }) }),
+      ...heartbeatWith({ dryRun: false, containers: [], host: healthOn(index, world.boots[index]!) }),
       eventStreamConnected: true,
     });
     expect(response.statusCode, response.body).toBe(200);
@@ -345,6 +353,28 @@ describe("a plan of reboots across three hosts", () => {
     expect((await world.admin.get(REBOOT_PLAN_ROUTES.plans)).json()).toEqual([]);
   });
 
+  it("previews which hosts need a reboot by the same word as their reminders, a waiting kernel's included", async () => {
+    const reportWith = (index: number, packages: Partial<PackageFacts>) =>
+      runner(index, "POST", RUNNER_ROUTES.heartbeat, {
+        ...heartbeatWith({
+          dryRun: false,
+          containers: [],
+          host: { ...healthOn(index, world.boots[index]!), packages: { ...PACKAGES, ...packages } },
+        }),
+        eventStreamConnected: true,
+      });
+    await reportWith(0, { kernelWaiting: "6.12.57+deb13-amd64" });
+    await reportWith(1, { rebootPackages: ["libc6"] });
+
+    const preview = (await world.admin.post(REBOOT_PLAN_ROUTES.preview, bodyWith())).json<RebootPlanPreview>();
+
+    expect(preview.hosts.map(({ label, rebootRequired }) => [label, rebootRequired])).toEqual([
+      ["One", true],
+      ["Two", null],
+      ["Three", false],
+    ]);
+  });
+
   it("previews why it would not start, and will not start then", async () => {
     later(2 * MINUTE);
     await reportAll([1, 2]);
@@ -372,6 +402,46 @@ describe("a plan of reboots across three hosts", () => {
     expect(finished.status).toBe("completed");
     expect(finished.body).toEqual(shape);
     expect(rebootJobs()).toHaveLength(3);
+  });
+
+  describe("a host whose runner, up again, says only that a restart cut its reboot short", () => {
+    const CUT_SHORT = { succeeded: false, outcome: JOB_OUTCOMES.interruptedByRestart, output: null };
+    // The first host went down for its reboot. A minute on its runner is back and says so, and its live figures come
+    // in, before the host's own report: the plan looks at it then.
+    const runnerBackFirst = async () => {
+      await approve();
+      tick();
+      const [reboot] = await take(0);
+      later(MINUTE);
+      await reportAll([0]);
+      const word = await runner(0, "POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: reboot!.id }), CUT_SHORT);
+      expect(word.statusCode).toBe(204);
+      const figures = await runner(0, "POST", RUNNER_ROUTES.metrics, { host: hostMetrics(), containers: [] });
+      expect(figures.statusCode).toBe(204);
+      tick();
+    };
+
+    it("waits for the host's own word on its boot, and goes on once that boot is a new one", async () => {
+      await runnerBackFirst();
+      expect((await plan()).status).toBe("running");
+      expect(await statuses()).toEqual(["asked", "waiting", "waiting"]);
+
+      world.boots[0]! += 1;
+      await reportAll();
+      tick();
+      expect((await plan()).status).toBe("running");
+      expect(await statuses()).toEqual(["done", "waiting", "waiting"]);
+    });
+
+    it("pauses, saying why, once the host says it is on the boot it had", async () => {
+      await runnerBackFirst();
+      await reportAll();
+      tick();
+      const paused = await plan();
+      expect(paused.status).toBe("paused");
+      expect(paused.reason).toBe(REBOOT_PLAN_TEXT.refused("One", CUT_SHORT.outcome));
+      expect(await statuses()).toEqual(["refused", "waiting", "waiting"]);
+    });
   });
 
   it("never goes below the minimum: a silent host stops the next reboot before it is asked", async () => {
@@ -777,11 +847,7 @@ describe("a plan across a control plane restart", () => {
       method: "POST",
       url: RUNNER_ROUTES.heartbeat,
       payload: {
-        ...heartbeatWith({
-          dryRun: false,
-          containers: [],
-          host: hostHealth({ bootId: bootId(index, boots[index]!), packages: PACKAGES }),
-        }),
+        ...heartbeatWith({ dryRun: false, containers: [], host: healthOn(index, boots[index]!) }),
         eventStreamConnected: true,
       },
       headers: {

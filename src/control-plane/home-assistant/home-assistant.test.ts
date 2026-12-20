@@ -3,6 +3,7 @@ import { FakeHomeAssistant } from "../../../test/fakes/fake-home-assistant.js";
 import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type HomeAssistantView, type OverviewView } from "../../shared/api.js";
+import { HOME_ASSISTANT_MESSAGES } from "../../shared/constants.js";
 import { HomeAssistantClient, type ReadCommand } from "./home-assistant-client.js";
 import { HomeAssistantInventory } from "./home-assistant-inventory.js";
 
@@ -210,6 +211,95 @@ describe("the Home Assistant inventory", () => {
     expect(reading.view().status).toMatchObject({ connected: true });
     expect(reading.view().zigbee.map(({ name }) => name)).toEqual(inventory.view().zigbee.map(({ name }) => name));
     reading.stop();
+  });
+
+  // A second inventory, connecting now: it reads Home Assistant as it stands.
+  const readAfresh = async () => {
+    const reading = new HomeAssistantInventory(
+      new HomeAssistantClient({ url: home.url(), token: home.token }),
+      QUICK_RETRIES,
+    );
+    await reading.connect();
+    return reading;
+  };
+
+  it("leaves out an area, a device or an entity that is not one when it reads its registries, and keeps the rest", async () => {
+    home.areas.push(null as never, { area_id: "attic" } as never);
+    home.devices.push(null as never, { id: 7, name: "Numbered" } as never);
+    home.entities.push(null as never, { entity_id: "sensor.half", device_id: "fridge-plug" } as never);
+    const reading = await readAfresh();
+    try {
+      expect(reading.view().status).toMatchObject({ connected: true, error: null });
+      const { zigbee, safety, watched, system } = inventory.view();
+      expect(reading.view()).toMatchObject({ zigbee, safety, watched, system });
+    } finally {
+      reading.stop();
+    }
+  });
+
+  it("reads a unique id Home Assistant kept as a number, and a field it left out as one it left empty", async () => {
+    home.devices.push({ id: "bare-plug", identifiers: [["zha", "00:00:5e:00:53:24:00:01"]] } as never);
+    home.entities.push({
+      entity_id: "switch.bare_plug",
+      device_id: "bare-plug",
+      platform: "zha",
+      unique_id: 4711,
+    } as never);
+    home.setState("switch.bare_plug", "on");
+    const reading = await readAfresh();
+    try {
+      expect(reading.view().zigbee.find(({ id }) => id === "bare-plug")).toMatchObject({
+        name: "bare-plug",
+        area: null,
+        manufacturer: null,
+        model: null,
+        role: "router",
+        available: true,
+        linkQuality: null,
+      });
+    } finally {
+      reading.stop();
+    }
+  });
+
+  it("takes an attribute that is not what Home Assistant's own are for one that is not there, and keeps its state", async () => {
+    furnishBox(home);
+    home.addEntity("core", "hacs", "update.numbered_card", "on", { title: 42, installed_version: 4 } as never, {
+      unique_id: "numbered_card_update",
+    });
+    const reading = await readAfresh();
+    try {
+      expect(reading.view().system.updates.map(({ title, installed }) => [title, installed])).toEqual([
+        ["Home Assistant Core", "2026.10.2"],
+        ["button-card", "v4.1.2"],
+        ["update.numbered_card", null],
+      ]);
+    } finally {
+      reading.stop();
+    }
+  });
+
+  it("says so when Home Assistant answers with something that is not a list, and keeps what it last read", async () => {
+    const before = inventory.view().zigbee;
+    Object.assign(home, { areas: { kitchen: "Kitchen" } });
+    home.fire("area_registry_updated", {});
+
+    await eventually(() => inventory.view().status.error !== null);
+    expect(inventory.view().status.error).toBe(HOME_ASSISTANT_MESSAGES.notAList("config/area_registry/list"));
+    expect(inventory.view().zigbee).toEqual(before);
+  });
+
+  it("reads its log record by record, a part that is not what Home Assistant's own are being one that is not there", async () => {
+    home.logRecords.push(
+      { name: "homeassistant.components.zha", message: ["Device left the network"], level: "ERROR", count: 3 },
+      { name: "custom_components.odd", message: "one line, not a list of them", source: "odd.py", count: "many" },
+      null,
+    );
+
+    expect(await inventory.systemLog()).toEqual([
+      { name: "homeassistant.components.zha", message: ["Device left the network"], level: "ERROR", count: 3 },
+      { name: "custom_components.odd" },
+    ]);
   });
 
   it("follows Home Assistant live: a device dropping off the mesh shows at once", async () => {
@@ -455,6 +545,16 @@ describe("the Home Assistant inventory in the dashboard", () => {
       safety: { total: 1, problems: 1 },
     });
     expect(JSON.stringify(view)).not.toContain(home.token);
+  });
+
+  it("still runs its detectors and shows its overview when Home Assistant keeps a unique id as a number", async () => {
+    home.addDevice({ id: "numbered-plug", name: "Numbered Plug", identifiers: [["zha", "00:00:5e:00:53:24:00:02"]] });
+    home.addEntity("numbered-plug", "zha", "switch.numbered_plug", "on", {}, { unique_id: 4711 as never });
+    await controlPlane.services.homeAssistant.connect();
+
+    await expect(controlPlane.services.detectorService.run()).resolves.toBeUndefined();
+    expect((await admin.get(API_ROUTES.overview)).statusCode).toBe(200);
+    expect((await admin.get(API_ROUTES.homeAssistant)).json<HomeAssistantView>().zigbee).toHaveLength(4);
   });
 
   it("says when it is not configured", async () => {

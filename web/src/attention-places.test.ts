@@ -114,6 +114,35 @@ describe("what needs a person, place by place", () => {
     const [withoutList] = needsYouPlaces(input(board));
     expect(withoutList!.updates?.hostTasks.map(({ id }) => id)).toEqual(["upgrades", "reboot"]);
   });
+
+  it("says a reboot waits on the hosts whose own word is that one is needed now, and on no other", () => {
+    const says = (rebootRequired: boolean, rebootUnconfirmed = false) =>
+      ({ packages: [], rebootRequired, rebootUnconfirmed }) as unknown as HostPackagesView;
+    const pine = { ...alder, id: "h3", label: "Pine" };
+    const cedar = { ...alder, id: "h4", label: "Cedar" };
+    const decisions = [alder, rowan, pine, cedar].map(({ id, label }) =>
+      incidentCard({ ...handedOver, id: `i-${id}`, hostId: id, hostLabel: label }),
+    );
+    const places = needsYouPlaces(
+      input(
+        { needsYou: decisions },
+        {
+          hosts: [alder, rowan, pine, cedar],
+          packages: new Map([
+            ["h1", says(true)],
+            ["h2", says(false)],
+            ["h3", says(true, true)],
+          ]),
+        },
+      ),
+    );
+    expect(places.map(({ hostLabel, rebootNeeded }) => [hostLabel, rebootNeeded])).toEqual([
+      ["Alder", true],
+      ["Cedar", false],
+      ["Pine", false],
+      ["Rowan", false],
+    ]);
+  });
 });
 
 describe("what waits for a look, and what was put off", () => {

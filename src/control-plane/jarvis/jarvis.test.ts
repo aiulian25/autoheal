@@ -21,10 +21,12 @@ import {
 } from "../../shared/api.js";
 import {
   APP_VERSION,
+  HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_SILENT_AFTER_MILLISECONDS,
   MILLISECONDS_PER_MINUTE,
   MILLISECONDS_PER_SECOND,
   JOB_OUTCOMES,
+  POWER,
   ROLE_VIEWER,
   SETTING_KEYS,
 } from "../../shared/constants.js";
@@ -46,6 +48,7 @@ import {
   tasks,
   users,
 } from "../database/schema.js";
+import { rebootTaskKey } from "../tasks/detectors.js";
 
 describe("Jarvis", () => {
   let controlPlane: TestControlPlane;
@@ -919,14 +922,17 @@ describe("Jarvis", () => {
           expect((await taskOf("whoami", "Spruce")).heldBecause).toBe("data_not_kept");
         });
 
-        it("keeps a no: nothing is said, nothing changes, and it is not asked again for that image", async () => {
+        it("keeps a no: says it will leave it for now, changes nothing, and does not ask again for that image", async () => {
           const { whoami, code } = await askedAbout("Birch");
           read(`autoheal no ${code} ${seconds()} phone`);
+          await vi.waitFor(() => expect(replies()).toHaveLength(1));
+          expect(replies()[0]!.say).toBe("Understood, I'll leave it for now.");
           const task = await taskOf("whoami", "Birch");
           expect(task.assignee).toMatchObject({ kind: "user" });
           expect(task.assistant).toMatchObject({ answer: "no", how: "phone" });
           await later(whoami, JARVIS_LIMITS.repeatMilliseconds);
-          expect(told()).toHaveLength(1);
+          // The question, and the word on its no: nothing more.
+          expect(told()).toHaveLength(2);
         });
 
         it("leaves a yes its host is away for, says so, and asks again with a new code once it is back", async () => {
@@ -1301,6 +1307,8 @@ describe("Jarvis", () => {
         // As a kernel writes them: one per boot.
         const FIRST_BOOT = "0b6c1d2e-5f00-4c4b-9a6e-2d8e7f3a1b90";
         const NEXT_BOOT = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a";
+        // How long a host says it has been up when it reports moments after a restart.
+        const JUST_BOOTED_SECONDS = 0;
         const hostIdOf = (label: string) =>
           controlPlane.services.inventoryService.hosts().find((host) => host.label === label)!.id;
         // Its replies sent: a tick still on its way sends nothing new, so it is tried again until one does.
@@ -1321,6 +1329,25 @@ describe("Jarvis", () => {
           await confirmsAs(secret, question.id);
           return question;
         };
+        const backClean = { rebootRequired: false, bootId: NEXT_BOOT, uptimeSeconds: JUST_BOOTED_SECONDS };
+        const restartAskedOn = async (label: string) => {
+          capabilities = { host: hostHealth({ packages: PACKAGES, rebootRequired: true, bootId: FIRST_BOOT }) };
+          const secret = await asking(label, []);
+          await later([], JARVIS_LIMITS.settleMilliseconds);
+          const question = await heardLast(secret);
+          expect(question).toMatchObject({ tier: "ask", kind: "reboot", host: label });
+          return { secret, question };
+        };
+        const restartTask = (label: string) => {
+          const { database } = controlPlane.services.databaseHandle;
+          return database
+            .select()
+            .from(tasks)
+            .where(eq(tasks.detectorKey, rebootTaskKey(hostIdOf(label))))
+            .get()!;
+        };
+        const summary = async (secret: string) =>
+          (await asHomeAssistant("GET", API_ROUTES.jarvisSummary, secret)).json<{ say: string }>();
 
         it("keeps a host's question while its updates change but not their count, and asks anew once it does", async () => {
           capabilities = { host: hostHealth({ packages: PACKAGES }) };
@@ -1402,10 +1429,166 @@ describe("Jarvis", () => {
           const [restart] = await takeWork();
           expect(restart).toMatchObject({ action: "reboot", requestedBy: "admin" });
           // Back from a new boot: what came of it.
-          capabilities = { host: hostHealth({ packages: PACKAGES, rebootRequired: false, bootId: NEXT_BOOT }) };
+          const rebooted = { rebootRequired: false, bootId: NEXT_BOOT, uptimeSeconds: JUST_BOOTED_SECONDS };
+          capabilities = { host: hostHealth({ packages: PACKAGES, ...rebooted }) };
           await later([], 1);
           await vi.waitFor(() => expect(replies()).toHaveLength(3));
           expect(replies()[2]!.say).toBe("Linden is back.");
+
+          // Clean: never asked nor told again, though the assistant looks before the detectors close the task.
+          const about = () => told().filter(({ tier, kind }) => kind === "reboot" && tier !== "reply");
+          await later([], JARVIS_LIMITS.repeatMilliseconds);
+          expect(about()).toHaveLength(1);
+          await controlPlane.services.detectorService.run();
+          expect(restartTask("Linden")).toMatchObject({ status: "done" });
+          await later([], JARVIS_LIMITS.repeatMilliseconds);
+          expect(about()).toHaveLength(1);
+
+          // A new need on that boot is a new question.
+          capabilities = { host: hostHealth({ packages: PACKAGES, rebootRequired: true, bootId: NEXT_BOOT }) };
+          await later([], 1);
+          await controlPlane.services.detectorService.run();
+          await later([], JARVIS_LIMITS.settleMilliseconds);
+          expect(about()).toHaveLength(2);
+          expect(about()[1]!.id).not.toBe(question.id);
+        });
+
+        it("answers a no to a restart as one to an update: it will leave it for now, and restarts nothing", async () => {
+          const { question } = await restartAskedOn("Sequoia");
+          read(`autoheal no ${question.code!} ${seconds()} voice Living Room`);
+          await repliesSent(1);
+          expect(replies()[0]!.say).toBe("Understood, I'll leave it for now.");
+          expect(await takeWork()).toEqual([]);
+        });
+
+        it("starts nothing on a late yes to a restart its host no longer needs, and says so", async () => {
+          const { secret, question } = await restartAskedOn("Maple");
+          // Rebooted by hand before anyone answered; the yes comes before anything has looked again.
+          controlPlane.clock.now += MILLISECONDS_PER_MINUTE;
+          capabilities = { host: hostHealth({ packages: PACKAGES, ...backClean }) };
+          await report([], false);
+          expect((await summary(secret)).say).not.toContain("restart");
+          read(`autoheal yes ${question.code!} ${seconds()} phone`);
+          await repliesSent(1);
+          expect(replies()[0]!.say).toBe("Maple no longer waits for a restart, so I left it.");
+          expect(await takeWork()).toEqual([]);
+        });
+
+        it("starts nothing on a yes while its host cannot be read, and keeps the question until it can", async () => {
+          const { secret, question } = await restartAskedOn("Hazel");
+          expect((await summary(secret)).say).toContain("Hazel would like a restart.");
+          controlPlane.clock.now += HOST_HEALTH_STALE_AFTER_MILLISECONDS;
+          capabilities = { host: null };
+          await later([], 1);
+          expect((await summary(secret)).say).not.toContain("restart");
+          read(`autoheal yes ${question.code!} ${seconds()} phone`);
+          await repliesSent(1);
+          expect(replies()[0]!.say).toBe(
+            "Hazel has not said lately whether it still needs a restart, so I left it. I will ask again once it has.",
+          );
+          expect(await takeWork()).toEqual([]);
+
+          // Read again, and it does: the same question, with a new code.
+          capabilities = { host: hostHealth({ packages: PACKAGES, rebootRequired: true, bootId: FIRST_BOOT }) };
+          await later([], 1);
+          const asked = told().filter(({ tier }) => tier === "ask");
+          expect(asked.map(({ id }) => id)).toEqual([question.id, question.id]);
+          expect(asked[1]!.code).not.toBe(question.code);
+        });
+
+        it("starts nothing on a yes for a host that may be down already, as one rebooted by hand is", async () => {
+          const { question } = await restartAskedOn("Willow");
+          controlPlane.clock.now += POWER.silentAfterMilliseconds;
+          read(`autoheal yes ${question.code!} ${seconds()} phone`);
+          await repliesSent(1);
+          expect(replies()[0]!.say).toContain("Willow has not said lately whether it still needs a restart");
+          capabilities = { host: hostHealth({ packages: PACKAGES, ...backClean }) };
+          await later([], MILLISECONDS_PER_MINUTE);
+          expect(await takeWork()).toEqual([]);
+          expect(told().filter(({ tier }) => tier === "ask")).toHaveLength(1);
+        });
+
+        it("says a host is not answering to a yes about its restart, and that it has restarted since, when it has", async () => {
+          const { question } = await restartAskedOn("Rowan");
+          controlPlane.clock.now += HOST_SILENT_AFTER_MILLISECONDS + 1;
+          read(`autoheal yes ${question.code!} ${seconds()} phone`);
+          await repliesSent(1);
+          expect(replies()[0]!.say).toBe("Rowan is not answering, so I left it. I will ask again once it is back.");
+
+          // Back, asked again, rebooted by hand meanwhile, and in need of one more.
+          await later([], 1);
+          const again = told()
+            .filter(({ tier }) => tier === "ask")
+            .at(-1)!;
+          expect(again.code).not.toBe(question.code);
+          controlPlane.clock.now += MILLISECONDS_PER_MINUTE;
+          capabilities = { host: hostHealth({ packages: PACKAGES, ...backClean, rebootRequired: true }) };
+          await report([], false);
+          read(`autoheal yes ${again.code!} ${seconds()} phone`);
+          await repliesSent(2);
+          expect(replies()[1]!.say).toBe("Rowan has restarted since I asked, so I left it. I will ask again.");
+          expect(await takeWork()).toEqual([]);
+        });
+
+        describe("a restart its runner, up again, can only call cut short by its restart", () => {
+          const CUT_SHORT = { succeeded: false, outcome: JOB_OUTCOMES.interruptedByRestart, output: null };
+          const statusOf = (questionId: string) => {
+            const { database } = controlPlane.services.databaseHandle;
+            return database.select().from(jarvisItems).where(eq(jarvisItems.id, questionId)).get()!.status;
+          };
+          // A yes, the restart handed over, and a minute on its runner's word: before the host has reported.
+          const cutShortOn = async (label: string) => {
+            const { question } = await restartAskedOn(label);
+            read(`autoheal yes ${question.code!} ${seconds()} phone`);
+            await repliesSent(1);
+            expect(replies()[0]!.say).toBe(`Restarting ${label} now.`);
+            const [restart] = await takeWork();
+            controlPlane.clock.now += MILLISECONDS_PER_MINUTE;
+            await finish(restart!.id, CUT_SHORT);
+            // Nothing came of the yes yet, for all Jarvis can say: the host has still to report. Looking again
+            // meanwhile, it neither says so nor asks anew.
+            await controlPlane.services.jarvis.tick();
+            expect(statusOf(question.id)).toBe("accepted");
+            expect(told()).toHaveLength(2);
+          };
+
+          it("is said to be back once its host reports from a new boot, and nothing is said of it before", async () => {
+            await cutShortOn("Cedar");
+            capabilities = { host: hostHealth({ packages: PACKAGES, ...backClean }) };
+            await later([], 1);
+            await repliesSent(2);
+            expect(replies()[1]!.say).toBe("Cedar is back.");
+          });
+
+          it("is said not to be back yet where its host has still not reported half an hour after the yes", async () => {
+            await cutShortOn("Orion");
+            await passes(JARVIS_LIMITS.outcomeWaitMilliseconds);
+            await repliesSent(2);
+            expect(replies()[1]!.say).toBe("Orion is not back yet.");
+          });
+
+          it("is said not to have restarted once its host reports from the boot it had, and only once", async () => {
+            await cutShortOn("Alder");
+            await later([], 1);
+            await repliesSent(2);
+            expect(replies()[1]!.say).toBe("Alder did not restart: the dashboard says why.");
+            await later([], 1);
+            expect(replies()).toHaveLength(2);
+          });
+        });
+
+        it("tells of no restart while its host goes down for one, where questions are off", async () => {
+          capabilities = { host: hostHealth({ packages: PACKAGES, rebootRequired: true, bootId: FIRST_BOOT }) };
+          await asking("Aspen", []);
+          const store = controlPlane.services.settingsStore;
+          const stored = store.read(SETTING_KEYS.jarvis, z.record(z.string(), z.unknown()))!;
+          store.write(SETTING_KEYS.jarvis, { ...stored, askUpdates: false });
+          await admin.post(apiPath(API_ROUTES.hostActions, { hostId: hostIdOf("Aspen") }), { action: "reboot" });
+          const [restart] = await takeWork();
+          await finish(restart!.id, { succeeded: true, outcome: "Rebooting the host now.", output: null });
+
+          await later([], JARVIS_LIMITS.settleMilliseconds);
+          expect(told()).toEqual([]);
         });
 
         it("takes a yes by name for the one open question it fits, asks which when two do, and says when none", async () => {

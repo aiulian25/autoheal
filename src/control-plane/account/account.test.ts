@@ -12,6 +12,8 @@ import {
 import { LOGIN_FREE_FAILURES, TOTP_PERIOD_SECONDS } from "../../shared/constants.js";
 
 const STEP_MILLISECONDS = TOTP_PERIOD_SECONDS * 1000;
+// Under the route's own limit of requests a minute.
+const GUESSES_AT_ONCE = 20;
 
 describe("your own account", () => {
   let controlPlane: TestControlPlane;
@@ -63,6 +65,18 @@ describe("your own account", () => {
     const slowed = await rename(NEW_ADMIN_PASSWORD);
     expect(slowed.statusCode).toBe(429);
     expect(slowed.json()).toEqual({ error: "too_many_attempts", retryAfterSeconds: 1 });
+  });
+
+  it("looks at no more guesses at your password sent at once", async () => {
+    const guesses = Array.from({ length: GUESSES_AT_ONCE }, (_, index) =>
+      admin.request({
+        method: "PATCH",
+        url: API_ROUTES.account,
+        payload: { username: "alex", currentPassword: `not-my-password-${index}` },
+      }),
+    );
+    const answers = (await Promise.all(guesses)).map((answer) => answer.json<{ error: string }>().error);
+    expect(answers.filter((error) => error === "wrong_password")).toHaveLength(LOGIN_FREE_FAILURES + 1);
   });
 
   it("renames you only with your password, and never to a name its history holds", async () => {

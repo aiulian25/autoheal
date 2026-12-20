@@ -9,19 +9,14 @@ import {
   HTTP_SCHEME_PATTERN,
   WEBSOCKET_SCHEME,
 } from "../../shared/constants.js";
+import type { z } from "zod";
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
-import type { StateEntry } from "./home-assistant-views.js";
+import { stateChangeSchema, type StateChange } from "./home-assistant-entries.js";
 
 export type ReadCommand = (typeof HOME_ASSISTANT_READ_COMMANDS)[keyof typeof HOME_ASSISTANT_READ_COMMANDS];
 
 const READ_COMMANDS: ReadonlySet<string> = new Set(Object.values(HOME_ASSISTANT_READ_COMMANDS));
-
-export interface StateChange {
-  entity_id: string;
-  // Null when the entity was removed.
-  new_state: StateEntry | null;
-}
 
 interface Message {
   id?: number;
@@ -40,19 +35,6 @@ interface Waiting {
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** A state as Home Assistant gives one: its entity, its state and its attributes. Anything else is not taken in. */
-export const isStateEntry = (value: unknown): value is StateEntry =>
-  isRecord(value) &&
-  typeof value.entity_id === "string" &&
-  typeof value.state === "string" &&
-  isRecord(value.attributes);
-
-const isStateChange = (value: unknown): value is StateChange =>
-  isRecord(value) && typeof value.entity_id === "string" && (value.new_state === null || isStateEntry(value.new_state));
 
 // A frame that is not JSON (a proxy's error page) is skipped: thrown inside a socket listener, the
 // error would end the whole process.
@@ -144,15 +126,32 @@ export class HomeAssistantClient {
     });
   }
 
-  command<Result>(type: ReadCommand): Promise<Result> {
-    return this.send(type, {}).answered as Promise<Result>;
+  /** What Home Assistant answers a read with, as it sent it: nothing here says what that holds. */
+  command(type: ReadCommand): Promise<unknown> {
+    return this.send(type, {}).answered;
+  }
+
+  /**
+   * What Home Assistant lists, each entry as `entry` reads one. One that is not one is left out and the rest are
+   * still read; an answer that is no list is refused whole, so whoever asked keeps what it last read.
+   */
+  async list<Entry>(type: ReadCommand, entry: z.ZodType<Entry>): Promise<Entry[]> {
+    const answer = await this.command(type);
+    if (!Array.isArray(answer)) {
+      throw new Error(HOME_ASSISTANT_MESSAGES.notAList(type));
+    }
+    return answer.flatMap((sent: unknown) => {
+      const read = entry.safeParse(sent);
+      return read.success ? [read.data] : [];
+    });
   }
 
   /** Every state change from now on goes to `listener`; resolves once Home Assistant confirmed it. */
   subscribeStateChanges(listener: (change: StateChange) => void): Promise<void> {
     // A change that is not one (no data, or no state where there should be) is left out, not taken in half.
     return this.subscribe(HOME_ASSISTANT_STATE_CHANGED, (data) => {
-      if (isStateChange(data)) listener(data);
+      const change = stateChangeSchema.safeParse(data);
+      if (change.success) listener(change.data);
     });
   }
 

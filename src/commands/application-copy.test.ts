@@ -1,4 +1,16 @@
-import { mkdtemp, mkdir, writeFile, readFile, link, lstat, chmod, rm, truncate } from "node:fs/promises";
+import {
+  copyFile,
+  mkdtemp,
+  mkdir,
+  writeFile,
+  readFile,
+  readdir,
+  link,
+  lstat,
+  chmod,
+  rm,
+  truncate,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -51,6 +63,55 @@ describe("encrypted application batch", () => {
     expect((await lstat(join(clone, "secret"))).ino).toBe((await lstat(join(clone, "linked"))).ino);
     expect(await readFile(join(source, "app.sqlite"))).toEqual(before);
   });
+  it("leaves beside a restored database nothing its backup did not hold, though it reads it to check it", async () => {
+    const f = await fixture(),
+      source = join(f.root, "source"),
+      clone = join(f.root, "clone");
+    const db = new Database(join(source, "app.sqlite"));
+    db.pragma("journal_mode = WAL");
+    db.exec("CREATE TABLE fixture(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO fixture VALUES(1,'original')");
+    db.close();
+    expect(await readdir(source)).toEqual(["app.sqlite"]);
+    await captureApplication({ mounts: [source], work: join(f.root, "capture"), ...f }, f.recipient);
+    const folderPutBack = async () => (await lstat(clone)).mtimeMs;
+
+    const result = await restoreApplication(
+      { mounts: [clone], work: join(f.root, "restore"), ...f },
+      f.identity,
+      { mountTarget: "/data", path: "app.sqlite" },
+      0,
+    );
+
+    expect(result.integrity).toBe("sqlite-integrity-ok");
+    expect(await readdir(clone)).toEqual(["app.sqlite"]);
+    expect(await folderPutBack()).toBe((await lstat(source)).mtimeMs);
+  });
+  it("checks a database with the write-ahead log it was backed up with, and changes neither", async () => {
+    const f = await fixture(),
+      source = join(f.root, "source"),
+      clone = join(f.root, "clone"),
+      live = join(f.root, "live"),
+      kept = ["app.sqlite", "app.sqlite-wal"];
+    await mkdir(live);
+    const db = new Database(join(live, "app.sqlite"));
+    db.pragma("journal_mode = WAL");
+    db.exec("CREATE TABLE fixture(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO fixture VALUES(1,'original')");
+    // As after a stop that gave the application no time to fold its log into the database.
+    for (const name of kept) await copyFile(join(live, name), join(source, name));
+    db.close();
+    await captureApplication({ mounts: [source], work: join(f.root, "capture"), ...f }, f.recipient);
+
+    const result = await restoreApplication(
+      { mounts: [clone], work: join(f.root, "restore"), ...f },
+      f.identity,
+      { mountTarget: "/data", path: "app.sqlite" },
+      0,
+    );
+
+    expect(result.integrity).toBe("sqlite-integrity-ok");
+    expect(await readdir(clone)).toEqual(kept);
+    for (const name of kept) expect(await readFile(join(clone, name))).toEqual(await readFile(join(source, name)));
+  });
   it("rejects excess source size before publishing ciphertext", async () => {
     const f = await fixture();
     const file = join(f.root, "source", "large");
@@ -74,12 +135,16 @@ describe("encrypted application batch", () => {
     ).rejects.toThrow();
     expect(await readFile(join(f.root, "clone", "untouched"), "utf8")).toBe("keep");
   });
-  it("preserves supported root ACL and extended attributes", async () => {
+  it("preserves supported root ACL and extended attributes", async (context) => {
     const f = await fixture(),
       source = join(f.root, "source"),
       clone = join(f.root, "clone");
-    execFileSync("python3", ["-c", "import os,sys;os.setxattr(sys.argv[1],'user.fixture',b'value')", source]);
-    execFileSync("setfacl", ["-m", "u:12345:r-x", source]);
+    try {
+      execFileSync("python3", ["-c", "import os,sys;os.setxattr(sys.argv[1],'user.fixture',b'value')", source]);
+      execFileSync("setfacl", ["-m", "u:12345:r-x", source], { stdio: "pipe" });
+    } catch (error) {
+      context.skip(`xattr/ACL fixture unavailable on this filesystem or test host: ${String(error)}`);
+    }
     await captureApplication({ mounts: [source], work: join(f.root, "capture"), ...f }, f.recipient);
     await restoreApplication({ mounts: [clone], work: join(f.root, "restore"), ...f }, f.identity);
     const attrs = (path: string) =>

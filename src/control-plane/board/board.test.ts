@@ -1,6 +1,12 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
+import {
+  runnerTokenOf,
+  startTestControlPlane,
+  type TestClient,
+  type TestControlPlane,
+} from "../../../test/support/control-plane.js";
+import { heartbeatWith, hostHealth } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import {
   API_ROUTES,
@@ -8,16 +14,25 @@ import {
   type AssignableView,
   type BoardCardView,
   type BoardView,
+  type EnrolledHostView,
   type TaskDetailView,
 } from "../../shared/api.js";
 import {
   AGENT_AUTOHEAL,
   BOARD_DONE_WINDOW_MILLISECONDS,
+  HOST_HEALTH_STALE_AFTER_MILLISECONDS,
+  HOST_SILENT_AFTER_MILLISECONDS,
   TASK_SNOOZE,
   TASK_SNOOZE_MILLISECONDS,
   type IncidentStatus,
 } from "../../shared/constants.js";
-import type { IncidentSubmission } from "../../shared/protocol.js";
+import {
+  RUNNER_ROUTES,
+  type HostHealth,
+  type IncidentSubmission,
+  type PackageFacts,
+  type WorkResponse,
+} from "../../shared/protocol.js";
 import { hosts, incidents } from "../database/schema.js";
 
 const submission = (containerName: string): IncidentSubmission => ({
@@ -162,6 +177,89 @@ describe("the board", () => {
       payload: { status: "done" },
     });
     expect((await columns()).done).toEqual(["Tidy the cables", "paperless"]);
+  });
+
+  describe("a reminder to reboot", () => {
+    const FIRST_BOOT = "0b6c1d2e-5f00-4c4b-9a6e-2d8e7f3a1b90";
+    const NEXT_BOOT = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a";
+    const REMINDER = "Linden needs a reboot";
+    const PACKAGES: PackageFacts = {
+      setting: "check",
+      unsupported: null,
+      unattendedUpgrades: false,
+      rebootPackages: [],
+      kernelWaiting: null,
+      timeZone: "UTC",
+      recentChanges: [],
+    };
+    let token: string;
+    let hostId: string;
+
+    beforeEach(async () => {
+      const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Linden" })).json<EnrolledHostView>();
+      token = runnerTokenOf(enrolled);
+      hostId = enrolled.host.id;
+      await says({ bootId: FIRST_BOOT, rebootRequired: true });
+      await controlPlane.services.detectorService.run();
+    });
+
+    const runner = (method: "GET" | "POST", url: string, payload?: object) =>
+      controlPlane.runnerApp.inject({ method, url, payload, headers: { authorization: `Bearer ${token}` } });
+    const beat = async (host: HostHealth | null) =>
+      expect((await runner("POST", RUNNER_ROUTES.heartbeat, heartbeatWith({ containers: [], host }))).statusCode).toBe(
+        200,
+      );
+    const says = (health: Partial<HostHealth>) => beat(hostHealth({ packages: PACKAGES, ...health }));
+    const back = { bootId: NEXT_BOOT, uptimeSeconds: 20 };
+    const awaiting = async () => {
+      const { needsYou, noticed } = await board();
+      return [...needsYou, ...noticed].flatMap((card) =>
+        card.kind === "task" && card.task.awaitingHost === true ? [card.task.title] : [],
+      );
+    };
+
+    it("needs its person while its host says so, and waits for the host from the moment it goes down", async () => {
+      expect(await columns()).toMatchObject({ needsYou: [REMINDER], noticed: [] });
+      expect(await awaiting()).toEqual([]);
+
+      await admin.post(apiPath(API_ROUTES.hostActions, { hostId }), { action: "reboot" });
+      const [job] = (await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+      const answer = { succeeded: true, outcome: "Rebooting the host now.", output: null };
+      await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: job!.id }), answer);
+      // Its runner has answered, the host is still up, and its marker is still there.
+      controlPlane.clock.now += 5_000;
+      await says({ bootId: FIRST_BOOT, rebootRequired: true });
+      expect(await columns()).toMatchObject({ needsYou: [], noticed: [REMINDER] });
+      expect(await awaiting()).toEqual([REMINDER]);
+
+      controlPlane.clock.now += HOST_SILENT_AFTER_MILLISECONDS + 1;
+      expect(await columns()).toMatchObject({ needsYou: [], noticed: [REMINDER] });
+
+      // Back and clean: nothing is asked of anyone, before the detectors close it as after.
+      await says(back);
+      expect(await columns()).toMatchObject({ needsYou: [], noticed: [REMINDER], done: [] });
+      await controlPlane.services.detectorService.run();
+      expect(await columns()).toMatchObject({ needsYou: [], noticed: [], done: [REMINDER] });
+
+      controlPlane.clock.now += 60_000;
+      await says({ ...back, rebootRequired: true });
+      await controlPlane.services.detectorService.run();
+      expect(await columns()).toMatchObject({ needsYou: [REMINDER], noticed: [] });
+    });
+
+    it("waits for the host while its last reading is old, whoever has it and however much it presses", async () => {
+      const [card] = (await board()).needsYou;
+      const taskId = card!.kind === "task" ? card!.task.id : "";
+      const url = apiPath(API_ROUTES.task, { taskId });
+      await admin.request({ method: "PATCH", url, payload: { status: "in_progress", priority: "urgent" } });
+      expect((await columns()).needsYou).toEqual([REMINDER]);
+
+      controlPlane.clock.now += HOST_HEALTH_STALE_AFTER_MILLISECONDS + 1;
+      await beat(null);
+
+      expect(await columns()).toMatchObject({ needsYou: [], noticed: [REMINDER] });
+      expect(await awaiting()).toEqual([REMINDER]);
+    });
   });
 
   it("puts off a task its person snoozes for a day: noticed until then, then theirs again", async () => {

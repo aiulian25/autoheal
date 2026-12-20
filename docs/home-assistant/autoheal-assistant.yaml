@@ -2,9 +2,9 @@ blueprint:
   name: Autoheal asks before updating
   description: >-
     Says or shows what Autoheal sends, and asks its questions on a voice satellite or a phone: a container's update or
-    newer version, a host's updates or its restart, goes ahead only when someone says yes, or names it ("update npm").
-    Each answer goes into a Text helper that Autoheal reads, so Home Assistant never has to reach Autoheal. What it sends
-    and what it reads back:
+    newer version, a host's updates or its restart, goes ahead only when someone says "yes update" ("yes restart" for a
+    restart), or names it ("update npm"). A bare "yes" is no answer. Each answer goes into a Text helper that Autoheal
+    reads, so Home Assistant never has to reach Autoheal. What it sends and what it reads back:
     https://github.com/aiulian25/autoheal/blob/main/docs/home-assistant/README.md
   domain: automation
   source_url: https://github.com/aiulian25/autoheal/blob/main/docs/home-assistant/autoheal-assistant.yaml
@@ -57,8 +57,18 @@ blueprint:
         boolean: {}
     yes_words:
       name: Words for yes
-      default:
-        ["yes", "yes please", "go ahead", "do it", "update", "update it", "update {name}", "install them", "restart it"]
+      description: >-
+        What answers yes to a question asked aloud, the card's test question included: "yes update", and not a bare
+        "yes". A restart has words of its own, below.
+      default: ["yes update"]
+      selector:
+        text:
+          multiple: true
+    restart_words:
+      name: Words for yes to a restart
+      description: >-
+        What answers yes to a host's restart asked aloud: "yes restart", and not a bare "yes".
+      default: ["yes restart"]
       selector:
         text:
           multiple: true
@@ -82,14 +92,21 @@ blueprint:
       default: Update
       selector:
         text: {}
+    restart_button:
+      name: Phone button for yes to a restart
+      default: Restart
+      selector:
+        text: {}
     no_button:
       name: Phone button for no
       default: Not now
       selector:
         text: {}
     thanks:
-      name: Said after an answer
-      description: Said on the satellite while Autoheal acts on the answer. Leave empty to say nothing.
+      name: Said after a yes
+      description: >-
+        Said on the satellite while Autoheal acts on a yes. Leave empty to say nothing. A no is answered by Autoheal
+        itself: "Understood, I'll leave it for now."
       default: One moment.
       selector:
         text: {}
@@ -115,6 +132,9 @@ variables:
   phone: !input phone
   thanks: !input thanks
   only_when_home: !input only_when_home
+  # For the template that names a question's yes button, which cannot read an input itself.
+  yes_button: !input yes_button
+  restart_button: !input restart_button
 
 actions:
   # A phone's button, pressed whenever: the answer, with the code of the question it came with.
@@ -205,14 +225,23 @@ actions:
               answers:
                 - id: "yes"
                   sentences: !input yes_words
+                - id: "yes_restart"
+                  sentences: !input restart_words
                 - id: "no"
                   sentences: !input no_words
             response_variable: answer
             # Nobody answering raises an error: the run goes on, and the phone gets the buttons.
             continue_on_error: true
+          # A restart takes its own words for yes, and any other question the words for yes: the other words are no
+          # answer to it.
+          - variables:
+              said: >-
+                {%- set wanted = 'yes_restart' if trigger.json.kind == 'reboot' else 'yes' -%}
+                {%- set heard = answer.id if answer is defined else none -%}
+                {%- if heard == wanted -%}yes{%- elif heard == 'no' -%}no{%- endif -%}
           - if:
               - condition: template
-                value_template: "{{ answer is defined and answer.id in ['yes', 'no'] }}"
+                value_template: "{{ said in ['yes', 'no'] }}"
             then:
               - action: input_text.set_value
                 target:
@@ -221,11 +250,11 @@ actions:
                   # The room as Autoheal reads it: letters, digits, spaces and . ' - only, 30 at most.
                   value: >-
                     {%- set room = ((area_name(satellite) or '') | regex_replace("[^\w .'-]|_", ""))[:30] | trim -%}
-                    autoheal {{ answer.id }} {{ trigger.json.code }} {{ now().timestamp() | int }}
+                    autoheal {{ said }} {{ trigger.json.code }} {{ now().timestamp() | int }}
                     voice{{ ' ' ~ room if room else '' }}
               - if:
                   - condition: template
-                    value_template: "{{ thanks != '' }}"
+                    value_template: "{{ thanks != '' and said == 'yes' }}"
                 then:
                   - action: assist_satellite.announce
                     target:
@@ -258,7 +287,7 @@ actions:
                 tag: "autoheal-{{ trigger.json.id }}"
                 actions:
                   - action: "AUTOHEAL_YES_{{ trigger.json.code }}"
-                    title: !input yes_button
+                    title: "{{ restart_button if trigger.json.kind == 'reboot' else yes_button }}"
                   - action: "AUTOHEAL_NO_{{ trigger.json.code }}"
                     title: !input no_button
       - stop: Said aloud

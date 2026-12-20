@@ -10,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,10 @@ const image = process.argv[2];
 if (!image) throw new Error("Usage: node test/checkpoint/run-metadata.mjs <isolated-test-image>");
 const root = mkdtempSync(join(tmpdir(), "autoheal-image-checkpoint-"));
 const at = (...parts) => join(root, ...parts);
+// The hard-linked pair was last read long ago, as an application's data usually was. An rsync that reads a file for its
+// checksum without O_NOATIME (3.4.1 does so) moves the access time both names share when the check after a restore
+// reads the first: the second must not then count as different.
+const READ_LONG_AGO = new Date(Date.UTC(2026, 9, 24, 3, 12));
 const py = (code, ...args) => execFileSync("python3", ["-c", code, ...args], { encoding: "utf8" }).trim();
 const attrs = (path) =>
   JSON.parse(
@@ -68,6 +73,7 @@ try {
   mkdirSync(at("kept", "1"));
   writeFileSync(at("live", "0", "one"), "original");
   linkSync(at("live", "0", "one"), at("live", "0", "two"));
+  utimesSync(at("live", "0", "one"), READ_LONG_AGO, READ_LONG_AGO);
   writeFileSync(at("live", "0", "separate"), "original");
   writeFileSync(at("live", "0", "owned"), "owned-original");
   writeFileSync(at("live", "1"), "single-original");

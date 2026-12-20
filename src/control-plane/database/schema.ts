@@ -23,6 +23,8 @@ import {
   RESTART_CHOICES,
   ROLES,
   RUNBOOK_SCOPES,
+  SIGN_IN_STEP,
+  SIGN_IN_STEPS,
   AGENTS,
   TASK_PRIORITIES,
   TASK_RESOURCES,
@@ -122,6 +124,7 @@ export const loginAttempts = sqliteTable("login_attempts", {
   username: text("username").notNull(),
   ip: text("ip").notNull(),
   succeeded: integer("succeeded", { mode: "boolean" }).notNull(),
+  step: text("step", { enum: SIGN_IN_STEPS }).notNull().default(SIGN_IN_STEP.password),
   createdAt: integer("created_at").notNull(),
 });
 

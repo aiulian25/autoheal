@@ -16,7 +16,6 @@ import {
   CONTAINER_RUNTIME_PACKAGES,
   CORE_SYSTEM_PACKAGES,
   DATA_PACKAGE_PREFIXES,
-  FALLBACK_TIME_ZONE,
   HOST_PACKAGE_ACTIONS,
   HOST_PACKAGE_FIRST_CHECK_RETRY_MILLISECONDS,
   HOST_PACKAGE_QUIET_MILLISECONDS,
@@ -37,6 +36,7 @@ import {
   MINUTES_PER_DAY,
   MINUTES_PER_HOUR,
   PACKAGES_UNSUPPORTED,
+  POWER,
   ROOT_FILESYSTEM,
   SETTING_KEYS,
   TARGET_HOST,
@@ -46,7 +46,7 @@ import {
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import { packageCheckSchema, type JobResult, type PackageCheck } from "../../shared/protocol.js";
-import { wallClock } from "../../shared/time-zones.js";
+import { knownTimeZone, wallClock } from "../../shared/time-zones.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { hostPackageChecks, jobs } from "../database/schema.js";
@@ -61,6 +61,7 @@ import type { TaskAuthor, TasksService } from "../tasks/tasks-service.js";
 import { lifecycleOf } from "./lifecycle.js";
 import type { PackageKinds } from "./package-kinds.js";
 import { planFor, type PackagePlan } from "./package-rules.js";
+import { bootedAt, rebootNeedOf } from "./reboot-need.js";
 
 export interface HostPackagesDependencies {
   databaseHandle: DatabaseHandle;
@@ -70,6 +71,8 @@ export interface HostPackagesDependencies {
   inventory: Pick<InventoryService, "hosts" | "containers">;
   settings: SettingsStore;
   kinds: Pick<PackageKinds, "known" | "learn">;
+  // When the host was last heard from, by its reports and its live stats together.
+  lastSeenOf: (hostId: string) => number | null;
   clock?: () => number;
 }
 
@@ -118,10 +121,6 @@ const worthAsking = (name: string) =>
   ![...DATA_PACKAGE_PREFIXES, ...KERNEL_PACKAGE_PREFIXES].some((prefix) => name.startsWith(prefix));
 
 type LatestCheck = { checkedAt: number; check: PackageCheck };
-
-// When the host last booted, by its own uptime at its last report.
-const bootedAt = (host: HostView) =>
-  (host.lastHeartbeatAt ?? 0) - (host.health?.uptimeSeconds ?? 0) * MILLISECONDS_PER_SECOND;
 
 /**
  * A host's own packages: what its files and its checks say, who takes care of each package, and the
@@ -229,6 +228,22 @@ export class HostPackagesService {
     return latest === null ? null : this.planOf(host, latest, this.settings());
   }
 
+  /** Whether the host needs a reboot now; null until its next usable reading says. */
+  rebootNeeded(host: HostView): boolean | null {
+    const { asked, confirmed } = rebootNeedOf(host, this.plan(host));
+    return confirmed ? asked : null;
+  }
+
+  /**
+   * Whether the reboot a reminder asks for would be taken now: the host says it needs one, and is there to do it. One
+   * not heard from a moment ago may be down already, whoever rebooted it: the job would wait, and take it down again.
+   */
+  takesNeededReboot(host: HostView): boolean {
+    const seenAt = this.dependencies.lastSeenOf(host.id);
+    const isThere = seenAt !== null && this.clock() - seenAt < POWER.silentAfterMilliseconds;
+    return isThere && this.rebootNeeded(host) === true;
+  }
+
   private packageJobs(hostId: string): JobView[] {
     const condition = and(eq(jobs.hostId, hostId), inArray(jobs.action, HOST_PACKAGE_ACTIONS));
     return jobViews(this.dependencies.databaseHandle, condition, HOST_PACKAGE_RECENT_JOBS);
@@ -250,10 +265,12 @@ export class HostPackagesService {
     const plan = latest === null ? null : this.planOf(host, latest, window);
     const recent = this.packageJobs(hostId);
     const facts = host.health?.packages ?? null;
+    const reboot = rebootNeedOf(host, plan);
     return {
       hostId,
       facts,
-      rebootRequired: host.health?.rebootRequired === true || plan?.rebootRequired === true,
+      rebootRequired: reboot.asked,
+      rebootUnconfirmed: !reboot.confirmed,
       lifecycle: lifecycleOf(facts, this.clock()),
       checkedAt: latest?.checkedAt ?? null,
       refreshed: latest?.check.refreshed ?? null,
@@ -284,6 +301,18 @@ export class HostPackagesService {
     this.requireJob(hostId, action, packages, author.kind === "user");
     const named = action === JOB_ACTION.upgradePackages ? packages : [];
     return this.dependencies.jobs.request(author, hostId, "", action, taskId, { packages: named });
+  }
+
+  /**
+   * The reboot a reminder asks for, by its button or a yes to its question: refused unless the host needs it now, so
+   * one left on a page or answered late reboots nothing. A person's own reboot goes by `request`.
+   */
+  requestNeededReboot(author: TaskAuthor, hostId: string, taskId: string | null = null): JobView {
+    this.requireRestart(hostId);
+    if (!this.takesNeededReboot(this.hostView(hostId))) {
+      throw new DomainError(API_ERRORS.rebootNotConfirmed);
+    }
+    return this.request(author, hostId, JOB_ACTION.reboot, [], taskId);
   }
 
   /** What `request` checks before Autoheal or Ollama upgrades these packages, without asking for it. */
@@ -410,7 +439,7 @@ export class HostPackagesService {
 
   private nightly(host: HostView, settings: HostUpdateSettingsView) {
     const now = this.clock();
-    const timeZone = host.health?.packages?.timeZone ?? FALLBACK_TIME_ZONE;
+    const timeZone = knownTimeZone(host.health?.packages?.timeZone);
     if (!this.checkable(host) || !insideWindow(settings, timeZone, now)) {
       return;
     }

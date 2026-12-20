@@ -194,6 +194,7 @@ function renderFleet() {
 
 describe("the fleet page", () => {
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
   });
 
@@ -206,6 +207,9 @@ describe("the fleet page", () => {
   });
 
   it("shows each enrolled host's dials and what waits there, and leaves a revoked host out", async () => {
+    // The card says to the second how long ago its host reported. The clock stands still meanwhile: on a busy machine
+    // the page took over half a second to draw, and the card then rightly said one second.
+    vi.useFakeTimers({ toFake: ["Date"] });
     serve({
       [API_ROUTES.hosts]: [host(), host({ id: "h2", label: "new-host-13601d", state: "revoked" })],
       [API_ROUTES.containers]: [

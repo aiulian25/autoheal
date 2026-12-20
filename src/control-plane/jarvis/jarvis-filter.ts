@@ -109,10 +109,12 @@ export function memberOf(key: string) {
 const keyOf = ({ taskId, ask }: JarvisCandidate) => (ask === undefined ? null : memberKey(taskId, ask.brings));
 
 /**
- * What a yes would bring while its host has not checked again since its runner started: it is neither asked nor told
- * until known, and a question open about it stands. No image digest, tag, boot or updates key is ever empty.
+ * What a yes would bring while its host has not checked again since its runner started, or has not said lately whether
+ * it still needs its restart: it is neither asked nor told until known, and a question open about it stands. No image
+ * digest, tag, boot or updates key is ever empty.
  */
 export const NOT_KNOWN_YET = "";
+export const isKnown = ({ ask }: Pick<JarvisCandidate, "ask">) => ask?.brings !== NOT_KNOWN_YET;
 
 // Asked first: a container's update, and a host's updates or its restart; a newer version last. Each kind longest
 // waiting first.
@@ -267,7 +269,9 @@ export function planJarvis(
     const key = keyOf(candidate);
     return key !== null && askedBefore.has(key);
   };
-  const open = candidates.filter((candidate) => isSettled(candidate, now) && !isAskedBefore(candidate));
+  const open = candidates.filter(
+    (candidate) => isSettled(candidate, now) && isKnown(candidate) && !isAskedBefore(candidate),
+  );
   const statements = freshStatements(
     open.filter(({ ask, detectorKey }) => ask?.askable !== true && !ONLY_ASKED.has(kindOf(detectorKey)!)),
     said,

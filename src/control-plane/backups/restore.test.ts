@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +24,13 @@ import {
   type RestoreResultView,
 } from "../../shared/api.js";
 import { APPLICATION_BACKUP_FAILURE } from "../../shared/application-backups.js";
-import { RESTORE_UPLOAD_LIMIT_BYTES, SET_ASIDE_KEPT_MILLISECONDS } from "../../shared/constants.js";
+import {
+  RESTORE_JOURNAL_FILE,
+  RESTORE_PHASE,
+  RESTORE_UPLOAD_LIMIT_BYTES,
+  ROLLBACK_SUFFIX,
+  SET_ASIDE_KEPT_MILLISECONDS,
+} from "../../shared/constants.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { AuditLog } from "../audit/audit-log.js";
 import { DatabaseHandle } from "../database/connection.js";
@@ -33,7 +39,8 @@ import { RetentionSweep } from "../database/retention-sweep.js";
 import { hosts, incidents, jobs, users, workItems } from "../database/schema.js";
 import { SecretBox } from "../database/secret-box.js";
 import { encryptBackup } from "./backup-crypto.js";
-import { restoreOffline } from "./restore-service.js";
+import { RestoreJournal } from "./restore-journal.js";
+import { clearRestoreLeftover, forgetSetAsideDatabases, restoreOffline } from "./restore-service.js";
 
 const databaseFile = () => join(mkdtempSync(join(tmpdir(), "autoheal-restore-")), "autoheal.sqlite");
 const SEED = "JBSWY3DPEHPK3PXP";
@@ -621,6 +628,9 @@ describe("restore", () => {
     const databasePath = controlPlane.services.databaseHandle.path;
     await controlPlane.app.close();
     controlPlane.services.databaseHandle.close();
+    // What an online restore that was cut short left: nothing here has taken its place yet.
+    const recordPath = join(dirname(databasePath), RESTORE_JOURNAL_FILE);
+    writeFileSync(recordPath, "the record of a restore that was cut short");
 
     const attempt = restoreOffline(
       () => new DatabaseHandle(databasePath),
@@ -631,6 +641,7 @@ describe("restore", () => {
     );
     await expect(attempt).rejects.toThrow();
     expect(readdirSync(dirname(databasePath)).filter((name) => name.includes("before-restore"))).toEqual([]);
+    expect(existsSync(recordPath)).toBe(true);
     const intact = new DatabaseHandle(databasePath);
     expect(
       intact.database
@@ -708,4 +719,69 @@ describe("restore", () => {
     expect(stdout.join("")).toContain("command_line");
     controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
   });
+
+  it.each([
+    { left: "a record of its swap", record: { phase: RESTORE_PHASE.settling } },
+    { left: "a record nobody can read", record: null },
+  ])(
+    "restores from the command line after an online one cut short, which left $left, so it starts",
+    async ({ record }) => {
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      const backupPath = join(controlPlane.services.backupService.backupsDirectory, backup.fileName);
+      await admin.post(API_ROUTES.hosts, { label: "After-backup" });
+      const databasePath = controlPlane.services.databaseHandle.path;
+      await controlPlane.app.close();
+      controlPlane.services.databaseHandle.close();
+      const folder = dirname(databasePath);
+      const copyPath = `${databasePath}${ROLLBACK_SUFFIX}`;
+      const copied = "the database from before the one cut short";
+      writeFileSync(copyPath, copied);
+      const details = { version: 1, restoreId: randomUUID(), databasePath, snapshotPath: "", rollbackPath: copyPath };
+      writeFileSync(
+        join(folder, RESTORE_JOURNAL_FILE),
+        record === null ? "not valid JSON" : JSON.stringify({ ...details, ...record, safetyBackup: backup.fileName }),
+      );
+      expect(() => clearRestoreLeftover(folder, databasePath)).toThrow();
+
+      const discard = RestoreJournal.prototype.discard;
+      let restored: DatabaseHandle | undefined;
+      let openAsTheRecordWent: boolean | undefined;
+      vi.spyOn(RestoreJournal.prototype, "discard").mockImplementation(function (this: RestoreJournal) {
+        openAsTheRecordWent = restored!.isOpen;
+        discard.call(this);
+      });
+      const printed = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+      const now = Date.now();
+      const result = await restoreOffline(
+        () => (restored = new DatabaseHandle(databasePath)),
+        (handle) => new AuditLog(handle, () => undefined),
+        { databasePath, temporaryDirectory: join(folder, "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
+        backupPath,
+        now,
+      );
+
+      const said = printed.mock.calls.flat().join("\n");
+      vi.restoreAllMocks();
+      expect(() => clearRestoreLeftover(folder, databasePath)).not.toThrow();
+      // SQLite puts the last of it on the disk as it closes: a power cut before that must still find the record.
+      expect(openAsTheRecordWent).toBe(false);
+      expect(existsSync(join(folder, RESTORE_JOURNAL_FILE))).toBe(false);
+      // Both databases from before are kept, neither in the other's place: the one replaced now, and that one's copy.
+      const keptCopies = readdirSync(folder)
+        .filter((name) => name.startsWith(`${basename(copyPath)}-`))
+        .map((name) => join(folder, name))
+        .filter((path) => path !== result.previousKeptAt);
+      expect(keptCopies.map((path) => readFileSync(path, "utf8"))).toEqual([copied]);
+      expect(said).toContain(keptCopies[0]);
+      expect(existsSync(copyPath)).toBe(false);
+      const replaced = new Database(result.previousKeptAt, { readonly: true });
+      expect(replaced.prepare("SELECT label FROM hosts").all()).toEqual([{ label: "After-backup" }]);
+      replaced.close();
+      // And both go when their days are over.
+      expect(forgetSetAsideDatabases(databasePath, now)).toBe(0);
+      expect(forgetSetAsideDatabases(databasePath, now + SET_ASIDE_KEPT_MILLISECONDS)).toBe(2);
+      controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+    },
+  );
 });

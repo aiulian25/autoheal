@@ -132,7 +132,7 @@ describe("persistent runner safety state", () => {
       expect(f.volumes.size).toBe(1);
     },
   );
-  describe("a record a later version wrote, read by this one after a roll-back", () => {
+  describe("a record another version wrote, read by this one after an update or a roll-back", () => {
     const LABELS = { state: "autoheal.guard.state", record: "autoheal.guard.record" } as const;
     const rewrite = (f: ReturnType<typeof guardStateFixture>, change: (record: Record<string, unknown>) => void) => {
       const [volume] = [...f.volumes.values()];
@@ -154,6 +154,20 @@ describe("persistent runner safety state", () => {
       const restored = await f.reload();
 
       expect(restored.claim("stopped")).toBe(false);
+    });
+
+    it("reads one from before an admin's resets were saved with the rest", async () => {
+      const f = await initialized();
+      expect(f.guard.takeRestart("app")).toBe(true);
+      await f.guard.persisted();
+      rewrite(f, (record) => {
+        for (const entry of record.entries as Record<string, unknown>[]) delete entry.reset;
+      });
+      f.restart();
+
+      const restored = await f.reload();
+
+      expect(restored.restartsUsed()).toEqual({ app: 1 });
     });
 
     it("keeps the newest of more restarts than this version counts, so a spent budget stays spent", async () => {

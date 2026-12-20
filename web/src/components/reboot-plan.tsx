@@ -78,14 +78,19 @@ function ActivePlan({ plan }: { plan: RebootPlanView }) {
   );
 }
 
+// The host's own word on whether it needs one: none yet is not a no.
+function rebootWord(rebootRequired: boolean | null): string {
+  if (rebootRequired === null) return text.rebootUnknown;
+  return rebootRequired ? text.needsReboot : text.noReboot;
+}
+
 function PreviewOf({ preview }: { preview: RebootPlanPreview }) {
   return (
     <div className="stack small">
       <ol>
         {preview.hosts.map((host) => (
           <li key={host.hostId}>
-            <strong>{host.label}</strong>: {host.problem ?? text.healthy} ·{" "}
-            {host.rebootRequired === true ? text.needsReboot : text.noReboot}
+            <strong>{host.label}</strong>: {host.problem ?? text.healthy} · {rebootWord(host.rebootRequired)}
             {host.openJobs > 0 && ` · ${text.openJobs(host.openJobs)}`}
           </li>
         ))}

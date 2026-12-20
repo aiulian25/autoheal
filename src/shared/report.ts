@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   COMPOSE_PROJECT_PATTERN,
+  ERROR_TEXT_LIMIT,
   HEALTH_OUTPUT_ENTRIES,
   LOG_CHARACTER_LIMIT,
   LOG_FENCE_END,
@@ -24,6 +25,8 @@ export const incidentReportSchema = z.object({
   knownContainers: z.array(containerName).max(REPORT_LIMITS.containers),
   protectedContainers: z.array(containerName).max(REPORT_LIMITS.containers),
   logs: z.string().max(LOG_CHARACTER_LIMIT),
+  // Why Docker could not give the logs, which are empty then. Absent when it could, and from runners from before it.
+  logsProblem: z.string().max(ERROR_TEXT_LIMIT).optional(),
   // Its compose project (null outside one) and the other containers in it. Absent from runners from before them.
   composeProject: z.string().max(REPORT_LIMITS.nameCharacters).regex(COMPOSE_PROJECT_PATTERN).nullable().optional(),
   projectContainers: z.array(containerName).max(REPORT_LIMITS.containers).optional(),
@@ -76,6 +79,9 @@ function neighbourLines(neighbours: NonNullable<IncidentReport["neighbours"]>): 
   ];
 }
 
+const logLines = ({ logs, logsProblem }: IncidentReport) =>
+  logsProblem === undefined ? [REPORT_TEXT.logsHeading, fencedLogs(logs)] : [REPORT_TEXT.logsUnread];
+
 /** The report as the model reads it, with what the control plane adds (`sections`) before the logs. */
 export function renderReport(report: IncidentReport, sections: readonly string[] = []): string {
   return [
@@ -87,9 +93,6 @@ export function renderReport(report: IncidentReport, sections: readonly string[]
     REPORT_TEXT.restartable(restartableContainers(report), report.composeProject),
     ...neighbourLines(report.neighbours ?? []),
     ...sections,
-    REPORT_TEXT.logsHeading,
-    LOG_FENCE_START,
-    neutraliseFences(report.logs),
-    LOG_FENCE_END,
+    ...logLines(report),
   ].join("\n");
 }

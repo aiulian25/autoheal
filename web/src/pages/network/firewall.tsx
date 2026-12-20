@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_ROUTES } from "../../../../src/shared/api.js";
-import { CHECK_RESULT, type NetworkFirewallView } from "../../../../src/shared/network.js";
+import { CHECK_RESULT, NETWORK_LIMITS, type NetworkFirewallView } from "../../../../src/shared/network.js";
 import { api } from "../../api-client.js";
 import { ErrorNotice, Loading, TimeAgo } from "../../components/common.js";
 import { TEXT } from "../../constants.js";
@@ -89,6 +89,11 @@ export function Firewall() {
               {text.firewall.crossing(port, lines, blocked)}
             </p>
           ))}
+          {data.linesNotByFlow7Days > 0 && (
+            <p className="small muted">
+              {text.firewall.linesNotByFlow(data.linesNotByFlow7Days, NETWORK_LIMITS.flowsAnHour)}
+            </p>
+          )}
         </section>
       </div>
     </div>

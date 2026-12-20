@@ -1,3 +1,4 @@
+import { isIPv4, isIPv6 } from "node:net";
 import {
   INTERNET_STATE,
   NETWORK_LIMITS,
@@ -68,10 +69,18 @@ export interface LoggedFlow {
   blocked: boolean;
 }
 
+// What a line gives under a name, if that can be read as an address. What a line names is kept, and a line is whatever
+// its sender wrote: a run of an address's characters as long as the line itself is no address.
+const addressNamed = (name: string, line: string) => {
+  const written = FIELD(name).exec(line)?.[1];
+  const isAddress = written !== undefined && (isIPv4(written) || isIPv6(written));
+  return isAddress ? written : undefined;
+};
+
 /** One line of the router's log: its iptables form or CEF. Null for what names no addresses. */
 export function flowInLine(line: string): LoggedFlow | null {
-  const source = FIELD("SRC").exec(line)?.[1] ?? FIELD("src").exec(line)?.[1];
-  const destination = FIELD("DST").exec(line)?.[1] ?? FIELD("dst").exec(line)?.[1];
+  const source = addressNamed("SRC", line) ?? addressNamed("src", line);
+  const destination = addressNamed("DST", line) ?? addressNamed("dst", line);
   if (source === undefined || destination === undefined) return null;
   return {
     source,

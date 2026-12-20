@@ -320,7 +320,7 @@ export async function createRuntime(
   const controlPlane =
     config.controlPlane === null
       ? null
-      : new ControlPlaneClient(config.controlPlane, reload, runnerCapabilities(config));
+      : new ControlPlaneClient(config.controlPlane, reload, runnerCapabilities(config), config.givenAuthorities);
   // Recovery identity survives configuration changes, including switching this runner to standalone mode.
   const unavailable = () =>
     Promise.reject(new Error("Application backup reporting requires its enrolled control plane."));
@@ -855,6 +855,8 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
     touchAlive(runtime);
   }
   if (runtime.controlPlane === null) {
+    // With a report to send, asking the guard for its counters does this. Left out, one failed save ends healing for good.
+    runtime.guard.retryFailedSave();
     return;
   }
   const scope = containersOnly ? REPORT_SCOPE.containers : REPORT_SCOPE.full;
@@ -926,8 +928,11 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
       runtime.serviceProbes.reports = runtime.serviceProbes.reports.filter((report) => !probeResults.includes(report));
       startProbes(runtime, answer.probes ?? []);
     }
+    const control = answer?.control;
+    // What the clock that stamps the resets read as it answered: every control plane that sends them says so too.
+    const answeredAt = control?.maintenance?.observedAt;
     // A reset it had not heard of: the dashboard learns at once, from the report that follows this one.
-    if (runtime.guard.resetRestarts(answer?.control?.restartsResetAt, Date.now())) {
+    if (answeredAt !== undefined && runtime.guard.resetRestarts(control?.restartsResetAt, answeredAt)) {
       runtime.pendingReport = widestOf(runtime.pendingReport, REPORT_SCOPE.containers);
     }
     if (!runtime.reachingControlPlane) {

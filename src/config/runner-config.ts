@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -18,6 +19,7 @@ import {
   ENV_CONTROL_PLANE_URL,
   ENV_DOCKER_SOCKET_PATH,
   ENV_DRY_RUN,
+  ENV_EXTRA_AUTHORITIES,
   ENV_GOTIFY_TOKEN,
   ENV_GOTIFY_URL,
   ENV_HOST_DBUS_DIRECTORY,
@@ -46,6 +48,7 @@ import {
   JOIN_DIRECTORY,
   JOIN_FILE_NAME,
   MINIMUM_OLLAMA_CONTEXT_TOKENS,
+  PEM_CERTIFICATES,
   HOST_PACKAGES,
   CONTAINER_ACCESS,
   CONTAINER_ACCESS_SETTINGS,
@@ -88,6 +91,9 @@ export interface RunnerConfig {
   enrolment: EnrolmentDetails | null;
   // Where the join code came from, when it was the join volume: read again if the control plane's key changes.
   joinFile: string | null;
+  // The authorities this runner was given besides its join code, each as its certificate: one for its control plane
+  // under any of them is taken as the key the code names is. None unless its environment names a file of them.
+  givenAuthorities: readonly string[];
   // Null to use the dashboard's address, which the control plane sends.
   publicBaseUrl: string | null;
   // Null to use the control plane's Ollama, which it sends; required for a runner on its own.
@@ -135,6 +141,7 @@ const runnerEnvironmentSchema = z
     [ENV_HOST_LABEL]: optionalText().pipe(z.string().regex(HOST_LABEL_PATTERN, CONFIG_MESSAGES.hostLabel).optional()),
     [ENV_SELF_CONTAINER_NAME]: optionalText().transform((name) => name ?? DEFAULT_SELF_CONTAINER_NAME),
     [ENV_JOIN_CODE]: joinCode(),
+    [ENV_EXTRA_AUTHORITIES]: optionalText(),
     [ENV_CONTROL_PLANE_URL]: optionalHttpsUrl(),
     [ENV_RUNNER_TOKEN]: optionalText().pipe(
       z.string().regex(RUNNER_TOKEN_PATTERN, CONFIG_MESSAGES.runnerToken).optional(),
@@ -182,6 +189,31 @@ const runnerEnvironmentSchema = z
 /** The join code the control plane left for this machine's runner in the shared volume, if any. */
 export function joinCodeInFile(path: string): JoinDetails | null {
   return existsSync(path) ? decodeJoinCode(readFileSync(path, "utf8").trim()) : null;
+}
+
+const isCertificate = (pem: string): boolean => {
+  try {
+    new X509Certificate(pem);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The authorities a runner was given besides its join code: each certificate in the file its environment names, the
+ * one Node reads for everything else it connects to. None where no file is named, it cannot be read, or it holds no
+ * certificate: Node says so itself as it starts.
+ */
+function givenAuthoritiesIn(file: string | undefined): string[] {
+  if (file === undefined) {
+    return [];
+  }
+  try {
+    return (readFileSync(file, "utf8").match(PEM_CERTIFICATES) ?? []).filter(isCertificate);
+  } catch {
+    return [];
+  }
 }
 
 /** The host's own name, made into a label: what a runner calls its host unless told otherwise. */
@@ -247,6 +279,7 @@ export function loadRunnerConfig(environment: NodeJS.ProcessEnv, joinFile: strin
     controlPlane,
     enrolment,
     joinFile: fromFile === null ? null : joinFile,
+    givenAuthorities: givenAuthoritiesIn(values[ENV_EXTRA_AUTHORITIES]),
     publicBaseUrl: values[ENV_PUBLIC_BASE_URL] ?? null,
     ollama,
     gotify: gotifySettings(values[ENV_GOTIFY_URL], values[ENV_GOTIFY_TOKEN]),

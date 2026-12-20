@@ -54,5 +54,16 @@ describe("what Autoheal may do on a host", () => {
     expect(await screen.findByText(/^Next run \w+day\. Images still in use are always kept\.$/)).toBeTruthy();
     expect(screen.getByLabelText(/Also clear Docker's build cache/)).toBeTruthy();
     expect(screen.getByText(/Removed 3 images \(24 MB\)\./)).toBeTruthy();
+    expect(screen.getByText("The image an update replaced is kept for 3 days, then removed at night.")).toBeTruthy();
+  });
+
+  it.each([
+    ["with the clean-up off", controlView({ imageCleanup: "off" }), alder(false), /^Unused images stay/],
+    ["while the host only watches", controlView({ imageCleanup: "weekly" }), alder(true), /^Nothing is removed/],
+  ])("promises no removal %s", async (_when, view, host, said) => {
+    serve({ [CONTROL]: view });
+    show(<HostControl host={host} />);
+    expect(await screen.findByText(said)).toBeTruthy();
+    expect(screen.queryByText(/an update replaced/)).toBeNull();
   });
 });

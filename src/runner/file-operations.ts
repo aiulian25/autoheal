@@ -7,6 +7,8 @@ import {
   FILE_FIELD_CHARACTERS,
   FILE_KIND,
   FILE_LISTING_LIMIT_BYTES,
+  FILE_LISTINGS,
+  FILE_NAME_HIDDEN_CHARACTER,
   FILE_OPERATION,
   GO_FILE_MODE,
   NEW_FILE_MODE,
@@ -14,14 +16,15 @@ import {
   RUNNER_MESSAGES,
   TAR,
   type FileKind,
+  type FileListing,
   type FileOperation,
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 import { log } from "../shared/log.js";
 import type { FileAnswer, FileEntry, FileRequest } from "../shared/protocol.js";
 import { containerAccessRefusal, type ContainerAccessSettings } from "./container-access-guard.js";
-import type { DockerClient } from "./docker-client.js";
-import { singleEntryArchive } from "./tar.js";
+import type { CommandResult, DockerClient } from "./docker-client.js";
+import { hasReadableOwner, singleEntryArchive } from "./tar.js";
 
 export interface FileOperationsDependencies {
   docker: Pick<DockerClient, "inspect" | "runCommand" | "pathStat" | "readEntry" | "putArchive">;
@@ -34,6 +37,13 @@ const LISTING_LINE =
   /^([-dlcbpsD?])([-rwxsStT]{9})\S*\s+\d+\s+(\S+)\s+(\S+)\s+(?:(\d+)|\d+,\s*\d+)\s+([A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{1,2}:\d{2}|\d{4}))\s(.*)$/u;
 const KINDS: Record<string, FileKind> = { "-": FILE_KIND.file, d: FILE_KIND.folder, l: FILE_KIND.link };
 const LINK_ARROW = " -> ";
+// A name as `ls -b` wrote it, up to the first arrow that stands bare: a space in the name itself has a backslash.
+const ESCAPED_NAME_BEFORE_ARROW = /^((?:\\.|[^\\])*?) -> /su;
+// What `ls -b` writes for a character it will not print: C's letters, up to three octal digits for any other byte,
+// and a backslash before a space or a backslash, which then stand for themselves.
+const ESCAPE = /\\(?:([0-7]{1,3})|(.))/gsu;
+const ESCAPE_LETTERS: Record<string, string> = { a: "\u0007", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/gu;
 const OWN_ENTRIES = new Set([".", ".."]);
 // A command the container does not have: "not found" (127), or found but not runnable (126).
 const MISSING_COMMAND_EXIT_CODES = new Set([126, 127]);
@@ -54,34 +64,88 @@ const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const isFolder = (mode: number) => (mode & GO_FILE_MODE.folder) !== 0;
 const isLink = (mode: number) => (mode & GO_FILE_MODE.link) !== 0;
 
-/** A folder's entries as `ls -la` printed them, itself and its parent left out; lines it could not read too. */
-export function parseListing(output: string): FileEntry[] {
+type Named = Pick<FileEntry, "name" | "kind" | "linkTarget">;
+
+function placesOf(sought: string, text: string): number[] {
+  const places: number[] = [];
+  for (let place = text.indexOf(sought); place >= 0; place = text.indexOf(sought, place + 1)) {
+    places.push(place);
+  }
+  return places;
+}
+
+/** A name as `ls -b` wrote it, read back: its escapes are bytes, and the bytes UTF-8. */
+function unescaped(written: string): string {
+  const pieces: Buffer[] = [];
+  let read = 0;
+  for (const escape of written.matchAll(ESCAPE)) {
+    const [whole, octal, letter] = escape;
+    const stoodFor =
+      octal === undefined
+        ? Buffer.from(ESCAPE_LETTERS[letter!] ?? letter!)
+        : Buffer.from([Number.parseInt(octal, TAR.octal)]);
+    pieces.push(Buffer.from(written.slice(read, escape.index)), stoodFor);
+    read = escape.index + whole.length;
+  }
+  pieces.push(Buffer.from(written.slice(read)));
+  return Buffer.concat(pieces).toString("utf8");
+}
+
+// A name or a link's target as it is shown: read back where it was escaped, and never with a character nobody prints.
+const shownText = (printed: string, listing: FileListing) =>
+  (listing.namesEscaped ? unescaped(printed) : printed).replace(CONTROL_CHARACTERS, FILE_NAME_HIDDEN_CHARACTER);
+
+// Where a link's line can be cut into its name and what it leads to. Escaped, that is the one arrow standing bare;
+// printed plainly, an arrow in a name or in a target looks the same as the link's own.
+function linkCuts(rest: string, listing: FileListing): number[] {
+  if (!listing.namesEscaped) return placesOf(LINK_ARROW, rest);
+  const name = ESCAPED_NAME_BEFORE_ARROW.exec(rest);
+  return name === null ? [] : [name[1]!.length];
+}
+
+function namedLink(rest: string, listing: FileListing): Named {
+  const cuts = linkCuts(rest, listing);
+  const [cut] = cuts;
+  if (cut === undefined) return { name: rest, kind: FILE_KIND.link, linkTarget: null };
+  // Nobody can say which name is there: it is listed whole, as nothing that opens, never under a name that may be
+  // another entry's.
+  if (cuts.length > 1) return { name: rest, kind: FILE_KIND.other, linkTarget: null };
+  return { name: rest.slice(0, cut), kind: FILE_KIND.link, linkTarget: rest.slice(cut + LINK_ARROW.length) };
+}
+
+/** A folder's entries as `ls` printed them, itself and its parent left out; lines it could not read too. */
+export function parseListing(output: string, listing: FileListing): FileEntry[] {
   return output.split("\n").flatMap((line): FileEntry[] => {
-    const match = LISTING_LINE.exec(line.trimEnd());
+    // Escaped, a name's last space has its backslash; printed plainly, it goes with the line's end, as it always did.
+    const match = LISTING_LINE.exec(listing.namesEscaped ? line : line.trimEnd());
     if (match === null) {
       return [];
     }
     const [, kindLetter, permissions, owner, group, size, modified, rest] = match as unknown as string[];
     const kind = KINDS[kindLetter!] ?? FILE_KIND.other;
-    const arrow = kind === FILE_KIND.link ? rest!.indexOf(LINK_ARROW) : -1;
-    const name = arrow < 0 ? rest! : rest!.slice(0, arrow);
+    const printed = kind === FILE_KIND.link ? namedLink(rest!, listing) : { name: rest!, kind, linkTarget: null };
+    const name = shownText(printed.name, listing);
     if (OWN_ENTRIES.has(name)) {
       return [];
     }
     return [
       {
         name: field(name),
-        kind,
+        kind: printed.kind,
         size: Number(size ?? 0),
         mode: `${kindLetter}${permissions}`,
         owner: field(owner!),
         group: field(group!),
         modified: field(modified!.replace(/\s+/gu, " ")),
-        linkTarget: arrow < 0 ? null : rest!.slice(arrow + LINK_ARROW.length),
+        linkTarget: printed.linkTarget === null ? null : shownText(printed.linkTarget, listing),
       },
     ];
   });
 }
+
+const hasNoCommand = ({ exitCode }: CommandResult) => exitCode !== null && MISSING_COMMAND_EXIT_CODES.has(exitCode);
+const listedNothing = (result: CommandResult, listing: FileListing) =>
+  result.exitCode !== 0 && parseListing(result.stdout, listing).length === 0;
 
 /**
  * A container's files, as people ask for them in the dashboard. Reading and writing go through Docker's
@@ -117,37 +181,52 @@ export class FileOperations {
   private async list(request: FileRequest): Promise<FileAnswer> {
     // A trailing slash lists what a link to a folder leads to, not the link.
     const folder = request.path === "/" ? "/" : `${request.path}/`;
-    const result = await this.dependencies.docker.runCommand(
-      request.containerName,
-      [...FILE_COMMANDS.list, folder],
-      FILE_LISTING_LIMIT_BYTES,
-    );
-    if (result.exitCode !== null && MISSING_COMMAND_EXIT_CODES.has(result.exitCode)) {
+    const { result, listing } = await this.listed(request.containerName, folder);
+    if (hasNoCommand(result)) {
       return failed(FILE_ERRORS.noList);
     }
-    const entries = parseListing(result.stdout);
-    if (result.exitCode !== 0 && entries.length === 0) {
+    if (listedNothing(result, listing)) {
       return failed(result.stderr.trim() || result.stdout.trim());
     }
-    const followed = await this.followLinks(request.containerName, folder, entries);
+    const entries = parseListing(result.stdout, listing);
+    const followed = await this.followLinks(request.containerName, folder, entries, listing);
     return answered({
       entries: followed.slice(0, FILE_ENTRIES_LIMIT),
       truncated: result.truncated || entries.length > FILE_ENTRIES_LIMIT,
     });
   }
 
+  // Asked for escaped names first; an `ls` that fails at that without listing anything is asked plainly, and what
+  // it says then is the answer, a folder that is not there too.
+  private async listed(
+    containerName: string,
+    folder: string,
+  ): Promise<{ result: CommandResult; listing: FileListing }> {
+    const { escaped, plain } = FILE_LISTINGS;
+    const result = await this.runListing(containerName, escaped.list, folder);
+    if (hasNoCommand(result) || !listedNothing(result, escaped)) {
+      return { result, listing: escaped };
+    }
+    return { result: await this.runListing(containerName, plain.list, folder), listing: plain };
+  }
+
+  private runListing(containerName: string, command: readonly string[], folder: string): Promise<CommandResult> {
+    return this.dependencies.docker.runCommand(containerName, [...command, folder], FILE_LISTING_LIMIT_BYTES);
+  }
+
   // A link is shown as what it leads to, a folder or a file, its target beside it; one that leads nowhere stays
   // a link. Asked only of a folder that has links.
-  private async followLinks(containerName: string, folder: string, entries: FileEntry[]): Promise<FileEntry[]> {
+  private async followLinks(
+    containerName: string,
+    folder: string,
+    entries: FileEntry[],
+    listing: FileListing,
+  ): Promise<FileEntry[]> {
     if (!entries.some((entry) => entry.kind === FILE_KIND.link)) {
       return entries;
     }
-    const result = await this.dependencies.docker.runCommand(
-      containerName,
-      [...FILE_COMMANDS.listFollowingLinks, folder],
-      FILE_LISTING_LIMIT_BYTES,
-    );
-    const kinds = new Map(parseListing(result.stdout).map((entry) => [entry.name, entry.kind]));
+    const result = await this.runListing(containerName, listing.listFollowingLinks, folder);
+    const kinds = new Map(parseListing(result.stdout, listing).map((entry) => [entry.name, entry.kind]));
     return entries.map((entry) =>
       entry.kind === FILE_KIND.link ? { ...entry, kind: kinds.get(entry.name) ?? FILE_KIND.link } : entry,
     );
@@ -186,6 +265,9 @@ export class FileOperations {
     if (owner === null) {
       return failed(FILE_ERRORS.notFound(folderOf(path)));
     }
+    if (!hasReadableOwner(owner.header)) {
+      return failed(FILE_ERRORS.ownerUnread(existing === null ? folderOf(path) : path));
+    }
     const mode = existing === null ? NEW_FILE_MODE : existing.header.mode;
     const archive = singleEntryArchive(
       { name: nameOf(path), type: TAR.types.file, mode, uid: owner.header.uid, gid: owner.header.gid },
@@ -204,6 +286,9 @@ export class FileOperations {
     const parent = await docker.readEntry(request.containerName, folderOf(request.path), 0);
     if (parent === null) {
       return failed(FILE_ERRORS.notFound(folderOf(request.path)));
+    }
+    if (!hasReadableOwner(parent.header)) {
+      return failed(FILE_ERRORS.ownerUnread(folderOf(request.path)));
     }
     const { uid, gid } = parent.header;
     const folder = { name: nameOf(request.path), type: TAR.types.folder, mode: NEW_FOLDER_MODE, uid, gid };

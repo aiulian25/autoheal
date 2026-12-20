@@ -1,6 +1,6 @@
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -15,6 +15,8 @@ import {
 } from "../../../test/support/control-plane.js";
 import {
   RENEWED_PIN,
+  holdFreePort,
+  listenOnHeldPort,
   renewRunnerCertificate,
   runningContainer,
   startedAndReported,
@@ -43,14 +45,6 @@ const PIN = publicKeyPin(new X509Certificate(TLS.cert).publicKey);
 const OWN = "autoheal-control-plane";
 const RUNNER_CONTAINER = "autoheal";
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 describe("the control plane's own machine, looked after in place", () => {
   let engine: FakeDockerEngine;
   let controlPlane: TestControlPlane;
@@ -73,13 +67,14 @@ describe("the control plane's own machine, looked after in place", () => {
     mkdirSync(joinDirectory);
     mkdirSync(join(hostRoot, "etc"), { recursive: true });
     writeFileSync(join(hostRoot, "etc", "hostname"), "rowan\n");
-    const port = await freePort();
+    const portHolder = await holdFreePort();
+    const { port } = portHolder.address() as AddressInfo;
     controlPlane = await startTestControlPlane({
       runners: { pin: PIN, image: "autoheal:test", apiUrl: `https://127.0.0.1:${port}` },
     });
     controlPlane.clock.now = Date.now();
     runnerServer = await buildRunnerServer(TLS, controlPlane.services);
-    await runnerServer.listen({ host: "127.0.0.1", port });
+    await listenOnHeldPort(runnerServer, portHolder);
     admin = (await fullySignedInAdmin(controlPlane)).client;
     const { databaseHandle, auditLog, hostsService } = controlPlane.services;
     service = new LocalHostService(

@@ -17,7 +17,7 @@ const taskLink = (task: TaskSummaryView) => apiPath(PATHS.task, { taskId: task.i
 // What a task is about in a word or two, for the line that names the ones not shown.
 const shortName = (task: TaskSummaryView) => task.resource?.label ?? task.title;
 
-/** One thing to look at: what it is, since when, and Done or Snooze right there. */
+/** One thing to look at: what it is, whether it waits for its host, since when, and Done or Snooze right there. */
 function LookAtRow({ task }: { task: TaskSummaryView }) {
   const change = useTaskChange(task.id);
   return (
@@ -26,6 +26,7 @@ function LookAtRow({ task }: { task: TaskSummaryView }) {
       <Link className="look-title" to={taskLink(task)}>
         {task.title}
       </Link>
+      {task.awaitingHost === true && <span className="small muted">{TEXT.hostPackages.waitingForHostCheck}</span>}
       <span className="small faint">{shortTimeAgo(task.createdAt)}</span>
       <span className="look-actions">
         <button

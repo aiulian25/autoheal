@@ -786,10 +786,6 @@ export class Stacks {
     }
   }
 
-  private async resolvedService(stack: Stack, service: string): Promise<ResolvedService | undefined> {
-    return (await this.resolvedConfig(stack)).services[service];
-  }
-
   /** How Compose reads the stack's files, or, given edits, how it would read them with those, nothing written. */
   private async resolvedConfig(
     stack: Stack,
@@ -896,10 +892,11 @@ export class Stacks {
       ...(edit.text === compose.text ? [] : [{ path: compose.path, text: edit.text, hash: compose.hash }]),
       ...envEdits.map(({ path, text, file }) => ({ path, text, hash: file!.hash })),
     ];
-    const before = await this.resolvedService(stack, service);
+    const before = await this.resolvedConfig(stack);
     const saved = await this.save(stack, edited);
     if (saved.error !== null) return { written: false, reason: saved.error };
-    const misread = howComposeDisagrees(before, await this.resolvedService(stack, service), change);
+    const after = await this.resolvedConfig(stack);
+    const misread = howComposeDisagrees(before.services, after.services, service, change);
     if (misread !== null) {
       await this.restore(stack);
       return { written: false, reason: misread };

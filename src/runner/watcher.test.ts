@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { containerIdOf, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 import { guardStateFixture } from "../../test/support/guard-state.js";
 import { containerSnapshot } from "../../test/support/inventory.js";
@@ -7,18 +7,25 @@ import {
   CATCH_UP_WINDOW_MILLISECONDS,
   COMPOSE_PROJECT_LABEL,
   DECIDED_BY,
+  EVENT_DIE,
   EVENT_KILL,
+  EVENT_OOM,
+  HANDLE_COOLDOWN_SECONDS,
+  HEARTBEAT_INTERVAL_MILLISECONDS,
   MILLISECONDS_PER_MINUTE,
+  MILLISECONDS_PER_SECOND,
   OLD_CONTAINER_SUFFIX,
   OUTCOMES,
   RECOVERY_HOLD,
+  RESTART_WINDOW_SECONDS,
   SELF_UPDATE,
   TRIGGER_DIE,
+  TRIGGER_OOM,
   VERDICT_ESCALATED,
   VERDICT_SKIPPED,
 } from "../shared/constants.js";
 import type { Decision } from "../shared/decision.js";
-import type { ContainerSnapshot, IncidentSubmission, Outcome } from "../shared/protocol.js";
+import type { ContainerSnapshot, IncidentNotice, IncidentSubmission, Outcome } from "../shared/protocol.js";
 import type { ContainerSummary } from "./docker-client.js";
 import type { ContainerDetails } from "./incident-report.js";
 import { GuardState } from "./guard-state.js";
@@ -28,6 +35,7 @@ import { Watcher, type WatcherDependencies } from "./watcher.js";
 const NOW = Date.UTC(2026, 9, 24, 9);
 const WINDOW_MINUTES = CATCH_UP_WINDOW_MILLISECONDS / MILLISECONDS_PER_MINUTE;
 const PROTECTED = new Set(["npm"]);
+const DOCKER_ERROR = new Error("Docker answered HTTP 500: context deadline exceeded");
 
 const crashed = (name: string, minutesAgo: number, exitCode = 1): ContainerSnapshot =>
   containerSnapshot({
@@ -47,29 +55,32 @@ function setup(
   summaries: ContainerSummary[] = [],
   decide?: WatcherDependencies["decider"]["decide"],
   guard = new RemedyGuard(PROTECTED),
+  notify: WatcherDependencies["notify"] = async () => undefined,
 ) {
   const asked: IncidentSubmission[] = [];
   const actions: string[] = [];
   const outcomes: Outcome[] = [];
+  const reads: WatcherDependencies["docker"] = {
+    inspect: async (name) => docker[name] ?? exitedContainer(name),
+    containerNames: async () => new Set(Object.keys(docker)),
+    composeProjectNames: async () => new Set(),
+    containerSummaries: async () => summaries,
+    logs: async () => "",
+    allEnvironmentEntries: async () => [],
+  };
+  const decider: WatcherDependencies["decider"] = {
+    decide: async (submission) => {
+      asked.push(submission);
+      if (decide) return decide(submission);
+      const decision: Decision = { action: ACTION_ESCALATE, target: submission.report.containerName, diagnosis: "" };
+      return { incidentId: null, decision, decidedBy: DECIDED_BY.model };
+    },
+    recordOutcome: async (_submission, _decided, outcome) => void outcomes.push(outcome),
+  };
   const watcher = new Watcher({
-    docker: {
-      inspect: async (name) => docker[name] ?? exitedContainer(name),
-      containerNames: async () => new Set(Object.keys(docker)),
-      composeProjectNames: async () => new Set(),
-      containerSummaries: async () => summaries,
-      logs: async () => "",
-      allEnvironmentEntries: async () => [],
-    },
+    docker: reads,
     guard,
-    decider: {
-      decide: async (submission) => {
-        asked.push(submission);
-        if (decide) return decide(submission);
-        const decision: Decision = { action: ACTION_ESCALATE, target: submission.report.containerName, diagnosis: "" };
-        return { incidentId: null, decision, decidedBy: DECIDED_BY.model };
-      },
-      recordOutcome: async (_submission, _decided, outcome) => void outcomes.push(outcome),
-    },
+    decider,
     executor: {
       carryOut: async (decision) => {
         actions.push(decision.target);
@@ -77,7 +88,7 @@ function setup(
       },
       watches: (name) => !unwatched.includes(name),
     },
-    notify: async () => undefined,
+    notify,
     settings: { protectedContainers: PROTECTED },
     settleMilliseconds: 0,
   });
@@ -85,7 +96,7 @@ function setup(
     await watcher.settled();
     return asked.map(({ report }) => [report.containerName, report.trigger]);
   };
-  return { watcher, handled, asked, actions, outcomes };
+  return { watcher, handled, asked, actions, outcomes, reads, decider };
 }
 
 describe("a failed container's report", () => {
@@ -221,6 +232,402 @@ describe("a stop someone made", () => {
   });
 });
 
+describe("a failure that nothing sends again", () => {
+  const APP = "app";
+  const SOON_AFTER_SECONDS = 120;
+  const MOMENT_SECONDS = 1;
+  const HEARTBEAT_SECONDS = HEARTBEAT_INTERVAL_MILLISECONDS / MILLISECONDS_PER_SECOND;
+  const event = (Action: string) => ({ Type: "container", Action, Actor: { Attributes: { name: APP } } });
+  const running = exitedContainer(APP, {
+    State: { Status: "running", Running: true, ExitCode: 0, OOMKilled: false, Error: "" },
+  });
+  let fixture: ReturnType<typeof guardStateFixture>;
+  let guard: RemedyGuard;
+  // With the saved state a runner's guard has: one without it never forgets a stop, which this one does in a minute.
+  const openGuard = async () =>
+    new RemedyGuard(PROTECTED, undefined, null, await GuardState.open(fixture.store, fixture.timing));
+  // The guard's clock and the timers move together, as they do on a host, and each heartbeat drops what is over.
+  const after = async (elapsedSeconds: number) => {
+    for (let left = elapsedSeconds; left > 0; left -= HEARTBEAT_SECONDS) {
+      const step = Math.min(left, HEARTBEAT_SECONDS);
+      fixture.advance(step);
+      await vi.advanceTimersByTimeAsync(step * MILLISECONDS_PER_SECOND);
+      guard.restartsUsed();
+    }
+  };
+  // One failure, handled, and another soon after it.
+  const failTwice = async (watcher: Watcher) => {
+    await watcher.handleEvent(event(EVENT_DIE));
+    await after(MOMENT_SECONDS + SOON_AFTER_SECONDS);
+    await watcher.handleEvent(event(EVENT_DIE));
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    fixture = guardStateFixture();
+    guard = await openGuard();
+    // A runner with no saved state yet restarts nothing for its first hour.
+    fixture.advance(RESTART_WINDOW_SECONDS);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  describe("a failure that follows another of the same container within minutes", () => {
+    it("is looked at at once when the look before found the container running again", async () => {
+      const docker: Record<string, ContainerDetails> = { [APP]: running };
+      const { watcher, handled } = setup(docker, [], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(await handled()).toEqual([]);
+
+      docker[APP] = exitedContainer(APP);
+      await after(SOON_AFTER_SECONDS);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is looked at when the wait after the one that was handled ends, as a container that stays down says nothing more", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+
+      await after(SOON_AFTER_SECONDS);
+      await watcher.handleEvent(event(EVENT_OOM));
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(await handled()).toHaveLength(1);
+
+      await after(HANDLE_COOLDOWN_SECONDS);
+      expect(await handled()).toEqual([
+        [APP, TRIGGER_DIE],
+        [APP, TRIGGER_OOM],
+      ]);
+    });
+
+    it("is looked at a moment later when its timer fires before the guard's clock has the wait over", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      await vi.advanceTimersByTimeAsync(HANDLE_COOLDOWN_SECONDS * MILLISECONDS_PER_SECOND);
+      expect(await handled()).toHaveLength(1);
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toHaveLength(2);
+    });
+
+    it("is looked at though that wait ends in the very moment the guard is asked about it", async () => {
+      // Time goes on between two readings of a clock: the wait is still on at the first one here, and over at the next.
+      let now = 0;
+      let betweenReadings = 0;
+      const ticking = new RemedyGuard(PROTECTED, () => (now += betweenReadings));
+      const { watcher, handled } = setup({}, [], [], undefined, ticking);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await vi.advanceTimersByTimeAsync(MOMENT_SECONDS * MILLISECONDS_PER_SECOND);
+      expect(await handled()).toHaveLength(1);
+
+      betweenReadings = 1;
+      now = HANDLE_COOLDOWN_SECONDS - 1.5 * betweenReadings;
+      await watcher.handleEvent(event(EVENT_DIE));
+      await vi.advanceTimersByTimeAsync(MOMENT_SECONDS * MILLISECONDS_PER_SECOND);
+
+      expect(await handled()).toHaveLength(2);
+    });
+
+    it("is looked at when that wait ends, though it came while the one before was still being told of", async () => {
+      const TELLING_SECONDS = 15;
+      const telling = () =>
+        new Promise<void>((resolve) => void setTimeout(resolve, TELLING_SECONDS * MILLISECONDS_PER_SECOND));
+      const { watcher, asked } = setup({}, [], [], undefined, guard, telling);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(asked).toHaveLength(1);
+
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(asked).toHaveLength(2);
+    });
+
+    it("is looked at when that wait ends, though Docker's events were lost as it came", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(SOON_AFTER_SECONDS);
+
+      // Not taken on now: the wait is not over.
+      expect(watcher.catchUp([crashed(APP, 1)], NOW, NOW - 2 * MILLISECONDS_PER_MINUTE)).toBe(0);
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toHaveLength(2);
+    });
+
+    it("is looked at when that wait ends, though the runner has started again since", async () => {
+      const earlier = setup({}, [], [], undefined, guard);
+      await failTwice(earlier.watcher);
+      earlier.watcher.stop();
+      await guard.persisted();
+
+      fixture.restart();
+      guard = await openGuard();
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      expect(watcher.catchUp([crashed(APP, 1)], NOW, null)).toBe(0);
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is left to the person who stopped the container before that wait ended", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      await after(SOON_AFTER_SECONDS);
+      await watcher.handleEvent(event(EVENT_KILL));
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is left to the action someone ran on the container before that wait ended, though nothing ran to be stopped", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      // An update, say, that leaves the old container stopped on purpose.
+      guard.hold(APP);
+      await after(MOMENT_SECONDS);
+      guard.release(APP);
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is looked at when that wait ends, when someone had restarted the container in between and it failed again", async () => {
+      const docker: Record<string, ContainerDetails> = {};
+      const { watcher, handled } = setup(docker, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      docker[APP] = running;
+      await watcher.handleEvent(event(EVENT_KILL));
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(SOON_AFTER_SECONDS);
+      delete docker[APP];
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toHaveLength(2);
+    });
+
+    it("is looked at once when an admin's reset ended that wait and the container failed again", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      const wall = fixture.time.wall * MILLISECONDS_PER_SECOND;
+      expect(guard.resetRestarts({ [APP]: wall }, wall)).toBe(true);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(await handled()).toHaveLength(2);
+      await after(2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toHaveLength(2);
+    });
+
+    it("is not looked for after the events of the one failure being handled, out of memory and then die", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_OOM));
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_OOM]]);
+    });
+
+    it("is not looked for after the events that came while the one before was being decided on", async () => {
+      const DECIDING_SECONDS = 15;
+      const decide = async ({ report }: IncidentSubmission) => {
+        await new Promise<void>((resolve) => void setTimeout(resolve, DECIDING_SECONDS * MILLISECONDS_PER_SECOND));
+        const decision: Decision = { action: ACTION_ESCALATE, target: report.containerName, diagnosis: "" };
+        return { incidentId: null, decision, decidedBy: DECIDED_BY.model };
+      };
+      const { watcher, asked } = setup({}, [], [], decide, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(asked).toHaveLength(1);
+
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(asked).toHaveLength(1);
+    });
+
+    it("is not looked for after a stop someone made", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(SOON_AFTER_SECONDS);
+      await watcher.handleEvent(event(EVENT_KILL));
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is not looked at once the watcher has stopped", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      await failTwice(watcher);
+
+      watcher.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("keeps the wait after a look at a container its host's page leaves unwatched", async () => {
+      const { watcher, handled } = setup({}, [APP], [], undefined, guard);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+
+      expect(await handled()).toEqual([]);
+      expect(guard.claim(APP)).toBe(false);
+    });
+  });
+
+  describe("a failure whose look ended in an error", () => {
+    const inStack = exitedContainer(APP, {
+      Config: { Image: "app:1", Labels: { [COMPOSE_PROJECT_LABEL]: "stack" } },
+    });
+
+    it.each(["inspect", "containerNames", "composeProjectNames", "allEnvironmentEntries"] as const)(
+      "is looked at again when the wait ends, where Docker gave one for %s",
+      async (read) => {
+        const { watcher, handled, reads } = setup({ [APP]: inStack }, [], [], undefined, guard);
+        vi.spyOn(reads, read).mockRejectedValueOnce(DOCKER_ERROR);
+        await watcher.handleEvent(event(EVENT_DIE));
+        await after(MOMENT_SECONDS + SOON_AFTER_SECONDS);
+        expect(await handled()).toEqual([]);
+
+        await after(HANDLE_COOLDOWN_SECONDS);
+
+        expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+      },
+    );
+
+    it("is looked at once in each wait until Docker answers, and handled once", async () => {
+      const { watcher, handled, reads } = setup({}, [], [], undefined, guard);
+      const inspect = vi.spyOn(reads, "inspect");
+      for (let failing = 0; failing < 3; failing += 1) inspect.mockRejectedValueOnce(DOCKER_ERROR);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + 2 * HANDLE_COOLDOWN_SECONDS);
+      expect(inspect).toHaveBeenCalledTimes(3);
+      expect(await handled()).toEqual([]);
+
+      await after(3 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+      expect(inspect).toHaveBeenCalledTimes(4);
+    });
+
+    it("is looked at again however long the runner could not save its own state for", async () => {
+      const { watcher, handled } = setup({}, [], [], undefined, guard);
+      const createVolume = fixture.store.createVolume;
+      fixture.store.createVolume = async () => {
+        throw new Error("no space left on device");
+      };
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + 3 * HANDLE_COOLDOWN_SECONDS);
+      expect(guard.recoveryHold()).toMatchObject({ reason: RECOVERY_HOLD.saveFailed });
+      expect(await handled()).toEqual([]);
+
+      fixture.store.createVolume = createVolume;
+      await after(HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+
+    it("is left to the person who stopped the container while that look was under way", async () => {
+      const { watcher, handled, reads } = setup({}, [], [], undefined, guard);
+      let fail!: (error: Error) => void;
+      const answer = new Promise<never>((_resolve, reject) => {
+        fail = reject;
+      });
+      vi.spyOn(reads, "inspect").mockReturnValueOnce(answer);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+
+      await watcher.handleEvent(event(EVENT_KILL));
+      await watcher.handleEvent(event(EVENT_DIE));
+      fail(DOCKER_ERROR);
+      await after(2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([]);
+    });
+
+    it("is not looked at again once Docker answered, as of a container that runs again", async () => {
+      const { watcher, handled, reads } = setup({ [APP]: running }, [], [], undefined, guard);
+      const inspect = vi.spyOn(reads, "inspect");
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + 2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toEqual([]);
+      expect(inspect).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not decided on again when only keeping its result or telling of it failed", async () => {
+      const unreachable = async () => {
+        throw new Error("unreachable");
+      };
+      const untold = setup({}, [], [], undefined, guard, unreachable);
+      await untold.watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + 2 * HANDLE_COOLDOWN_SECONDS);
+      expect(await untold.handled()).toHaveLength(1);
+
+      const unkept = setup({}, [], [], undefined, guard);
+      unkept.decider.prepareOutcome = unreachable;
+      await unkept.watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + 2 * HANDLE_COOLDOWN_SECONDS);
+      expect(await unkept.handled()).toHaveLength(1);
+    });
+  });
+
+  describe("a failure whose logs Docker could not give", () => {
+    it.each([
+      ["logging is turned off", "Docker answered HTTP 501: configured logging driver does not support reading"],
+      ["its log server is away", "Docker answered HTTP 500: dial tcp 192.0.2.7:514: connect: connection refused"],
+    ])("is handled at its first look, and once, its report saying why: %s", async (_why, problem) => {
+      const { watcher, handled, asked, reads } = setup({}, [], [], undefined, guard);
+      vi.spyOn(reads, "logs").mockRejectedValue(new Error(problem));
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+      expect(asked[0]?.report).toMatchObject({ logs: "", logsProblem: problem });
+
+      await after(2 * HANDLE_COOLDOWN_SECONDS);
+
+      expect(await handled()).toHaveLength(1);
+    });
+
+    it("is left alone while its container is being removed, and the next one of its name is handled at once", async () => {
+      const docker: Record<string, ContainerDetails> = {
+        [APP]: exitedContainer(APP, { State: { Status: "removing", Running: false, ExitCode: 1 } }),
+      };
+      const { watcher, handled, reads } = setup(docker, [], [], undefined, guard);
+      vi.spyOn(reads, "logs").mockRejectedValueOnce(
+        new Error("Docker answered HTTP 409: can not get logs from container which is dead or marked for removal"),
+      );
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS + SOON_AFTER_SECONDS);
+      expect(await handled()).toEqual([]);
+
+      docker[APP] = exitedContainer(APP);
+      await watcher.handleEvent(event(EVENT_DIE));
+      await after(MOMENT_SECONDS);
+
+      expect(await handled()).toEqual([[APP, TRIGGER_DIE]]);
+    });
+  });
+});
+
 describe("watcher shutdown", () => {
   it("wakes pending settle timers and admits no new failures", async () => {
     const { watcher, asked } = setup();
@@ -297,6 +704,25 @@ describe("a restart the model decided while it took its time", () => {
 
     expect(actions).toEqual([]);
     expect(outcomes).toEqual([{ outcome: OUTCOMES.decidedTooLate("app"), verdict: VERDICT_SKIPPED, executed: false }]);
+  });
+
+  it("is told as one that failed when Docker cannot say whether the container is still down", async () => {
+    const docker: Record<string, ContainerDetails> = { app: exitedContainer("app", { Id: ORIGINAL }) };
+    const model = heldModel();
+    const told: string[] = [];
+    const tell = async (notice: IncidentNotice) => void told.push(notice.outcome);
+    const { watcher, actions, outcomes, reads } = setup(docker, [], [], model.decide, undefined, tell);
+    watcher.catchUp([crashed("app", 1)], NOW, null);
+    await model.asking;
+
+    vi.spyOn(reads, "inspect").mockRejectedValueOnce(DOCKER_ERROR);
+    model.release();
+    await watcher.settled();
+
+    const outcome = OUTCOMES.restartFailed("app", DOCKER_ERROR.message);
+    expect(actions).toEqual([]);
+    expect(outcomes).toEqual([{ outcome, verdict: VERDICT_ESCALATED, executed: false }]);
+    expect(told).toEqual([outcome]);
   });
 
   it("is carried out when the same container is still down", async () => {

@@ -1,5 +1,9 @@
+import { once } from "node:events";
 import { createServer, type Server, type Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FakeUnifi } from "../../../test/fakes/fake-unifi.js";
+import { startNoisyRelay } from "../../../test/fakes/noisy-relay.js";
+import { uncaughtDuring } from "../../../test/support/uncaught-errors.js";
 import { PROBE_TEXT } from "../../shared/probes.js";
 import { observeCertificate, type CertificateTarget } from "./certificate-probe.js";
 
@@ -28,17 +32,38 @@ const target = (): CertificateTarget => ({
   warnDays: 14,
   caPem: null,
 });
-const SETTLE_MILLISECONDS = 150;
+// Longer than a machine running every other test file takes to carry one answer across; an answer that never comes
+// is still told apart from one that does, well inside a test's own time.
+const SETTLE_MILLISECONDS = 5_000;
 // What became of the promise, or that it is still waiting; never hangs the test either way.
-const ended = (work: Promise<unknown>) =>
-  Promise.race([
-    work.then(
-      () => "resolved",
-      (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
-    ),
-    new Promise((done) => setTimeout(() => done("still waiting"), SETTLE_MILLISECONDS)),
-  ]);
-const pause = (milliseconds: number) => new Promise((done) => setTimeout(done, milliseconds));
+async function ended(work: Promise<unknown>): Promise<string> {
+  let waiting: NodeJS.Timeout | undefined;
+  const stillWaiting = new Promise<string>((done) => {
+    waiting = setTimeout(() => done("still waiting"), SETTLE_MILLISECONDS);
+  });
+  const settled = work.then(
+    () => "resolved",
+    (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  try {
+    return await Promise.race([settled, stillWaiting]);
+  } finally {
+    clearTimeout(waiting);
+  }
+}
+// The other end of an accepted connection was closed: read to its end, this one closes too.
+async function closedByItsPeer(socket: Socket): Promise<void> {
+  if (socket.destroyed) return;
+  const closed = once(socket, "close");
+  socket.resume();
+  await closed;
+}
+// A check that fails before the test looks at what was asked would leave its refusal for nobody, and the run would
+// report that instead of the check.
+function heard<Answer>(asked: Promise<Answer>): Promise<Answer> {
+  asked.catch(() => undefined);
+  return asked;
+}
 
 describe("looking at what an endpoint presents", () => {
   it("opens nothing at all when its time was already up", async () => {
@@ -50,17 +75,16 @@ describe("looking at what an endpoint presents", () => {
 
   it("lets go of a handshake that never finishes, and leaves no socket of its own behind", async () => {
     const limit = new AbortController();
-    const asked = observeCertificate(target(), "127.0.0.1", limit.signal);
-    await pause(30);
+    const connected = once(stalled, "connection");
+    const asked = heard(observeCertificate(target(), "127.0.0.1", limit.signal));
+    await connected;
     expect(accepted).toHaveLength(1);
 
     limit.abort();
 
     expect(await ended(asked)).toBe(`rejected: ${PROBE_TEXT.cancelled}`);
-    // The end this side opened is closed; the test's own copy of it is all that is left.
-    await pause(20);
-    expect(accepted[0]!.readyState).toBe("open");
-    expect(accepted[0]!.destroyed).toBe(false);
+    // The end this side opened is closed: its peer, read to the end, hears that it is over.
+    await closedByItsPeer(accepted[0]!);
   });
 
   it("settles when the peer closes before saying anything, rather than waiting for its deadline", async () => {
@@ -90,10 +114,24 @@ describe("looking at what an endpoint presents", () => {
     expect(await ended(asked)).toContain("rejected:");
   });
 
+  it("reads a certificate though the connection is spoiled right behind it, with no error left over", async () => {
+    const endpoint = await FakeUnifi.start();
+    const relay = await startNoisyRelay(endpoint.port());
+    const asked = () =>
+      observeCertificate({ ...target(), port: relay.port }, "127.0.0.1", new AbortController().signal);
+
+    const uncaught = await uncaughtDuring(async () => expect((await asked()).fingerprint).toContain(":"));
+
+    expect(uncaught).toEqual([]);
+    await relay.close();
+    await endpoint.close();
+  });
+
   it("takes its listener off the signal once it is done, so a later abort finds nothing", async () => {
     const limit = new AbortController();
-    const asked = observeCertificate(target(), "127.0.0.1", limit.signal);
-    await pause(30);
+    const connected = once(stalled, "connection");
+    const asked = heard(observeCertificate(target(), "127.0.0.1", limit.signal));
+    await connected;
     accepted[0]!.destroy();
     expect(await ended(asked)).toContain("rejected:");
 

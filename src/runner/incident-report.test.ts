@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { containerSnapshot } from "../../test/support/inventory.js";
-import { renderReport, restartableContainers } from "../shared/report.js";
+import { incidentReportSchema, renderReport, restartableContainers } from "../shared/report.js";
 import {
   buildIncidentReport,
   composeProjectOf,
@@ -158,6 +158,26 @@ describe("incident report", () => {
     const report = buildIncidentReport(container(), "oom", logs, new Set(), new Set());
     expect(report.logs).toHaveLength(12_000);
     expect(report.logs.endsWith("newest")).toBe(true);
+  });
+
+  it("says why Docker could not give the logs, masked and cut to size, and only then", () => {
+    const problem = `no answer to the key abcdefghijklmnop ${"again ".repeat(100)}`;
+    const report = buildIncidentReport(
+      container(),
+      "die",
+      "",
+      new Set(["paperless"]),
+      new Set(),
+      [],
+      new Set(),
+      [],
+      problem,
+    );
+    expect(report.logsProblem).toContain("no answer to the key [REDACTED:PAPERLESS_SECRET_KEY] again");
+    expect(incidentReportSchema.parse(report)).toEqual(report);
+
+    const readable = buildIncidentReport(container(), "die", "boot", new Set(["paperless"]), new Set());
+    expect(readable).not.toHaveProperty("logsProblem");
   });
 
   it("renders logs inside a fence the logs themselves cannot close", () => {

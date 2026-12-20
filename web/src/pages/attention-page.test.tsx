@@ -492,14 +492,88 @@ describe("a host's reboot and packages, from their rows on the attention page", 
       .filter(([url, init]) => url === apiPath(API_ROUTES.hostActions, { hostId: "h1" }) && init?.method === "POST")
       .map(([, init]) => init?.body);
   const shown = { ...board, needsYou: [{ kind: "task" as const, task: reboot }] };
+  const WAITING = "Waiting for host check";
+  const rebootButton = () => screen.queryByRole("button", { name: TEXT.hostPackages.rebootNow });
+  // The host says it needs one: a newer kernel, and the package that asked for it.
+  const needy = {
+    ...heldPackages,
+    rebootRequired: true,
+    rebootUnconfirmed: false,
+    facts: { ...heldPackages.facts, rebootPackages: ["linux-base"], kernelWaiting: "6.8.0-90-generic" },
+  };
 
   it("reboots a host from its row once a person says yes, where its .env allows it", async () => {
-    const fetch = serve(shown, undefined, heldPackages);
+    const fetch = serve(shown, undefined, needy);
     renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.rebootNow }));
+    expect(screen.getByText("It waits for linux-base. Kernel 6.8.0-90-generic starts at the next boot.")).toBeTruthy();
+    expect(screen.queryByText(WAITING)).toBeNull();
     expect(askedFor(fetch)).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
-    await waitFor(() => expect(askedFor(fetch)).toEqual(['{"action":"reboot","packages":[]}']));
+    await waitFor(() => expect(askedFor(fetch)).toEqual(['{"action":"reboot","packages":[],"onlyIfNeeded":true}']));
+  });
+
+  it("says the host itself asks for it, where it names neither a package nor a kernel", async () => {
+    serve(shown, undefined, { ...needy, facts: { ...heldPackages.facts, rebootPackages: [], kernelWaiting: null } });
+    renderAttention();
+    expect(await screen.findByText("The host says it needs one, without naming what for.")).toBeTruthy();
+    expect(rebootButton()).toBeTruthy();
+  });
+
+  it.each([
+    ["no longer says it needs one", { rebootRequired: false, rebootUnconfirmed: false }],
+    ["has yet to say whether it still does", { rebootRequired: true, rebootUnconfirmed: true }],
+    ["has said nothing it can be held to", { rebootRequired: false, rebootUnconfirmed: true }],
+  ])("offers no reboot while its host %s, whatever its task is still called", async (_why, word) => {
+    serve(shown, undefined, { ...needy, ...word });
+    renderAttention();
+    const row = (await screen.findByText(WAITING)).closest("li")!;
+    expect(within(row).getByText(reboot.title)).toBeTruthy();
+    expect(rebootButton()).toBeNull();
+    expect(screen.queryByText(/starts at the next boot/)).toBeNull();
+    expect(within(row).getByRole("combobox", { name: TEXT.tasks.snooze.label })).toBeTruthy();
+  });
+
+  it("says in the host's head that a reboot waits by the same word as the row", async () => {
+    for (const [rebootRequired, rebootUnconfirmed, said] of [
+      [true, false, true],
+      [true, true, false],
+      [false, false, false],
+    ] as const) {
+      serve(shown, undefined, { ...needy, rebootRequired, rebootUnconfirmed });
+      renderAttention();
+      const card = (await screen.findByText(said ? /starts at the next boot/ : WAITING)).closest("article")!;
+      expect(card.querySelector(".place-head")!.textContent?.includes(TEXT.attention.rebootWaiting)).toBe(said);
+      cleanup();
+    }
+  });
+
+  it("asks no longer, and says why, when its host stopped needing it before the yes", async () => {
+    const packages = { ...needy };
+    const fetch = serve(shown, undefined, packages);
+    const answer = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url, init) => {
+      if (init?.method !== "POST") return answer(url, init);
+      packages.rebootUnconfirmed = true;
+      return new Response(JSON.stringify({ error: "reboot_not_confirmed" }), { status: 409 });
+    });
+    renderAttention();
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.rebootNow }));
+    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    expect(await screen.findByText(/^Not rebooted: this host does not say now that it needs it\./)).toBeTruthy();
+    expect(await screen.findByText(WAITING)).toBeTruthy();
+    expect(rebootButton()).toBeNull();
+  });
+
+  it("lists one that waits for its host among what to look at, with nothing to press but Done and Snooze", async () => {
+    const waiting = { ...reboot, awaitingHost: true };
+    serve({ ...board, noticed: [{ kind: "task", task: waiting }] }, undefined, { ...needy, rebootUnconfirmed: true });
+    renderAttention();
+    const row = (await screen.findByText(WAITING)).closest("li")!;
+    expect(within(row).getByRole("link", { name: reboot.title })).toBeTruthy();
+    expect(within(row).getByRole("button", { name: TEXT.attention.done })).toBeTruthy();
+    expect(rebootButton()).toBeNull();
+    expect(screen.getByText(TEXT.attention.lede(0, 1, 1))).toBeTruthy();
   });
 
   it("installs every package its host lists from the packages' row", async () => {

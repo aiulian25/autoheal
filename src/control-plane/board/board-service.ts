@@ -13,11 +13,14 @@ import {
   INCIDENT_STATUS,
   INCIDENT_WORKING_STATUSES,
   PRESSING_TASK_PRIORITIES,
+  TASK_ABOUT,
   TASK_LABEL,
   TASK_STATUS,
   type IncidentStatus,
 } from "../../shared/constants.js";
+import type { HostPackagesService } from "../host-packages/host-packages-service.js";
 import type { IncidentsService } from "../incidents/incidents-service.js";
+import type { InventoryService } from "../inventory/inventory-service.js";
 import type { TasksService } from "../tasks/tasks-service.js";
 import { ANOMALY_TASK_LABEL } from "../../shared/metric-trends.js";
 
@@ -30,6 +33,7 @@ const newestFirst = (first: BoardCardView, second: BoardCardView) => timeOf(seco
 
 const autohealHas = (task: TaskSummaryView) => task.assignee?.kind === "agent";
 const idsOf = (incidents: readonly IncidentSummaryView[]) => new Set(incidents.map((incident) => incident.id));
+const isReboot = (task: TaskSummaryView) => task.about === TASK_ABOUT.reboot;
 const linkedTo = (task: TaskSummaryView, incidentIds: ReadonlySet<string>) =>
   task.incidentId !== null && incidentIds.has(task.incidentId);
 const containerOf = (hostId: string | null, containerName: string) => `${hostId}/${containerName}`;
@@ -43,6 +47,8 @@ export class BoardService {
   constructor(
     private readonly incidents: Pick<IncidentsService, "list">,
     private readonly tasks: Pick<TasksService, "list">,
+    private readonly inventory: Pick<InventoryService, "hosts">,
+    private readonly packages: Pick<HostPackagesService, "rebootNeeded">,
     private readonly clock: () => number = Date.now,
   ) {}
 
@@ -60,9 +66,11 @@ export class BoardService {
       task.incidentId !== null && task.resource !== null && failing.has(containerOf(task.hostId, task.resource.id));
     const active = idsOf(onBoard);
     const shown = idsOf([...onBoard, ...settled]);
-    const open = this.tasks
-      .list({ status: TASK_FILTERS.open }, viewerId)
-      .filter((task) => !linkedTo(task, active) && !saidTwice(task));
+    const open = this.asTheirHostsSay(
+      this.tasks
+        .list({ status: TASK_FILTERS.open }, viewerId)
+        .filter((task) => !linkedTo(task, active) && !saidTwice(task)),
+    );
     const closed = this.tasks
       .list({ status: TASK_STATUS.done }, viewerId)
       .filter((task) => !linkedTo(task, shown) && (task.closedAt ?? 0) >= since);
@@ -76,11 +84,29 @@ export class BoardService {
     };
   }
 
+  // A reboot its host does not say now that it needs waits for the host: it is on its way down, quiet, not read
+  // lately, or back and no longer in need of one, which the detectors are about to see.
+  private asTheirHostsSay(open: TaskSummaryView[]): TaskSummaryView[] {
+    const asked = new Set(open.filter(isReboot).map(({ hostId }) => hostId));
+    if (asked.size === 0) {
+      return open;
+    }
+    const needing = new Set(
+      this.inventory
+        .hosts()
+        .filter((host) => asked.has(host.id) && this.packages.rebootNeeded(host) === true)
+        .map(({ id }) => id),
+    );
+    return open.map((task) =>
+      isReboot(task) && !needing.has(task.hostId ?? "") ? { ...task, awaitingHost: true } : task,
+    );
+  }
+
   // Someone else's task stays theirs; the viewer's own and nobody's come to them when they press, unless
-  // they put it off for now.
+  // they put it off for now, or it waits for its host.
   private needsPerson(task: TaskSummaryView, viewerId: string): boolean {
     const someoneElses = task.assignee !== null && task.assignee.id !== viewerId;
-    if (autohealHas(task) || someoneElses || task.snoozedUntil !== null) {
+    if (autohealHas(task) || someoneElses || task.snoozedUntil !== null || task.awaitingHost === true) {
       return false;
     }
     // Updates, packages and anomaly observations need a person's review regardless of severity.

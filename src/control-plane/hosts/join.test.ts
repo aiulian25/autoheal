@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { heartbeatWith } from "../../../test/support/inventory.js";
 import {
@@ -20,13 +20,22 @@ import {
   type HostView,
   type SettingsView,
 } from "../../shared/api.js";
-import { DEFAULT_AUTOHEAL_IMAGE, RUNNER_COMPOSE, SECRET_FILE_MODE, SETTING_KEYS } from "../../shared/constants.js";
+import {
+  DEFAULT_AUTOHEAL_IMAGE,
+  HOST_LABEL_MAXIMUM_LENGTH,
+  HOST_STATUS_REVOKED,
+  JOIN_MESSAGES,
+  RUNNER_COMPOSE,
+  SECRET_FILE_MODE,
+  SETTING_KEYS,
+} from "../../shared/constants.js";
 import { decodeEnrolment, decodeJoinCode, encodeJoinCode, newToken } from "../../shared/join-code.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { auditEvents, hosts as hostRows } from "../database/schema.js";
 import { HostsService } from "./hosts-service.js";
 
 const FILE_MODE_BITS = 0o777;
+const OPEN_TO_ALL_READERS = 0o644;
 const LOCAL_URL = "https://control-plane:9443";
 const HOST_ROOT_MOUNT = "/:/host/root:ro";
 const AN_HOUR = 60 * 60 * 1000;
@@ -162,6 +171,62 @@ describe("joining runners", () => {
     expect((await labels()).sort()).toEqual(["Rowan", "Rowan-2"]);
   });
 
+  describe("a reported name that another host has but for the case of its letters", () => {
+    const unnamed = async () => runnerTokenOf((await admin.post(API_ROUTES.hosts, {})).json<EnrolledHostView>());
+
+    it("is taken as a copy, as one spelled the same is, and the host goes on reporting", async () => {
+      await admin.post(API_ROUTES.hosts, { label: "HP" });
+      const token = await unnamed();
+
+      expect((await heartbeat(token, "hp")).statusCode).toBe(200);
+      expect((await labels()).sort()).toEqual(["HP", "hp-2"]);
+      expect((await heartbeat(token, "hp")).statusCode).toBe(200);
+      expect((await labels()).sort()).toEqual(["HP", "hp-2"]);
+    });
+
+    it("counts copies by the same rule, so a third host is the third", async () => {
+      await admin.post(API_ROUTES.hosts, { label: "Rowan" });
+      await admin.post(API_ROUTES.hosts, { label: "ROWAN-2" });
+
+      expect((await heartbeat(await unnamed(), "rowan")).statusCode).toBe(200);
+      expect((await labels()).sort()).toEqual(["ROWAN-2", "Rowan", "rowan-3"]);
+    });
+
+    it("gives up its last letters for the number, where it is as long as a name may be", async () => {
+      const longest = "n".repeat(HOST_LABEL_MAXIMUM_LENGTH);
+      const number = "-2";
+      await admin.post(API_ROUTES.hosts, { label: longest });
+
+      expect((await heartbeat(await unnamed(), longest.toUpperCase())).statusCode).toBe(200);
+      const copy = `${"N".repeat(HOST_LABEL_MAXIMUM_LENGTH - number.length)}${number}`;
+      expect((await labels()).sort()).toEqual([copy, longest]);
+    });
+
+    it("is the host's own to keep when it is the placeholder it already has", async () => {
+      const added = (await admin.post(API_ROUTES.hosts, {})).json<EnrolledHostView>();
+      const placeholder = added.host.label;
+
+      expect((await heartbeat(runnerTokenOf(added), placeholder.toUpperCase())).statusCode).toBe(200);
+      expect(await labels()).toEqual([placeholder.toUpperCase()]);
+    });
+  });
+
+  it("takes the report of a host whose name could not be changed, which keeps the one it has", async () => {
+    const added = (await admin.post(API_ROUTES.hosts, {})).json<EnrolledHostView>();
+    const logged = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    // As when two names the check reads as different are one to the database's rule.
+    controlPlane.services.databaseHandle.sqlite.exec(
+      "CREATE TRIGGER no_new_names BEFORE UPDATE OF label ON hosts BEGIN SELECT RAISE(ABORT, 'no new names'); END;",
+    );
+
+    const response = await heartbeat(runnerTokenOf(added), "Rowan");
+
+    expect(response.statusCode).toBe(200);
+    expect(await labels()).toEqual([added.host.label]);
+    expect(logged.mock.calls.flat().join("\n")).toContain(JOIN_MESSAGES.nameNotAdopted("Rowan", "no new names"));
+    logged.mockRestore();
+  });
+
   it("renames a host as an admin asks, by the rules of adding one: unique, audited, and never by its runner", async () => {
     const alder = (await admin.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>();
     const pending = (await admin.post(API_ROUTES.hosts, {})).json<EnrolledHostView>();
@@ -213,6 +278,21 @@ describe("joining runners", () => {
     await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: host!.id }));
     hosts.ensureLocalRunner(directory);
     expect(readFileSync(file, "utf8")).toBe(written);
+  });
+
+  it("closes this machine's runner's code to all but its owner each time it writes it, however it found the file", () => {
+    const hosts = controlPlane.services.hostsService;
+    hosts.ensureLocalRunner(directory);
+    const file = join(directory, "runner.join");
+    const written = readFileSync(file, "utf8");
+    // As a file put back by hand, or left by a copy that kept no modes.
+    chmodSync(file, OPEN_TO_ALL_READERS);
+
+    hosts.ensureLocalRunner(directory);
+
+    expect(statSync(file).mode & FILE_MODE_BITS).toBe(SECRET_FILE_MODE);
+    expect(readFileSync(file, "utf8")).toBe(written);
+    expect(readdirSync(directory)).toEqual(["runner.join"]);
   });
 
   it("names a renewed certificate's new key in this machine's runner's code and in every code given after", async () => {
@@ -366,6 +446,19 @@ describe("joining runners", () => {
         payload: malformed,
       });
       expect(asked.statusCode).toBe(400);
+    });
+
+    it("is forgotten when its host is revoked, so it opens nothing should that host ever be let back in", async () => {
+      const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>();
+
+      await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: enrolled.host.id }));
+
+      const kept = controlPlane.services.databaseHandle.database
+        .select()
+        .from(hostRows)
+        .where(eq(hostRows.id, enrolled.host.id))
+        .get();
+      expect(kept).toMatchObject({ status: HOST_STATUS_REVOKED, joinCodeHash: null, joinCodeExpiresAt: null });
     });
 
     it("is made anew for a host that joined: its token works until the new code is traded, the same host after", async () => {

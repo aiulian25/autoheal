@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDockerEngine, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 import { HOST_TERMINAL_HELPER } from "../shared/constants.js";
 import { DockerClient } from "./docker-client.js";
@@ -56,7 +56,7 @@ describe("a shell on the runner's own host, through a helper", () => {
     shell.socket.write("exit\r");
     await ended;
     expect(await shell.exitCode()).toBe(0);
-    await expect.poll(() => engine.removals.some((removal) => removal.startsWith(created!.name))).toBe(true);
+    await vi.waitFor(() => expect(engine.removals.some((removal) => removal.startsWith(created!.name))).toBe(true));
   });
 
   it("logs in as the user the host's .env names, in their home", async () => {

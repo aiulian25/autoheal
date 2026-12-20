@@ -1,4 +1,4 @@
-import { UTC_MINUTE_FORMAT } from "./constants.js";
+import { FALLBACK_TIME_ZONE, UTC_MINUTE_FORMAT } from "./constants.js";
 
 /** A time as a clock on the wall shows it, in one time zone. Months count from 1. */
 export interface WallClock {
@@ -27,6 +27,13 @@ export function isTimeZone(name: string): boolean {
     return false;
   }
 }
+
+/**
+ * The zone to read a host's clock in: the one it names, or UTC where it names none or one this machine's time-zone
+ * data does not know, as a runner on newer data than the control plane's may. A clock asked for such a zone throws.
+ */
+export const knownTimeZone = (name: string | null | undefined): string =>
+  name !== null && name !== undefined && isTimeZone(name) ? name : FALLBACK_TIME_ZONE;
 
 /** What a clock in `timeZone` shows at this instant. */
 export function wallClock(instant: number, timeZone: string): WallClock {

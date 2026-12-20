@@ -12,6 +12,7 @@ import {
 import { rolloutJobSchema, type RolloutJob } from "../../shared/rollouts.js";
 import type { OwnerCheck } from "../auth/owner-check.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, lte, notInArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { API_ERRORS, type JobView } from "../../shared/api.js";
@@ -20,6 +21,7 @@ import {
   AGENT_AUTOHEAL,
   AGENT_NAMES,
   AUDIT_ACTIONS,
+  CLOSED_TASK_STATUSES,
   DIGEST_PATTERN,
   HANDS_OFF,
   HOST_KIND,
@@ -45,6 +47,7 @@ import {
   JOB_STATUS,
   KEPT_ASIDE_ACTIONS,
   MILLISECONDS_PER_MINUTE,
+  MILLISECONDS_PER_SECOND,
   OPEN_TASK_STATUSES,
   REPORT_LIMITS,
   SYSTEM_ACTOR_LABEL,
@@ -66,6 +69,7 @@ import { hosts, jobs } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import type { InventoryService } from "../inventory/inventory-service.js";
+import { awaitsItsBoot, bootedMeanwhile, bootedSince, cutShortByRestart, type HostBoot } from "../power/power-phase.js";
 import type { LiveEvents } from "../live/live-events.js";
 import type { TaskAuthor, TasksService } from "../tasks/tasks-service.js";
 import { jobViews, packagesOf, type JobRow } from "./job-views.js";
@@ -80,6 +84,11 @@ const jsonOfNetwork = (value: NewNetwork | NetworkRemoval | undefined) =>
 const imagesOf = (json: string | null): string[] =>
   json === null ? [] : (storedImages.safeParse(JSON.parse(json)).data ?? []);
 const jsonOf = (names: readonly string[]) => (names.length === 0 ? null : JSON.stringify(names));
+// What a backup or a restore covers. Its key is made anew for every request, so it tells no two requests apart.
+const backupCovered = (backup: BackupJobDetails | undefined) =>
+  backup === undefined ? null : { ...backup, key: null };
+const storedBackupCovered = (json: string | null) =>
+  json === null ? null : backupCovered(JSON.parse(json) as BackupJobDetails);
 // What a job names besides its container: the packages an upgrade upgrades, the images a removal removes.
 // What a job names besides its container, and whether an update is put back at once when it does not hold.
 interface JobDetails {
@@ -100,8 +109,35 @@ interface JobDetails {
   expectedDigest?: string;
 }
 
-export const bootIdOf = (host: HostRow): string | null =>
-  host.healthJson === null ? null : ((JSON.parse(host.healthJson) as { bootId?: string | null }).bootId ?? null);
+// Whether a job on its way was reviewed, or is a rollout's, otherwise than a request for the same action is: such a
+// request is refused, neither answered with that job nor sent beside it.
+const reviewedOtherwise = (open: JobRow, details: JobDetails): boolean => {
+  const reviewed = details.expectedResourcesFingerprint;
+  if (reviewed !== undefined && open.expectedResourcesFingerprint !== reviewed) {
+    return true;
+  }
+  const rolledOut = details.rollout !== undefined || open.rolloutJson !== null;
+  return rolledOut && open.rolloutJson !== (details.rollout ? JSON.stringify(details.rollout) : null);
+};
+
+// Whether an update goes ahead though its data cannot be copied first: a person's own does; Autoheal's does not, nor
+// does a rollout's.
+const goesAheadUncopied = (action: JobAction, byPerson: boolean, rolledOut: boolean): boolean =>
+  action === JOB_ACTION.update && byPerson && !rolledOut;
+const goesAheadUncopiedOf = (job: JobRow): boolean =>
+  goesAheadUncopied(job.action, job.requestedByUserId !== null, job.rolloutJson !== null);
+
+const UNKNOWN_BOOT: HostBoot = { id: null, startedAt: null, saidAt: null };
+
+/** The boot a host shows in the health it reported last, dated by the uptime it gave with it. */
+export const bootOf = (host: HostRow): HostBoot => {
+  if (host.healthJson === null) return UNKNOWN_BOOT;
+  const health = JSON.parse(host.healthJson) as { bootId?: string | null; uptimeSeconds?: number };
+  const id = health.bootId ?? null;
+  const saidAt = host.healthAt;
+  if (saidAt === null || health.uptimeSeconds === undefined) return { id, startedAt: null, saidAt };
+  return { id, startedAt: saidAt - health.uptimeSeconds * MILLISECONDS_PER_SECOND, saidAt };
+};
 
 /**
  * Container actions asked for by a person or by Autoheal, delivered to the host's runner, which
@@ -134,7 +170,10 @@ export class JobsService {
     return this.databaseHandle.database;
   }
 
-  /** The same action already on its way is returned instead of sent twice (a double click). */
+  /**
+   * The same action already on its way is returned instead of sent twice (a double click): one about the same things,
+   * to be done the same way.
+   */
   request(
     author: TaskAuthor,
     hostId: string,
@@ -181,7 +220,12 @@ export class JobsService {
     this.requireStack(hostId, details.stack);
     if (taskId !== null) this.requireSameContainer(taskId, hostId, containerName);
     const imagesJson = jsonOf(images);
-    const waiting = this.database
+    const packagesJson = jsonOf(details.packages ?? []);
+    const undoIfUnhealthy = details.undoIfUnhealthy ?? false;
+    const expectedDigest = details.expectedDigest ?? null;
+    const covered = backupCovered(details.backup);
+    // Every open job that acts on the same things, however it is to be done.
+    const open = this.database
       .select()
       .from(jobs)
       .where(
@@ -189,6 +233,7 @@ export class JobsService {
           eq(jobs.hostId, hostId),
           eq(jobs.containerName, containerName),
           eq(jobs.action, action),
+          packagesJson === null ? isNull(jobs.packagesJson) : eq(jobs.packagesJson, packagesJson),
           imagesJson === null ? isNull(jobs.imagesJson) : eq(jobs.imagesJson, imagesJson),
           networkJson === null ? isNull(jobs.networkJson) : eq(jobs.networkJson, networkJson),
           volumeJson === null ? isNull(jobs.volumeJson) : eq(jobs.volumeJson, volumeJson),
@@ -197,18 +242,21 @@ export class JobsService {
           inArray(jobs.status, OPEN_JOBS),
         ),
       )
-      .get();
+      .all()
+      .filter((job) => isDeepStrictEqual(storedBackupCovered(job.backupJson), covered));
+    if (open.some((job) => reviewedOtherwise(job, details))) {
+      throw new DomainError(API_ERRORS.topologyPreviewExpired);
+    }
+    const uncopied = goesAheadUncopied(action, author.kind === "user", details.rollout !== undefined);
+    // The same action is also to be done the same way: put back or not when it does not hold, to the same image, and
+    // ahead or not without a copy of its data, which tells a person's own update from Autoheal's. One asked for another
+    // way is an action of its own: its runner does the two one at a time.
+    const doneTheSameWay = (job: JobRow) =>
+      job.undoIfUnhealthy === undoIfUnhealthy &&
+      job.expectedDigest === expectedDigest &&
+      goesAheadUncopiedOf(job) === uncopied;
+    const waiting = open.find(doneTheSameWay);
     if (waiting !== undefined) {
-      if (
-        details.expectedResourcesFingerprint !== undefined &&
-        waiting.expectedResourcesFingerprint !== details.expectedResourcesFingerprint
-      )
-        throw new DomainError(API_ERRORS.topologyPreviewExpired);
-      if (
-        (details.rollout || waiting.rolloutJson !== null) &&
-        waiting.rolloutJson !== (details.rollout ? JSON.stringify(details.rollout) : null)
-      )
-        throw new DomainError(API_ERRORS.topologyPreviewExpired);
       return this.view(waiting.id);
     }
     const now = this.clock();
@@ -225,15 +273,15 @@ export class JobsService {
         status: JOB_STATUS.pending,
         createdAt: now,
         expiresAt: now + JOB_EXPIRY_MILLISECONDS,
-        packagesJson: jsonOf(details.packages ?? []),
+        packagesJson,
         imagesJson,
         networkJson,
         volumeJson,
         stackJson,
         backupJson: details.backup === undefined ? null : JSON.stringify(details.backup),
-        undoIfUnhealthy: details.undoIfUnhealthy ?? false,
+        undoIfUnhealthy,
         targetTag,
-        expectedDigest: details.expectedDigest ?? null,
+        expectedDigest,
         expectedResourcesFingerprint: details.expectedResourcesFingerprint ?? null,
         rolloutJson: details.rollout ? JSON.stringify(rolloutJobSchema.parse(details.rollout)) : null,
       })
@@ -299,7 +347,7 @@ export class JobsService {
         return [];
       }
     });
-    const bootId = bootIdOf(host);
+    const bootId = bootOf(host).id;
     this.database.transaction(() => {
       for (const { job } of readable) {
         const deliveredBootId = isPowerAction(job.action) ? bootId : null;
@@ -381,9 +429,7 @@ export class JobsService {
       action: job.action as ContainerJob["action"],
       ...(job.undoIfUnhealthy ? { undoIfUnhealthy: true } : {}),
       ...(job.expectedDigest === null ? {} : { expectedDigest: job.expectedDigest }),
-      ...(job.action === JOB_ACTION.update && job.requestedByUserId !== null && !job.rolloutJson
-        ? { allowWithoutCheckpoint: true }
-        : {}),
+      ...(goesAheadUncopiedOf(job) ? { allowWithoutCheckpoint: true } : {}),
     };
   }
 
@@ -422,9 +468,21 @@ export class JobsService {
     if (job === undefined || job.hostId !== host.id || (job.status !== JOB_STATUS.delivered && !awaitingLateResult)) {
       throw new DomainError(API_ERRORS.jobNotFound);
     }
+    const boot = bootOf(host);
     // A host that came back from a new boot did what its reboot or shutdown asked, whatever its runner could say:
     // one that restarted with it may only know that it was interrupted.
-    const result = this.cameBack(job, bootIdOf(host)) ? this.poweredOff(job) : reported;
+    const result = this.cameBack(job, boot) ? this.poweredOff(job) : reported;
+    const finished = this.settle(job, result, awaitingLateResult);
+    // What became of it is its host's to say, at its next report: nobody is told of an end before that (`noteBoot`).
+    if (this.awaitsItsHost(finished, boot)) {
+      this.showEnd(finished);
+      return;
+    }
+    this.announce(finished, result.succeeded);
+  }
+
+  // A job's end, written into it and into its task. Whoever listens for one is told by the one that settles it.
+  private settle(job: JobRow, result: JobResult, settledBefore: boolean): JobRow {
     // Its listeners hear of it as it now is, with the runner's outcome.
     const finished = this.database
       .update(jobs)
@@ -435,16 +493,24 @@ export class JobsService {
         output: result.output,
         recoveryBackupId: job.action === JOB_ACTION.restoreContainer ? (result.recoveryBackupId ?? null) : null,
       })
-      .where(eq(jobs.id, jobId))
+      .where(eq(jobs.id, job.id))
       .returning()
       .get()!;
     if (job.taskId !== null) {
-      this.finishWork(job, result.succeeded, result.outcome);
+      this.recordEnd(job, result.succeeded, result.outcome);
     }
-    this.announce(finished, result.succeeded);
+    // Settled before, as given up on or as cut short, its work on the task ended then: the task was handed back and
+    // let go, and may be someone's work again since. What is known after all changes it only by what it shows done.
+    if (job.taskId !== null && !settledBefore) {
+      this.endWork(job, result.succeeded);
+    }
+    return finished;
   }
 
-  /** Told of each job's end: done, failed, never answered, or never collected in time. */
+  /**
+   * Told of each job's end: done, failed, never answered, or never collected in time. Of a reboot or a shutdown its
+   * runner could only call cut short, once its host has reported: as done or as failed, by the boot it is on.
+   */
   onFinished(listener: (job: JobRow, succeeded: boolean) => void) {
     this.finishedListeners.push(listener);
   }
@@ -475,22 +541,48 @@ export class JobsService {
 
   /**
    * A reboot's runner may go down before its answer gets out: the host coming back from a new boot
-   * is the answer, then.
+   * is the answer, then. It still is where that runner, up again first, could only say a restart cut the job short:
+   * the host's first report since says what became of the job, and only then is anyone told of its end. Called once
+   * a report is recorded, with the host as it was before it.
    */
-  noteBoot(host: HostRow, bootId: string | null | undefined) {
-    if (bootId === null || bootId === undefined) {
+  noteBoot(asItWas: HostRow) {
+    const host = this.database.select().from(hosts).where(eq(hosts.id, asItWas.id)).get();
+    if (host === undefined) {
       return;
     }
-    const poweredOff = this.database
+    const boot = bootOf(host);
+    const powerJobs = this.database
       .select()
       .from(jobs)
       .where(
-        and(eq(jobs.hostId, host.id), inArray(jobs.action, [...POWER_ACTIONS]), eq(jobs.status, JOB_STATUS.delivered)),
+        and(
+          eq(jobs.hostId, host.id),
+          inArray(jobs.action, [...POWER_ACTIONS]),
+          inArray(jobs.status, [JOB_STATUS.delivered, JOB_STATUS.failed]),
+        ),
       )
-      .all()
-      .filter((job) => this.cameBack(job, bootId));
+      .all();
+    const poweredOff = powerJobs.filter((job) => job.status === JOB_STATUS.delivered && this.cameBack(job, boot));
     for (const job of poweredOff) {
       this.complete(host, job.id, this.poweredOff(job));
+    }
+    const before = bootOf(asItWas);
+    // This report is the host's first word on its boot since its runner called the job cut short.
+    const decidedNow = (job: JobRow) => awaitsItsBoot(job, before) && !awaitsItsBoot(job, boot);
+    // Another boot, begun since the job was handed over: the restart was the host's own, and the job did what it
+    // asked after all. So it did where that first report was never noted here, by a boot begun before its runner's
+    // word.
+    const shownDone = (job: JobRow) => decidedNow(job) && this.cameBack(job, boot);
+    const knownDone = (job: JobRow) => cutShortByRestart(job) && bootedMeanwhile(job, boot);
+    const doneAfterAll = powerJobs.filter((job) => shownDone(job) || knownDone(job));
+    for (const job of doneAfterAll) {
+      const done = this.poweredOff(job);
+      this.announce(this.settle(job, done, true), done.succeeded);
+    }
+    // The boot it had: only its runner restarted. The job's end stands as its runner worded it, and is told now.
+    const failedAfterAll = powerJobs.filter((job) => decidedNow(job) && !this.cameBack(job, boot));
+    for (const job of failedAfterAll) {
+      this.announce(job, false);
     }
   }
 
@@ -520,14 +612,14 @@ export class JobsService {
     }
   }
 
-  // The host reports a boot other than the one it had when its reboot or shutdown was delivered.
-  private cameBack(job: JobRow, bootId: string | null | undefined): boolean {
-    return (
-      isPowerAction(job.action as JobAction) &&
-      job.deliveredBootId !== null &&
-      bootId != null &&
-      bootId !== job.deliveredBootId
-    );
+  // The host shows a boot begun since its reboot or shutdown was delivered.
+  private cameBack(job: JobRow, boot: HostBoot): boolean {
+    return isPowerAction(job.action as JobAction) && bootedSince(job, boot);
+  }
+
+  // A reboot or a shutdown cut short by a restart, whose host has yet to say which boot it is on.
+  private awaitsItsHost(job: JobRow, boot: HostBoot): boolean {
+    return isPowerAction(job.action as JobAction) && awaitsItsBoot(job, boot);
   }
 
   private poweredOff(job: JobRow): JobResult {
@@ -574,6 +666,12 @@ export class JobsService {
   }
 
   private finishWork(job: JobRow, succeeded: boolean, outcome: string) {
+    this.recordEnd(job, succeeded, outcome);
+    this.endWork(job, succeeded);
+  }
+
+  // What a job's end shows, written into its task: an update that went through leaves the task done.
+  private recordEnd(job: JobRow, succeeded: boolean, outcome: string) {
     const taskId = job.taskId!;
     this.tasks.addActivity(taskId, TASK_ACTIVITY.jobFinished, AUTOHEAL, {
       action: job.action,
@@ -581,15 +679,22 @@ export class JobsService {
       outcome,
       jobId: job.id,
     });
-    const task = this.tasks.find(taskId);
-    const heldByAutoheal = task.assigneeAgent !== null;
     if (UPDATE_ACTIONS.has(job.action) && succeeded) {
       this.tasks.setByAutoheal(taskId, { status: TASK_STATUS.done });
     }
+  }
+
+  // The work a job did on its task is over: the task goes back to whom it now waits for, and is let go.
+  private endWork(job: JobRow, succeeded: boolean) {
+    const taskId = job.taskId!;
+    const task = this.tasks.find(taskId);
+    const heldByAutoheal = task.assigneeAgent !== null;
+    // Closed since, by another job's end or by a person: nothing of it is left to hand back.
+    const closed = CLOSED_TASK_STATUSES.includes(task.status);
     // Autoheal could not finish it, or installed a host's packages: the task goes to a person, with the reason in
     // its activity. What packages are left is the next check's to say; with none, the task closes by itself.
     const handBack = !succeeded || isHostPackageAction(job.action);
-    if (handBack && heldByAutoheal) {
+    if (handBack && heldByAutoheal && !closed) {
       this.tasks.setByAutoheal(taskId, { status: TASK_STATUS.todo, assignee: this.tasks.owner() });
     }
     // A person's job that failed ends the work it began: the task waits for them again, and closes by itself once
@@ -797,11 +902,16 @@ export class JobsService {
   }
 
   private announce(job: JobRow, succeeded: boolean) {
-    this.progressOf.delete(job.id);
-    this.outputToldAt.delete(job.id);
-    this.live.publish({ kind: LIVE_EVENT.job, hostId: job.hostId, jobId: job.id });
+    this.showEnd(job);
     for (const listener of this.finishedListeners) {
       listener(job, succeeded);
     }
+  }
+
+  // A job as it ended, on the pages that show it: nothing of it is in progress any more.
+  private showEnd(job: JobRow) {
+    this.progressOf.delete(job.id);
+    this.outputToldAt.delete(job.id);
+    this.live.publish({ kind: LIVE_EVENT.job, hostId: job.hostId, jobId: job.id });
   }
 }

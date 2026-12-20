@@ -15,7 +15,12 @@ const ZEROS = Buffer.alloc(TAR.blockBytes);
 const isAscii = (text: string) => [...text].every((character) => character.charCodeAt(0) < TAR.asciiLimit);
 const padding = (size: number) => (TAR.blockBytes - (size % TAR.blockBytes)) % TAR.blockBytes;
 
-function writeOctal(block: Buffer, field: { offset: number; length: number }, value: number) {
+type Field = { offset: number; length: number };
+
+// A field's octal digits, one byte kept for the end of its text.
+const fitsOctal = (field: Field, value: number) => value >= 0 && value < TAR.octal ** (field.length - 1);
+
+function writeOctal(block: Buffer, field: Field, value: number) {
   block.write(value.toString(TAR.octal).padStart(field.length - 1, "0"), field.offset, "ascii");
 }
 
@@ -36,28 +41,50 @@ function headerBlock(name: string, type: string, mode: number, uid: number, gid:
   return block;
 }
 
-// A name that does not fit a plain header goes in a PAX record before it: "<length> path=<name>\n".
-function paxPath(name: string): Buffer {
-  const body = ` ${TAR.paxPathKey}=${name}\n`;
+type PaxRecord = readonly [key: string, value: string];
+
+// "<length> <key>=<value>\n", the length counting its own digits.
+function paxRecord([key, value]: PaxRecord): Buffer {
+  const body = ` ${key}=${value}\n`;
   let length = Buffer.byteLength(body);
   length += String(length + String(length).length).length;
-  const record = Buffer.from(`${length}${body}`);
+  return Buffer.from(`${length}${body}`);
+}
+
+// What does not fit a plain header goes in PAX records before it; nothing at all when all of it fits.
+function paxHeader(records: readonly PaxRecord[]): Buffer {
+  if (records.length === 0) return Buffer.alloc(0);
+  const body = Buffer.concat(records.map(paxRecord));
   return Buffer.concat([
-    headerBlock(TAR.paxName, TAR.types.pax, TAR.paxMode, 0, 0, record.length),
-    record,
-    ZEROS.subarray(0, padding(record.length)),
+    headerBlock(TAR.paxName, TAR.types.pax, TAR.paxMode, 0, 0, body.length),
+    body,
+    ZEROS.subarray(0, padding(body.length)),
   ]);
 }
 
 /** An archive of one file or one folder, ready for Docker to unpack into a folder. */
 export function singleEntryArchive(entry: Omit<TarHeader, "size" | "linkName">, content: Buffer): Buffer {
-  const fits = isAscii(entry.name) && Buffer.byteLength(entry.name) < TAR.fields.name.length;
-  const extended = fits ? Buffer.alloc(0) : paxPath(entry.name);
-  const header = headerBlock(fits ? entry.name : "", entry.type, entry.mode, entry.uid, entry.gid, content.length);
-  return Buffer.concat([extended, header, content, ZEROS.subarray(0, padding(content.length)), ZEROS, ZEROS]);
+  const nameFits = isAscii(entry.name) && Buffer.byteLength(entry.name) < TAR.fields.name.length;
+  const userFits = fitsOctal(TAR.fields.uid, entry.uid);
+  const groupFits = fitsOctal(TAR.fields.gid, entry.gid);
+  const records: PaxRecord[] = [];
+  if (!nameFits) records.push([TAR.paxPathKey, entry.name]);
+  if (!userFits) records.push([TAR.paxUidKey, String(entry.uid)]);
+  if (!groupFits) records.push([TAR.paxGidKey, String(entry.gid)]);
+  const header = headerBlock(
+    nameFits ? entry.name : "",
+    entry.type,
+    entry.mode,
+    userFits ? entry.uid : TAR.ownerInRecords,
+    groupFits ? entry.gid : TAR.ownerInRecords,
+    content.length,
+  );
+  return Buffer.concat([paxHeader(records), header, content, ZEROS.subarray(0, padding(content.length)), ZEROS, ZEROS]);
 }
 
-type Field = { offset: number; length: number };
+/** Whether a header named an owner a file can be handed back to: a user and a group, each a whole number. */
+export const hasReadableOwner = ({ uid, gid }: Pick<TarHeader, "uid" | "gid">) =>
+  [uid, gid].every((owner) => Number.isSafeInteger(owner) && owner >= 0);
 
 const OCTAL_DIGITS = /^[0-7]+$/;
 const DECIMAL_DIGITS = /^\d+$/;
@@ -99,19 +126,31 @@ export function paxRecords(body: Buffer): Map<string, string> {
   return records;
 }
 
-/** What a PAX header says of the entry after it: the name or the size its USTAR header could not hold. */
+/** What a PAX header says of the entry after it: the name, the size or the owner its USTAR header could not hold. */
 export interface PaxOverride {
   path: string | null;
   size: number | null;
+  uid: number | null;
+  gid: number | null;
 }
 
-export const NO_PAX_OVERRIDE: PaxOverride = { path: null, size: null };
+export const NO_PAX_OVERRIDE: PaxOverride = { path: null, size: null, uid: null, gid: null };
+
+// Null only where there is no such record: one that is there and is no whole number reads as no number at all.
+function recordedNumber(records: Map<string, string>, key: string): number | null {
+  const text = records.get(key);
+  if (text === undefined) return null;
+  return DECIMAL_DIGITS.test(text) ? Number(text) : Number.NaN;
+}
 
 export function paxOverride(body: Buffer): PaxOverride {
   const records = paxRecords(body);
-  const size = records.get(TAR.paxSizeKey);
-  const readSize = size === undefined || !DECIMAL_DIGITS.test(size) ? Number.NaN : Number(size);
-  return { path: records.get(TAR.paxPathKey) ?? null, size: size === undefined ? null : readSize };
+  return {
+    path: records.get(TAR.paxPathKey) ?? null,
+    size: recordedNumber(records, TAR.paxSizeKey),
+    uid: recordedNumber(records, TAR.paxUidKey),
+    gid: recordedNumber(records, TAR.paxGidKey),
+  };
 }
 
 function readText(block: Buffer, field: Field): string {
@@ -160,7 +199,13 @@ export async function readFirstEntry(
       }
       const parsed = parseHeader(block);
       if (!TAR.extendedTypes.has(parsed.type)) {
-        header = { ...parsed, name: override.path ?? longName ?? parsed.name, size: override.size ?? parsed.size };
+        header = {
+          ...parsed,
+          name: override.path ?? longName ?? parsed.name,
+          size: override.size ?? parsed.size,
+          uid: override.uid ?? parsed.uid,
+          gid: override.gid ?? parsed.gid,
+        };
         buffered = buffered.subarray(TAR.blockBytes);
         break;
       }

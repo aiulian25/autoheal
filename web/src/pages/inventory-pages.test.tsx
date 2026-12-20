@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
@@ -138,7 +138,8 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 
 // A host whose .env allows updates, after a check: Autoheal's security fix, and what waits for a person.
 const packagesView = (overrides: Partial<HostPackagesView> = {}): HostPackagesView => ({
   hostId: "h1",
-  rebootRequired: false,
+  rebootRequired: true,
+  rebootUnconfirmed: false,
   lifecycle: null,
   facts: {
     setting: "apply",
@@ -225,6 +226,8 @@ describe("hosts, containers and Home", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
+    focusManager.setFocused(undefined);
     // jsdom has none: a test that watches scrolling puts one in.
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   });
@@ -322,6 +325,12 @@ describe("hosts, containers and Home", () => {
     });
     const scrolled = vi.fn();
     HTMLElement.prototype.scrollIntoView = scrolled;
+    // Counted below: what the page reads as it is first drawn. With no live stream it also reads its containers again
+    // every few seconds, and a part drawn once the list is that old reads it again: neither is a read too many, yet
+    // either is counted on a machine too busy to draw the page in that time. So the clock stands still, and nobody is
+    // looking at the page: a page nobody looks at reads nothing on a timer.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    focusManager.setFocused(false);
     renderAt(apiPath(PATHS.host, { hostId: "h1" }), <HostPage />, PATHS.host);
 
     expect(await screen.findByRole("img", { name: "CPU: 14.2% busy" })).toBeTruthy();

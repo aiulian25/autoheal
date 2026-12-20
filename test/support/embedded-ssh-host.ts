@@ -1,6 +1,6 @@
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Server as TlsServer } from "node:tls";
@@ -27,7 +27,9 @@ const RENEWED_TLS = {
   key: readFileSync("test/fixtures/tls/untrusted-server-key.pem"),
 };
 export const RENEWED_PIN = publicKeyPin(new X509Certificate(RENEWED_TLS.cert).publicKey);
-const SETTLE_MILLISECONDS = 15_000;
+// How long a look for what a runner has yet to report goes on. It ends a look for what never comes, with what was
+// read last; a quarter of a minute was over, on a machine busy with other tests, before a report that did come.
+const SETTLE_MILLISECONDS = 45_000;
 // The host's own /proc, as its user reads it over SSH.
 const HOST_FILES = {
   "proc/loadavg": "1.25 0.75 0.50 1/300 4242\n",
@@ -49,11 +51,12 @@ export async function until<Value>(
   read: () => Promise<Value> | Value,
   done: (value: Value) => boolean,
 ): Promise<Value> {
-  const started = Date.now();
+  // Counted on a clock no test holds still.
+  const started = performance.now();
   for (;;) {
     const value = await read();
     if (done(value)) return value;
-    if (Date.now() - started > SETTLE_MILLISECONDS) throw new Error(`not yet: ${JSON.stringify(value)}`);
+    if (performance.now() - started > SETTLE_MILLISECONDS) throw new Error(`not yet: ${JSON.stringify(value)}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
@@ -84,12 +87,29 @@ export function startedAndReported<Value>(
   }, done);
 }
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
+/**
+ * A free port on loopback, kept taken: the server that picked it goes on listening there. Given up as soon as it is
+ * read, the port may go to any other program that asks for one before its user listens on it.
+ */
+export async function holdFreePort(): Promise<Server> {
+  const holder = createServer();
+  await new Promise<void>((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  return holder;
+}
+
+/**
+ * The runner API listening on the socket that holds its port, so that the port is never free in between. Not through
+ * Fastify's own listen(): that binds a socket of its own, for which the holder would first have to let the port go. So
+ * the server is made ready here, as listen() would have made it, and takes the holder's socket over.
+ */
+export async function listenOnHeldPort(runnerServer: FastifyInstance, portHolder: Server): Promise<void> {
+  // Fastify closes by force only the connections of a server it began listening on itself: left to it, close() would
+  // wait for one that never sent a request.
+  runnerServer.addHook("preClose", async () => {
+    runnerServer.server.closeAllConnections();
+  });
+  await runnerServer.ready();
+  await new Promise<void>((resolve) => runnerServer.server.listen(portHolder, resolve));
 }
 
 export interface EmbeddedSshHost {
@@ -126,7 +146,10 @@ export async function startEmbeddedSshHost(
   const key = FakeSshServer.newHostKey();
   const server = await FakeSshServer.start(USER, [key], engine.socketPath);
   server.filesRoot = hostFiles;
-  const port = await freePort();
+  // The control plane is told where its runner API is before the server that answers there can be built, so the port
+  // is taken first and never given up: that server listens on the socket that holds it.
+  const portHolder = await holdFreePort();
+  const { port } = portHolder.address() as AddressInfo;
   const controlPlane = await startTestControlPlane({
     runners: { pin: PIN, image: "autoheal:test", apiUrl: `https://127.0.0.1:${port}` },
     ...(databasePath === undefined ? {} : { databasePath }),
@@ -134,7 +157,7 @@ export async function startEmbeddedSshHost(
   // The runner checks the maintenance policy's time against its own clock.
   controlPlane.clock.now = Date.now();
   const runnerServer: FastifyInstance = await buildRunnerServer(TLS, controlPlane.services);
-  await runnerServer.listen({ host: "127.0.0.1", port });
+  await listenOnHeldPort(runnerServer, portHolder);
   const admin = (await fullySignedInAdmin(controlPlane)).client;
   const adminId = (await admin.get(API_ROUTES.assignees)).json<AssignableView>().users[0]!.id;
   const actor: Actor = { userId: adminId, username: "admin", ip: "127.0.0.1", requestId: "test" };

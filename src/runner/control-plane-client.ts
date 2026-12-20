@@ -22,6 +22,7 @@ import { connect, type ConnectionOptions } from "node:tls";
 import { apiPath } from "../shared/api.js";
 import {
   BEARER_PREFIX,
+  CONTROL_PLANE_SILENT_LOOKS,
   CONTROL_PLANE_TIMEOUT_MILLISECONDS,
   HTTP_HEADERS,
   HTTP_STATUS,
@@ -32,6 +33,7 @@ import {
   TLS_MESSAGES,
   INSTALL_FETCH,
   RUNNER_MESSAGES,
+  WORK_POLL_INTERVAL_MILLISECONDS,
   type RunnerCapability,
 } from "../shared/constants.js";
 import { installDetailsSchema, type InstallAnswer, type InstallDetails } from "../shared/install.js";
@@ -80,7 +82,7 @@ const REFUSED_FOR_GOOD: readonly number[] = [HTTP_STATUS.notFound, HTTP_STATUS.c
 export const refusedForGood = (error: unknown) =>
   error instanceof ControlPlaneError && REFUSED_FOR_GOOD.includes(error.status);
 
-/** The server showed a certificate that is neither trusted here nor the one the join code names. */
+/** The server showed a certificate that is neither the one the join code names nor under an authority given here. */
 export class PinMismatchError extends Error {
   constructor() {
     super(TLS_MESSAGES.pinMismatch);
@@ -98,46 +100,73 @@ export interface ControlPlaneConnection {
   pin: string | null;
 }
 
+// A request's end, for Node and for the agent. Node keeps a request's `signal` from its agent, and raises nothing for
+// one that ends before it has a connection: without `givenUp` it waits for as long as the far end says nothing.
+interface EndingRequest extends RequestOptions {
+  givenUp: AbortSignal;
+}
+const endingWith = (signal: AbortSignal) => ({ signal, givenUp: signal });
+
 /**
- * Hands a connection to the request only once the control plane proved who it is: a certificate
- * this machine already trusts for that address (an operator's own CA), or the public key the join
- * code names. Nothing of the request is sent before that.
+ * Hands a connection to the request only once the control plane proved who it is: by the public key the join code
+ * names, or by a certificate for that address under an authority this runner was given (an operator's own CA).
+ * The authorities Node ships with vouch for nothing here: a join code would then mean no more than any of them
+ * does. Nothing of the request is sent before that.
  */
 class PinnedAgent extends Agent {
-  constructor(private readonly pin: string) {
+  constructor(
+    private readonly pin: string,
+    private readonly authorities: readonly string[],
+  ) {
     // No TLS session reuse: every connection shows its certificate again.
     super({ keepAlive: true, maxCachedSessions: 0 });
   }
 
-  override createConnection(options: RequestOptions, callback?: (error: Error | null, stream: Duplex) => void) {
-    const socket = connect({ ...(options as ConnectionOptions), rejectUnauthorized: false });
+  override createConnection(options: EndingRequest, callback?: (error: Error | null, stream: Duplex) => void) {
+    const { givenUp } = options;
+    // Checked against the given authorities alone. With none given, Node checks against its own, and is not asked.
+    const given = this.authorities.length > 0;
+    const underGiven = given ? { ca: [...this.authorities] } : {};
+    const socket = connect({ ...(options as ConnectionOptions), rejectUnauthorized: false, ...underGiven });
     const failed = (error: Error) => {
+      givenUp.removeEventListener("abort", giveUp);
       socket.destroy();
       callback?.(error, socket);
     };
+    const giveUp = () => failed(givenUp.reason as Error);
     socket.once("error", failed);
     socket.once("secureConnect", () => {
       socket.off("error", failed);
+      // The request has its connection now and ends it itself. Others use it after, whose end this is not.
+      givenUp.removeEventListener("abort", giveUp);
       const certificate = socket.getPeerX509Certificate();
       const pinned = certificate !== undefined && publicKeyPin(certificate.publicKey) === this.pin;
-      if (!socket.authorized && !pinned) {
+      const vouchedFor = given && socket.authorized;
+      if (!vouchedFor && !pinned) {
         failed(new PinMismatchError());
         return;
       }
       callback?.(null, socket);
     });
+    if (givenUp.aborted) giveUp();
+    else givenUp.addEventListener("abort", giveUp, { once: true });
     return undefined;
   }
 }
 
-const agentFor = (pin: string | null) => (pin === null ? new Agent({ keepAlive: true }) : new PinnedAgent(pin));
+const agentFor = (pin: string | null, authorities: readonly string[]) =>
+  pin === null ? new Agent({ keepAlive: true }) : new PinnedAgent(pin, authorities);
 
 /**
- * Trades a join code that works once for the token this runner made, sending no token: over TLS that shows the key
- * the code names, as every request after does.
+ * Trades a join code that works once for the token this runner made, sending no token: over TLS that knows the
+ * control plane as every request after does, by the key the code names or an authority this runner was given.
  */
-export async function redeemJoinCode(code: EnrolmentDetails, token: string): Promise<void> {
-  const agent = agentFor(code.pin);
+export async function redeemJoinCode(
+  code: EnrolmentDetails,
+  token: string,
+  authorities: readonly string[] = [],
+): Promise<void> {
+  const agent = agentFor(code.pin, authorities);
   const body: JoinRequest = { enrolment: code.enrolment, token };
   try {
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
@@ -146,7 +175,7 @@ export async function redeemJoinCode(code: EnrolmentDetails, token: string): Pro
         {
           method: "POST",
           agent,
-          signal: AbortSignal.timeout(CONTROL_PLANE_TIMEOUT_MILLISECONDS),
+          ...endingWith(AbortSignal.timeout(CONTROL_PLANE_TIMEOUT_MILLISECONDS)),
           headers: { [HTTP_HEADERS.contentType]: JSON_CONTENT_TYPE },
         },
         resolve,
@@ -172,18 +201,22 @@ export class ControlPlaneClient {
   private agent: Agent;
   private resultProtocol: Promise<void> | null = null;
   private readonly capabilities: string;
+  // Answered so far, whatever was asked and whatever the answer.
+  private answers = 0;
 
   /**
    * `reload` reads the join code again when the control plane's key changed, or it refused the token: either way
    * it may have written a new code (a new key; this machine's runner added again after it was revoked).
    * `capabilities` is what its runner can do, named on every request: none unless it says.
+   * `authorities` are those its runner was given besides its join code: none unless it says.
    */
   constructor(
     private connection: ControlPlaneConnection,
     private readonly reload: (() => ControlPlaneConnection | null) | null = null,
     capabilities: readonly RunnerCapability[] = [],
+    private readonly authorities: readonly string[] = [],
   ) {
-    this.agent = agentFor(connection.pin);
+    this.agent = agentFor(connection.pin, authorities);
     this.capabilities = capabilities.join(",");
   }
 
@@ -245,7 +278,7 @@ export class ControlPlaneClient {
           {
             method: "POST",
             agent: this.agent,
-            signal,
+            ...endingWith(signal),
             headers: {
               [HTTP_HEADERS.contentType]: TAR_CONTENT_TYPE,
               [HTTP_HEADERS.runnerCapabilities]: this.capabilities,
@@ -320,8 +353,27 @@ export class ControlPlaneClient {
     return this.post(RUNNER_ROUTES.metrics, report);
   }
 
-  submitIncident(submission: IncidentSubmission, signal: AbortSignal): Promise<DecisionResponse> {
-    return this.post(RUNNER_ROUTES.incidents, submission, signal) as Promise<DecisionResponse>;
+  /**
+   * The model may take minutes over a decision, and `signal` allows for that. But a control plane that meanwhile
+   * answers nothing else either, though it is asked for work every second, is not thinking: it hangs, or is gone.
+   * It gets as long as for any other answer. Counted in looks and not by the clock, as time in which this process
+   * itself stood still says nothing of the control plane.
+   */
+  async submitIncident(submission: IncidentSubmission, signal: AbortSignal): Promise<DecisionResponse> {
+    const hangs = new AbortController();
+    let answers = this.answers;
+    let silentLooks = 0;
+    const looking = setInterval(() => {
+      silentLooks = this.answers === answers ? silentLooks + 1 : 0;
+      answers = this.answers;
+      if (silentLooks >= CONTROL_PLANE_SILENT_LOOKS) hangs.abort(new Error(RUNNER_MESSAGES.controlPlaneSilent()));
+    }, WORK_POLL_INTERVAL_MILLISECONDS);
+    try {
+      const ending = AbortSignal.any([signal, hangs.signal]);
+      return (await this.post(RUNNER_ROUTES.incidents, submission, ending)) as DecisionResponse;
+    } finally {
+      clearInterval(looking);
+    }
   }
 
   reportOutcome(incidentId: string, outcome: Outcome): Promise<unknown> {
@@ -486,14 +538,17 @@ export class ControlPlaneClient {
         {
           method,
           agent: this.agent,
-          signal,
+          ...endingWith(signal),
           headers: {
             [HTTP_HEADERS.contentType]: JSON_CONTENT_TYPE,
             [HTTP_HEADERS.runnerCapabilities]: this.capabilities,
             [HTTP_HEADERS.authorization]: `${BEARER_PREFIX}${this.connection.token}`,
           },
         },
-        resolve,
+        (response) => {
+          this.answers += 1;
+          resolve(response);
+        },
       );
       outgoing.on("error", (error) => {
         if (error instanceof PinMismatchError) {
@@ -514,7 +569,7 @@ export class ControlPlaneClient {
     }
     this.agent.destroy();
     this.connection = fresh;
-    this.agent = agentFor(fresh.pin);
+    this.agent = agentFor(fresh.pin, this.authorities);
     this.resultProtocol = null;
   }
 }

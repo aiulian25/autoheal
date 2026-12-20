@@ -1,4 +1,4 @@
-import type { ContainerControlView, HostUpdateSettingsView } from "../../shared/api.js";
+import type { ContainerControlView, HostUpdateSettingsView, OldImageView } from "../../shared/api.js";
 import {
   CONTROL_LOCK,
   DATABASE_IMAGE_NAMES,
@@ -8,6 +8,7 @@ import {
   IMAGE_CLEANUP_LOOKAHEAD_DAYS,
   IMAGE_CLEANUP_WEEKDAY,
   IMAGE_REFERENCE,
+  KEPT_IMAGE_DAYS,
   MILLISECONDS_PER_DAY,
   MINUTES_PER_HOUR,
   RESTART_CHOICE,
@@ -114,7 +115,7 @@ const weekdayOf = (day: Day) => new Date(Date.UTC(day.year, day.month - 1, day.d
 
 /**
  * Whether the host removes unused images on this local day, at `at`: on a Sunday (the month's first, for
- * monthly), far enough from the last clean-up that none runs twice in its period.
+ * monthly), far enough from the schedule's own last clean-up that none runs twice in its period.
  */
 export function cleansOn(cleanup: ImageCleanup, day: Day, at: number, lastCleanupAt: number | null): boolean {
   if (cleanup === IMAGE_CLEANUP.off || weekdayOf(day) !== IMAGE_CLEANUP_WEEKDAY) {
@@ -124,6 +125,15 @@ export function cleansOn(cleanup: ImageCleanup, day: Day, at: number, lastCleanu
     return false;
   }
   return lastCleanupAt === null || at - lastCleanupAt >= IMAGE_CLEANUP_GAP_DAYS[cleanup] * MILLISECONDS_PER_DAY;
+}
+
+/** The ids of the images containers ran before an update, once those have had their days for going back by hand. */
+export function imagesPastKeeping(images: readonly OldImageView[], now: number): string[] {
+  const keptSince = now - KEPT_IMAGE_DAYS * MILLISECONDS_PER_DAY;
+  // One without a time was unused already when the dashboard began to note it.
+  return images
+    .filter(({ keptByUpdate, unusedSince }) => keptByUpdate && (unusedSince ?? 0) <= keptSince)
+    .map(({ id }) => id);
 }
 
 /**

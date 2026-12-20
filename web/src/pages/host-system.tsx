@@ -1,6 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { heldBackBy, type HostHealthView, type HostMetricsView, type HostView } from "../../../src/shared/api.js";
+import {
+  heldBackBy,
+  staleHealthAt,
+  type HostHealthView,
+  type HostMetricsView,
+  type HostView,
+} from "../../../src/shared/api.js";
 import {
   HOST_KIND,
   HOST_SECTIONS,
@@ -14,7 +20,6 @@ import { TimeAgo } from "../components/common.js";
 import { CLOCK_IN_SYNC_SECONDS, CLOCK_WARNING_SECONDS, TEXT } from "../constants.js";
 import { bytes, celsius, dateTimeIn, duration, loadAverage, timeAgo } from "../format.js";
 import { hostPackagesQuery } from "../queries.js";
-import { staleHealthAt } from "./host-dial-values.js";
 
 export interface Fact {
   label: string;

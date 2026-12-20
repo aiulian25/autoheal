@@ -111,6 +111,8 @@ describe("a host's old images", () => {
     expect(screen.getByText("ghcr.io/immich-app/immich-server, without a tag")).toBeTruthy();
     expect(screen.getAllByText("cccccccccccc")).toHaveLength(2);
     expect(screen.getByText(/kept for going back to it by hand/)).toBeTruthy();
+    // So nobody removes by hand what goes without them.
+    expect(screen.getByText(/With Clean up old images on, .* removed automatically after 3 days\.$/)).toBeTruthy();
     // When it was left unused, not when its publisher built it.
     expect(screen.getByRole("columnheader", { name: "Unused since" })).toBeTruthy();
     expect(screen.queryByRole("columnheader", { name: "Built" })).toBeNull();

@@ -12,7 +12,7 @@ import type { DatabaseHandle } from "../database/connection.js";
 import { hosts, jobs, users } from "../database/schema.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import type { MetricsStore } from "../inventory/metrics-store.js";
-import { bootIdOf, type JobsService } from "../jobs/jobs-service.js";
+import { bootOf, type JobsService } from "../jobs/jobs-service.js";
 import { powerPhase, rebootProgress, type PowerProgressJob } from "./power-phase.js";
 
 export interface PowerDependencies {
@@ -48,7 +48,7 @@ export class PowerService {
         requestedBy: job.requestedBy ?? job.job.requestedByAgent ?? SYSTEM_ACTOR_LABEL,
       },
       {
-        bootId: bootIdOf(host),
+        boot: bootOf(host),
         lastSeenAt: this.lastSeenOf(host),
         docker: host.docker,
         eventStreamConnected: host.eventStreamConnected ?? false,
@@ -84,12 +84,8 @@ export class PowerService {
   }
 
   /** Whether a reboot job's host came back or refused it, for whoever is following that very job. */
-  rebootProgress(
-    job: Pick<typeof jobs.$inferSelect, "status" | "deliveredAt" | "deliveredBootId">,
-    host: HostRow,
-    now: number,
-  ) {
-    return rebootProgress(job as PowerProgressJob, { bootId: bootIdOf(host), lastSeenAt: this.lastSeenOf(host) }, now);
+  rebootProgress(job: PowerProgressJob, host: HostRow, now: number) {
+    return rebootProgress(job, { boot: bootOf(host), lastSeenAt: this.lastSeenOf(host) }, now);
   }
 
   lastSeenOf(host: HostRow): number | null {

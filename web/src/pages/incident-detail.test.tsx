@@ -41,6 +41,7 @@ const incident: IncidentDetailView = {
     knownContainers: ["paperless", "tika", "npm"],
     protectedContainers: ["npm"],
     logs: `GET /search?q=${HOSTILE}`,
+    logsProblem: null,
     composeProject: null,
     neighbours: [],
   },
@@ -135,6 +136,16 @@ describe("incident detail", () => {
     expect(screen.getByText(`The model says: ${HOSTILE}`)).toBeTruthy();
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("img[src=x]")).toBeNull();
+  });
+
+  it("says that Docker could not give the log lines, and why, with no empty box in their place", async () => {
+    const logsProblem = "Docker answered HTTP 501: configured logging driver does not support reading";
+    const { container } = renderIncident({ ...incident, report: { ...incident.report!, logs: "", logsProblem } });
+    expect(await screen.findByText(new RegExp(`without its log lines.*${logsProblem}`))).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Read the whole report" }));
+    expect(screen.getByRole("heading", { name: "State" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Every log line it sent" })).toBeNull();
+    expect([...container.querySelectorAll("pre")].filter((box) => box.textContent === "")).toEqual([]);
   });
 
   it("shows how the model reasoned when asked, as text, and offers nothing where it did not think", async () => {

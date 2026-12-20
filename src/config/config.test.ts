@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { describe, expect, it } from "vitest";
 import { runCheckConfig } from "../commands/check-config.js";
+import { ownCertificate } from "../control-plane/tls/certificate.js";
 import { encodeJoinCode } from "../shared/join-code.js";
 import { loadRunnerConfig } from "./runner-config.js";
 import { loadControlPlaneConfig } from "./control-plane-config.js";
@@ -312,6 +313,33 @@ describe("runner config", () => {
     expect(moved.enrolment?.url).toBe("https://mini.lan:9443");
     const withToken = encodeJoinCode({ url: "https://192.168.10.83:9443", token: runnerToken, pin });
     expect(loadRunnerConfig({ AUTOHEAL_JOIN: withToken }, noJoinFile).enrolment).toBeNull();
+  });
+
+  describe("the authorities a runner is given besides its join code", () => {
+    const made = (name: string) =>
+      ownCertificate(join(temporaryDirectory, name), [name], Date.now()).material.certificate.trim();
+    const given = (file: string | undefined) =>
+      loadRunnerConfig(runnerEnvironment({ NODE_EXTRA_CA_CERTS: file }), noJoinFile).givenAuthorities;
+
+    it("are the certificates in the file NODE_EXTRA_CA_CERTS names, each of them and nothing else in it", () => {
+      const [ours, theirs] = [made("ours"), made("theirs")];
+      // Shaped as a certificate is, and not one; and the start of one that never ends.
+      const notOne = `-----BEGIN CERTIFICATE-----\n${Buffer.from("not one").toString("base64")}\n-----END CERTIFICATE-----`;
+      const neverEnded = "-----BEGIN CERTIFICATE-----\nnot one";
+      const bundle = join(temporaryDirectory, "authorities.pem");
+      writeFileSync(bundle, `Ours, then theirs.\n${ours}\n${notOne}\n${neverEnded}\n${theirs}\n`);
+      expect(given(bundle)).toEqual([ours, theirs]);
+    });
+
+    it.each([
+      ["no file is named", undefined],
+      ["none is named but an empty line", ""],
+      ["the file is not there", join(temporaryDirectory, "no-such-authorities.pem")],
+      ["the file holds no certificate", keyFile],
+      ["it names a directory", temporaryDirectory],
+    ])("are none where %s", (_case, file) => {
+      expect(given(file)).toEqual([]);
+    });
   });
 
   it("needs a control plane or, on its own, an Ollama", () => {

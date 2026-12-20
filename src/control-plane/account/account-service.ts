@@ -19,7 +19,7 @@ export class AccountService {
     private readonly sessions: SessionStore,
     // The dashboard's host, in the authenticator entry's name.
     private readonly accountHost: string,
-    private readonly throttle: Pick<LoginThrottle, "retryAfterSeconds" | "record">,
+    private readonly throttle: Pick<LoginThrottle, "begin">,
   ) {}
 
   view(session: ResolvedSession): OwnAccountView {
@@ -48,12 +48,12 @@ export class AccountService {
   ): Promise<OwnAccountView> {
     const user = this.userOf(session);
     // Wrong guesses wait as at sign-in, and count with it: a borrowed session must not guess the password fast either.
-    const retryAfterSeconds = this.throttle.retryAfterSeconds(user.username, context.ip);
-    if (retryAfterSeconds > 0) {
-      throw new DomainError(API_ERRORS.tooManyAttempts, { retryAfterSeconds });
+    const attempt = this.throttle.begin(user.username, context.ip);
+    if (attempt.kind === "throttled") {
+      throw new DomainError(API_ERRORS.tooManyAttempts, { retryAfterSeconds: attempt.retryAfterSeconds });
     }
     const passwordMatches = await verifyPassword(user.passwordHash, request.currentPassword);
-    this.throttle.record(user.username, context.ip, passwordMatches);
+    attempt.end(passwordMatches);
     if (!passwordMatches) {
       throw new DomainError(API_ERRORS.wrongPassword);
     }

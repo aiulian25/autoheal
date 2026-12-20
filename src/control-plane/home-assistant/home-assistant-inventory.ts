@@ -13,12 +13,18 @@ import {
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import type { HomeFacts, HomeLogRecord } from "./home-review.js";
+import { HomeAssistantTokenRefused, type HomeAssistantClient } from "./home-assistant-client.js";
 import {
-  HomeAssistantTokenRefused,
-  isStateEntry,
-  type HomeAssistantClient,
+  areaEntrySchema,
+  deviceEntrySchema,
+  entityEntrySchema,
+  logRecordSchema,
+  stateEntrySchema,
+  type DeviceEntry,
+  type EntityEntry,
   type StateChange,
-} from "./home-assistant-client.js";
+  type StateEntry,
+} from "./home-assistant-entries.js";
 import {
   countUnavailable,
   safetyDevices,
@@ -26,10 +32,6 @@ import {
   systemOf,
   watchedDevices,
   zigbeeDevices,
-  type AreaEntry,
-  type DeviceEntry,
-  type EntityEntry,
-  type StateEntry,
 } from "./home-assistant-views.js";
 
 export interface HomeAssistantTiming {
@@ -160,7 +162,7 @@ export class HomeAssistantInventory {
 
   systemLog(): Promise<HomeLogRecord[] | null> {
     return this.connected
-      ? this.client.command<HomeLogRecord[]>(HOME_ASSISTANT_READ_COMMANDS.systemLog)
+      ? this.client.list(HOME_ASSISTANT_READ_COMMANDS.systemLog, logRecordSchema)
       : Promise.resolve(null);
   }
 
@@ -177,27 +179,29 @@ export class HomeAssistantInventory {
   }
 
   private async load() {
-    const [areas, devices, entities, states] = await Promise.all([
-      this.client.command<AreaEntry[]>(HOME_ASSISTANT_READ_COMMANDS.areas),
-      this.client.command<DeviceEntry[]>(HOME_ASSISTANT_READ_COMMANDS.devices),
-      this.client.command<EntityEntry[]>(HOME_ASSISTANT_READ_COMMANDS.entities),
-      this.client.command<StateEntry[]>(HOME_ASSISTANT_READ_COMMANDS.states),
+    const [, states] = await Promise.all([
+      this.readRegistries(),
+      this.client.list(HOME_ASSISTANT_READ_COMMANDS.states, stateEntrySchema),
     ]);
-    this.useRegistries(areas, devices, entities);
-    // One that is not a state is left out: the rest still load.
-    const usable = states.filter(isStateEntry);
-    this.states = new Map(usable.map((state) => [state.entity_id, state]));
-    usable.forEach((state) => this.passOn(state));
+    this.states = new Map(states.map((state) => [state.entity_id, state]));
+    states.forEach((state) => this.passOn(state));
+  }
+
+  // All three or none: one that cannot be read leaves the last ones as they were.
+  private async readRegistries() {
+    const [areas, devices, entities] = await Promise.all([
+      this.client.list(HOME_ASSISTANT_READ_COMMANDS.areas, areaEntrySchema),
+      this.client.list(HOME_ASSISTANT_READ_COMMANDS.devices, deviceEntrySchema),
+      this.client.list(HOME_ASSISTANT_READ_COMMANDS.entities, entityEntrySchema),
+    ]);
+    this.areas = new Map(areas.map((area) => [area.area_id, area.name]));
+    this.devices = devices;
+    this.entities = entities;
   }
 
   private async refreshRegistries() {
     try {
-      const [areas, devices, entities] = await Promise.all([
-        this.client.command<AreaEntry[]>(HOME_ASSISTANT_READ_COMMANDS.areas),
-        this.client.command<DeviceEntry[]>(HOME_ASSISTANT_READ_COMMANDS.devices),
-        this.client.command<EntityEntry[]>(HOME_ASSISTANT_READ_COMMANDS.entities),
-      ]);
-      this.useRegistries(areas, devices, entities);
+      await this.readRegistries();
     } catch (error) {
       // A dropped connection reports itself through `lost`; keep the last registries meanwhile.
       this.error = describeError(error);
@@ -208,12 +212,6 @@ export class HomeAssistantInventory {
   private registriesChanged() {
     clearTimeout(this.settleTimer ?? undefined);
     this.settleTimer = setTimeout(() => void this.refreshRegistries(), this.timing.registrySettleMilliseconds);
-  }
-
-  private useRegistries(areas: AreaEntry[], devices: DeviceEntry[], entities: EntityEntry[]) {
-    this.areas = new Map(areas.map((area) => [area.area_id, area.name]));
-    this.devices = devices;
-    this.entities = entities;
   }
 
   private apply(change: StateChange) {

@@ -26,6 +26,8 @@ export function sshRunnerConfig(
     controlPlane: { ...controlPlane, token: runner.token },
     enrolment: null,
     joinFile: null,
+    // Its control plane is the process it runs in, known by its key alone.
+    givenAuthorities: [],
     publicBaseUrl: null,
     ollama: null,
     gotify: null,

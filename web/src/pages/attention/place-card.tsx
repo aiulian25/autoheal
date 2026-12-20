@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { Link } from "react-router";
 import {
+  needsRebootNow,
   type ContainerView,
   type HomeAssistantUpdateView,
   type HostPackagesView,
@@ -26,7 +27,7 @@ import { healingPaused, hostStateText } from "../fleet-page.js";
 import { ReleaseNotes } from "../home-assistant-system.js";
 import { diskUsedPercent, fullestDisk } from "../host-dial-values.js";
 import { isWaiting } from "../host-package-rows.js";
-import { mayChangePackages, useHostPackageBusy, useHostPackageJob } from "../host-packages.js";
+import { mayChangePackages, NEEDED_REBOOT, useHostPackageBusy, useHostPackageJob } from "../host-packages.js";
 import { type HandOver, placeLink, placeName, useTaskChange } from "./attention-parts.js";
 import { DecisionRow } from "./decision-row.js";
 import { FixRow } from "./fix-row.js";
@@ -66,7 +67,18 @@ function HostTaskRow({ task, host }: { task: TaskSummaryView; host: HostView }) 
   );
 }
 
-/** A host that needs a reboot: what waits for it, the reboot itself asked in place where its .env allows, Snooze. */
+// What a reboot is for, by the host's own word; without a current one, that its word is waited for.
+function rebootReason(view: HostPackagesView): string {
+  const text = TEXT.hostPackages;
+  if (!needsRebootNow(view)) return text.waitingForHostCheck;
+  const named = text.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null);
+  return named === "" ? text.rebootUnnamed : named;
+}
+
+/**
+ * A reminder to reboot: what waits for it, the reboot itself asked in place while its host says it needs one and where
+ * its .env allows, Snooze.
+ */
 function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const change = useTaskChange(task.id);
   const packages = useQuery(hostPackagesQuery(host.id));
@@ -75,15 +87,13 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const busy = useHostPackageBusy(host.id, packages.data, packages.isError);
   const view = packages.data;
   const text = TEXT.hostPackages;
-  const details =
-    view === undefined ? "" : text.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null);
+  const needed = needsRebootNow(view);
   // The last reboot asked for since the host's last check: on its way, or what the host said.
   const lastReboot = view?.recent.find(
     (job) => job.action === JOB_ACTION.reboot && job.createdAt >= (view.checkedAt ?? 0),
   );
   const rebootLine = isWaiting(lastReboot ?? null) ? text.running : lastReboot?.outcome;
-  const reboot = () =>
-    asking.confirm(text.confirmReboot(host.label), () => run.mutate({ action: JOB_ACTION.reboot, names: [] }));
+  const reboot = () => asking.confirm(text.confirmReboot(host.label), () => run.mutate(NEEDED_REBOOT));
   return (
     <li className="update-row place-row tone-warning">
       <UpdateTile icon="power" tone="warning" />
@@ -91,13 +101,13 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
         <div className="row-title">
           <h3>{task.title}</h3>
         </div>
-        {details !== "" && <p className="row-detail">{details}</p>}
+        {view !== undefined && <p className="row-detail">{rebootReason(view)}</p>}
         {rebootLine !== undefined && rebootLine !== null && <p className="row-detail">{rebootLine}</p>}
-        {asking.question}
+        {needed && asking.question}
         <ErrorNotice error={run.error ?? change.error} />
       </div>
       <span className="row-actions">
-        {view !== undefined && mayChangePackages(view) && (
+        {view !== undefined && needed && mayChangePackages(view) && (
           <button type="button" disabled={busy} onClick={reboot}>
             {text.rebootNow}
           </button>
@@ -318,7 +328,7 @@ function HomeAssistantUpdates({ updates }: { updates: readonly HomeAssistantUpda
 }
 
 // What a host's head says after its state: its containers, a disk nearly full, a reboot waiting, its last word.
-function HostFacts({ host }: { host: HostView }) {
+function HostFacts({ host, rebootNeeded }: { host: HostView; rebootNeeded: boolean }) {
   const disk = fullestDisk(host.health);
   const filled = disk === undefined ? null : diskUsedPercent(disk);
   // A host gone quiet says when it last reported.
@@ -332,7 +342,7 @@ function HostFacts({ host }: { host: HostView }) {
           <span className="text-danger">{TEXT.attention.fullestDisk(percent(filled))}</span>
         </>
       )}
-      {host.health?.rebootRequired === true && `${TEXT.separator}${TEXT.attention.rebootWaiting}`}
+      {rebootNeeded && `${TEXT.separator}${TEXT.attention.rebootWaiting}`}
       {lastReport !== null && `${TEXT.separator}${TEXT.attention.lastReport(timeOfDay(lastReport))}`}
     </span>
   );
@@ -352,7 +362,7 @@ function PlaceHead({ place, titleId }: { place: NeedsYouPlace; titleId: string }
           {hostStateText(host)}
         </span>
       )}
-      {host !== null && <HostFacts host={host} />}
+      {host !== null && <HostFacts host={host} rebootNeeded={place.rebootNeeded} />}
       {link !== null && (
         <Link className="push small" to={link}>
           {TEXT.attention.open(name)}

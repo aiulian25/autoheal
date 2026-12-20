@@ -31,6 +31,7 @@ const facts = (overrides: Partial<PackageFacts> = {}): PackageFacts => ({
 const view = (overrides: Partial<HostPackagesView> = {}): HostPackagesView => ({
   hostId: "h1",
   rebootRequired: false,
+  rebootUnconfirmed: false,
   lifecycle: {
     release: "Ubuntu 24.04",
     status: "supported",
@@ -498,7 +499,7 @@ describe("the reboot warning", () => {
   const warning = () => <RebootWarning hostId="h1" hostLabel="Alder" />;
 
   it("says a reboot waits, and reboots once asked twice", async () => {
-    const { fetch } = show(view({ facts: facts({ rebootPackages: ["libc6"] }) }), warning());
+    const { fetch } = show(view({ rebootRequired: true, facts: facts({ rebootPackages: ["libc6"] }) }), warning());
 
     expect(await screen.findByText(/^Warning! Recent package updates/)).toBeTruthy();
     expect(screen.getByText("It waits for libc6. Kernel 6.8.0-90-generic starts at the next boot.")).toBeTruthy();
@@ -507,7 +508,25 @@ describe("the reboot warning", () => {
     expect(screen.getByRole("group", { name: /Reboot Alder now\?/ })).toBeTruthy();
     expect(posted(fetch)).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
-    await waitFor(() => expect(posted(fetch)).toEqual([{ action: "reboot", packages: [] }]));
+    await waitFor(() => expect(posted(fetch)).toEqual([{ action: "reboot", packages: [], onlyIfNeeded: true }]));
+  });
+
+  it("offers no reboot while its host restarts, says what the host said, and goes once the host is clean", async () => {
+    const { refresh } = show(view({ rebootRequired: true }), warning());
+    fireEvent.click(await screen.findByRole("button", { name: "Reboot now" }));
+    const underWay = job({ action: "reboot", status: "succeeded", createdAt: Date.now() + 1 });
+    const recent = [{ ...underWay, outcome: "Rebooting the host now." }];
+    await refresh(view({ rebootRequired: true, rebootUnconfirmed: true, recent }));
+    expect(await screen.findByText("Waiting for host check")).toBeTruthy();
+    expect(screen.getByText(/^Warning! Recent package updates/)).toBeTruthy();
+    expect(screen.getByText("Rebooting the host now.")).toBeTruthy();
+    expect(screen.queryByText(/starts at the next boot/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reboot now" })).toBeNull();
+    expect(screen.queryByRole("group", { name: /Reboot Alder now\?/ })).toBeNull();
+
+    // Its files still name a kernel: only its word counts.
+    await refresh(view());
+    await waitFor(() => expect(screen.queryByText(/^Warning!/)).toBeNull());
   });
 
   it("shows whenever the host says one is needed, and hides when asked", async () => {
