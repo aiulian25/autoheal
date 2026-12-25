@@ -21,12 +21,14 @@ import { imageTag } from "../../../src/shared/image-reference.js";
 import { handedCount, isDatabaseMajor, tagHandable, tagItem, useHandOver } from "../agent-dispatch.js";
 import { api } from "../api-client.js";
 import { NEWER_VERSIONS_SHOWN, TEXT } from "../constants.js";
+import { TAG_CHANGE_ENDED, tagChangeEndedKind, type TagChangeEndedKind } from "../text/stacks.js";
 import { useFinishedJobs, type LineJob } from "../container-motion.js";
 import { hostJobsQuery } from "../queries.js";
 import { Bar, ErrorNotice } from "./common.js";
 import { isWaiting } from "./container-actions.js";
 import { Icon } from "./icons.js";
 import { ReleaseNotesLink } from "./release-notes-link.js";
+import { UpdateFold } from "./update-card.js";
 
 const text = TEXT.containerImages;
 const STREAM_TEXT = TEXT.updateStream;
@@ -164,21 +166,21 @@ const lineAt = (step: number, words: string): TagChangeLine => ({
 });
 const ABOUT_TO_START = lineAt(FIRST_STEP, text.aboutToStart);
 const MOVED: TagChangeLine = { fraction: WHOLE, tone: TONE.moved, words: STREAM_TEXT.finished[JOB_ACTION.changeTag] };
-const NOT_MOVED: TagChangeLine = { fraction: WHOLE, tone: TONE.notMoved, words: STREAM_TEXT.didNotFinish };
+const UNDOING: TagChangeLine = { fraction: WHOLE, tone: TONE.notMoved, words: STREAM_TEXT.phases.undoing };
 const NOT_WITH_OLLAMA: TagChange = { withOllama: false, line: null };
 
 // Its job's step as its host reports it, about to start before the first, and putting the old one back in amber.
 function movingLine({ progress }: JobView): TagChangeLine {
   const phase = progress?.phase ?? null;
   if (phase === null) return ABOUT_TO_START;
-  if (phase === UPDATE_PHASE.undoing) return { ...NOT_MOVED, words: STREAM_TEXT.phases.undoing };
+  if (phase === UPDATE_PHASE.undoing) return UNDOING;
   return lineAt(TAG_CHANGE_STEP[phase] ?? FIRST_STEP, STREAM_TEXT.phases[phase]);
 }
 
 /**
  * Whether a newer version is with Ollama now, and how far its move is: its tag change on its way, at the step its host
- * reports; handed from here and about to start; or moved, until the next report takes the row away. A change that
- * ended while this page watched says how it went for a moment, and one Ollama gave back is offered again.
+ * reports; handed from here and about to start; or moved, until the next report takes the row away. One that did not
+ * move is offered again, with how its last try ended under it (`failedTry`).
  */
 function tagChangeOf(
   container: ContainerView,
@@ -189,15 +191,42 @@ function tagChangeOf(
   const changes = tagChangesOf(jobs, container);
   const moving = changes.find(isWaiting);
   if (moving !== undefined) return { withOllama: true, line: movingLine(moving) };
-  if (ended !== undefined) {
-    const moved = ended.status === JOB_STATUS.succeeded;
-    return { withOllama: moved, line: moved ? MOVED : NOT_MOVED };
-  }
+  if (ended !== undefined && ended.status === JOB_STATUS.succeeded) return { withOllama: true, line: MOVED };
+  if (ended !== undefined) return NOT_WITH_OLLAMA;
   const before = handed.get(tagItem(container));
   if (before === undefined) return NOT_WITH_OLLAMA;
   const since = changes.filter((job) => !before.has(job.id));
   if (since.some((job) => job.status !== JOB_STATUS.succeeded)) return NOT_WITH_OLLAMA;
   return { withOllama: true, line: since.length === 0 ? ABOUT_TO_START : MOVED };
+}
+
+// The last try at the version a row offers, when it failed: null once a later try runs or went well, or the version
+// offered is another. The newest job comes first.
+function failedTry(container: ContainerView, jobs: readonly JobView[]): JobView | null {
+  const last = tagChangesOf(jobs, container).find((job) => job.tagChange?.tag === container.update.newerTag);
+  return last?.status === JOB_STATUS.failed ? last : null;
+}
+
+// Left needing a person is red; nothing changed, or all put back, is amber.
+const ENDED_CLASS: Record<TagChangeEndedKind, string> = {
+  blocked: "text-warning",
+  recovered: "text-warning",
+  needs_you: "text-danger",
+  unsaid: "text-warning",
+};
+
+/**
+ * How the last try at a newer version ended: which kind of end, for which version, then its host's own words why,
+ * which name the mount, the bound or the kind of file at fault and never a file.
+ */
+function LastTry({ name, job }: { name: string; job: JobView }) {
+  const kind = tagChangeEndedKind(job.tagChange?.ending);
+  return (
+    <span className="small tag-change-ended" role="group" aria-label={text.lastTryOf(name)}>
+      <strong className={ENDED_CLASS[kind]}>{TAG_CHANGE_ENDED[kind](job.tagChange?.tag ?? "")}</strong>{" "}
+      {job.outcome ?? STREAM_TEXT.didNotFinish}
+    </span>
+  );
 }
 
 /** A handed version's move as its host reports it: the bar a step at a time, and the step in words. */
@@ -300,6 +329,7 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
           {shown.map((container) => {
             const why = whyNotHandable(container);
             const change = changeOf(container);
+            const failed = change.line === null ? failedTry(container, jobs) : null;
             return (
               <li key={container.name} className="update-row newer-row">
                 <input
@@ -317,6 +347,7 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
                     {why !== null && <span className="faint"> · {why}</span>}
                   </span>
                   {change.line !== null && <TagChangeProgress name={container.name} line={change.line} />}
+                  {failed !== null && <LastTry name={container.name} job={failed} />}
                 </span>
                 <button
                   type="button"
@@ -349,8 +380,7 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
       <ErrorNotice error={handOver.error ?? ignore.error} />
       {newer.length > 0 && <p className="small muted">{text.newerHint}</p>}
       {ignored.length > 0 && (
-        <>
-          <h4>{text.ignoredTitle}</h4>
+        <UpdateFold icon="eyeSlashed" title={text.ignored(ignored.length)}>
           <ul className="update-rows">
             {ignored.map((container) => (
               <li key={container.name} className="update-row">
@@ -372,7 +402,7 @@ export function NewerVersions({ host, containers }: { host: HostView; containers
               </li>
             ))}
           </ul>
-        </>
+        </UpdateFold>
       )}
     </>
   );

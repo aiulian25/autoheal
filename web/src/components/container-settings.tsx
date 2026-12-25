@@ -268,14 +268,16 @@ function ResourceAdvice({ hostId, containerName }: { hostId: string; containerNa
   if (advice.data === undefined) {
     return null;
   }
-  const { memory, limitBytes, oomKills } = advice.data;
+  const { memory, limitBytes, oomKills, cpu } = advice.data;
   const sentences = [
     RESOURCE_ADVICE_TEXT.advice(memory),
     ...limitSentence(limitBytes),
     ...(oomKills > 0 ? [RESOURCE_ADVICE_TEXT.oomKills(oomKills)] : []),
+    ...(cpu === null ? [] : [RESOURCE_ADVICE_TEXT.throttled(cpu.limitCores, cpu.throttledPercent, cpu.suggestedCores)]),
   ];
+  const needsLook = oomKills > 0 || cpu !== null;
   return (
-    <p className={oomKills > 0 ? "notice warning small" : "muted small"} role="note">
+    <p className={needsLook ? "notice warning small" : "muted small"} role="note">
       {sentences.join(" ")}
     </p>
   );

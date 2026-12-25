@@ -9,6 +9,7 @@ import {
   installSpecSchema,
   isDeniedSource,
   looksLikeImage,
+  projectOf,
   recipesMatching,
   slugOf,
   type ImageFacts,
@@ -305,5 +306,39 @@ describe("what a person types", () => {
   it("names an app after its image", () => {
     expect(slugOf("ghcr.io/somedev/Cool_App:latest")).toBe("cool-app");
     expect(slugOf("nginx@sha256:abc")).toBe("nginx");
+  });
+});
+
+describe("the project an address points at", () => {
+  it.each([
+    ["https://github.com/someone/app", { forge: "github", owner: "someone", name: "app" }],
+    ["https://www.github.com/someone/app.git", { forge: "github", owner: "someone", name: "app" }],
+    ["https://github.com/someone/app/tree/main#readme", { forge: "github", owner: "someone", name: "app" }],
+    ["https://gitlab.com/someone/app", { forge: "gitlab", owner: "someone", name: "app" }],
+    ["https://gitlab.com/group/sub/app.git", { forge: "gitlab", owner: "group/sub", name: "app" }],
+    ["https://gitlab.com/group/sub/app/-/blob/main/README.md", { forge: "gitlab", owner: "group/sub", name: "app" }],
+    ["https://GitLab.com/someone/app/?tab=readme", { forge: "gitlab", owner: "someone", name: "app" }],
+    ["https://codeberg.org/someone/app", { forge: "codeberg", owner: "someone", name: "app" }],
+    ["https://codeberg.org/someone/app.git", { forge: "codeberg", owner: "someone", name: "app" }],
+    ["  https://codeberg.org/someone/app/src/branch/main/docs  ", { forge: "codeberg", owner: "someone", name: "app" }],
+  ])("reads %s", (address, project) => {
+    expect(projectOf(address)).toEqual(project);
+  });
+
+  it.each([
+    "https://gitlab.example.org/a/b",
+    "https://codeberg.org.example.org/a/b",
+    "https://notgithub.com/a/b",
+    "https://pages.codeberg.org/a/b",
+    "https://codeberg.org@example.org/a/b",
+    "https://example.org/github.com/a/b",
+    "https://github.com/someone",
+    "https://gitlab.com/-/profile",
+    "https://codeberg.org/some one/app",
+    "ssh://gitlab.com/a/b",
+    "gitlab.com/a/b",
+    "not an address",
+  ])("knows no project at %s", (address) => {
+    expect(projectOf(address)).toBeNull();
   });
 });

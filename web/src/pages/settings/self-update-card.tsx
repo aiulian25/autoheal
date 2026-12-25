@@ -3,6 +3,7 @@ import { API_ROUTES, type SelfUpdateView } from "../../../../src/shared/api.js";
 import { SELF_UPDATE_FINAL, SELF_UPDATE_STATUS } from "../../../../src/shared/constants.js";
 import { api } from "../../api-client.js";
 import { ErrorNotice } from "../../components/common.js";
+import { BAND_TONE, useConfirmBand } from "../../components/confirm-band.js";
 import { JOB_REFRESH_MILLISECONDS, TEXT } from "../../constants.js";
 import { shortImageId, timeAgo } from "../../format.js";
 import { selfUpdateQuery } from "../../queries.js";
@@ -38,6 +39,7 @@ export function SelfUpdateCard() {
   });
   const view = status.data;
   const words = text.selfUpdate;
+  const asking = useConfirmBand();
   if (view === undefined) {
     return <ErrorNotice error={status.error} />;
   }
@@ -69,10 +71,16 @@ export function SelfUpdateCard() {
             type="button"
             className="primary"
             disabled={start.isPending || updating(view) || view.recoveryBlocked !== null}
-            onClick={() => start.mutate()}
+            onClick={() =>
+              asking.ask(words.updateConfirm(view.reference), words.update, () => start.mutate(), {
+                tone: BAND_TONE.warning,
+                icon: "circleArrowUp",
+              })
+            }
           >
             {words.update}
           </button>
+          {asking.bandAt()}
         </>
       )}
       <ErrorNotice error={start.error} />

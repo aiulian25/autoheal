@@ -251,6 +251,9 @@ export const backupEntrySchema = z.object({
   leftOut: z.array(z.string()),
   // Made before manifests were sealed, so nothing vouches for where it would write.
   unsealed: z.boolean().default(false),
+  // What restoring it stops while it works, of what runs now. Null where that cannot be known now, as when one of it
+  // is gone, and from older runners, which do not say.
+  stops: z.array(z.string()).nullable().default(null),
 });
 export type BackupEntry = z.infer<typeof backupEntrySchema>;
 
@@ -325,6 +328,28 @@ export const BACKUP_TEXT = {
     `The data is back, and ${names} still runs the settings and image it runs now: a container that is not part of a stack keeps those in Docker, and this restore does not put them back. Check it is the version this data belongs with.`,
   settingsWiderThanRestore: (project: string, others: string) =>
     `The data is back, and ${project}'s Compose files were left as they are: they also say what ${others} is, which this restore does not cover. To put the files back too, restore the whole stack.`,
+} as const;
+
+// Each step a backup or a restore took, kept with its job and in the audit log, each after the time it took place.
+export const BACKUP_STEP = {
+  stopped: (names: string) => `Stopped ${names}.`,
+  saved: (size: string) => `Saved it: ${size}.`,
+  copyChecked: "Read the new backup back and checked it.",
+  checked: (files: number, size: string) =>
+    `Checked the backup again: ${files} ${files === 1 ? "file" : "files"}, ${size}.`,
+  safetyCopy: (size: string) => `Took the safety copy of what is there now: ${size}.`,
+  putBack: (folder: string, size: string) => `Put back ${folder}: ${size}.`,
+  dumpLoaded: (name: string, size: string, databases: string) =>
+    `Started ${name} empty and loaded its dump: ${size}, with ${databases}.`,
+  dumpNotLoaded: (name: string, reason: string) => `${name}'s dump did not load: ${reason}`,
+  safetyBack: "Put the safety copy back.",
+  filesBack: (projects: string) => `The Compose files of ${projects} are as the backup has them.`,
+  broughtUp: (project: string) => `Brought ${project} up from those files.`,
+  started: (names: string) => `Started ${names} again.`,
+  notStarted: (names: string) => `${names} did not start again.`,
+  up: (names: string) => `${names} came back up.`,
+  notUp: (names: string) => `${names} did not come back healthy.`,
+  stoppedThere: (reason: string) => `Stopped there: ${reason}`,
 } as const;
 
 export const backupReadme = (

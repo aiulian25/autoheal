@@ -54,18 +54,29 @@ export const HOST_STORAGE_TEXT = {
     removeOne: (name: string) => `Remove ${name}`,
     busy: "A container is attached to it, even if stopped: remove the container first.",
     lockedNote: "Autoheal keeps its safety records here, so it stays.",
+    // Asked in a band under the volume's row, or under the bar that acts on the ticked ones.
     ask: {
-      one: (name: string, holds: string) => `Remove ${name}? ${holds}`,
-      many: (count: number, holds: string) => `Remove ${count} volumes? ${holds}`,
-      holds: (size: string) => `Its ${size} goes for good.`,
-      holdsMany: (size: string) => `Their ${size} goes for good.`,
-      holdsUnknown: "What it holds has not been counted, and goes for good.",
-      holdsNothing: "It is empty, but someone may want it.",
+      one: (name: string) => `Remove volume ${name}?`,
+      many: (count: number) => `Remove ${count} volumes?`,
+      goesSize: (size: string) => `goes: its ${size}`,
+      goesNotCounted: "goes: what it holds, which has not been counted",
+      goesEmpty: "goes: the volume, which is empty",
+      goesThese: (names: readonly string[]) => `goes: ${new Intl.ListFormat("en").format(names)}`,
+      // What is known of several, and how many of them could not be counted: never added up as nothing.
+      goesTotal: (size: string, counted: number) =>
+        `goes: ${size} in ${counted === 1 ? "the one" : `the ${counted}`} counted`,
+      notCounted: (count: number) =>
+        `goes: what ${count === 1 ? "1 other holds" : `${count} others hold`}, not counted`,
+      madeOn: (madeBy: string, host: string) => `${madeBy} · on ${host}`,
+      onHost: (host: string) => `on ${host}`,
+      forGood: (count: number) =>
+        count === 1 ? "What it holds cannot be brought back." : "What they hold cannot be brought back.",
+      mayBeWanted: "It is empty, but someone may want it.",
       other: (tool: string) => `${tool} made it and may need it.`,
-      project: (project: string) => `Made by the Compose file of ${project}.`,
-      keep: "Keep it",
       lookInside: "Look inside",
-      remove: "Remove, data and all",
+      removeOne: "Remove volume",
+      removeOneWithData: "Remove volume and its data",
+      removeMany: (count: number) => `Remove ${count} volumes and their data`,
     },
     facts: { driver: "Driver", holds: "Holds", madeBy: "Made by", created: "Created" },
     settingsHint: "To attach or detach one, open the container's Edit settings, under Volumes and folders.",
@@ -159,10 +170,24 @@ export const HOST_STORAGE_TEXT = {
     removeOne: (name: string) => `Remove ${name}`,
     busy: "Something is running on it: take it off first.",
     lockedNote: "Docker or Autoheal needs this one, so it stays.",
-    stoppedAsk: (name: string, containers: readonly string[]) =>
-      `Remove ${name}? ${containers.join(", ")} would not start again without it.`,
-    keepIt: "Keep it",
-    removeAnyway: "Remove anyway",
+    // Asked in a band under the network's row, or under the bar or button that acts on several.
+    ask: {
+      removeOne: (name: string) => `Remove network ${name}?`,
+      removeMany: (count: number) => `Remove ${count} networks?`,
+      removeButtonOne: "Remove network",
+      removeButtonMany: (count: number) => `Remove ${count} networks`,
+      goesNetwork: "goes: the network",
+      goesThese: (names: readonly string[]) => `goes: ${new Intl.ListFormat("en").format(names)}`,
+      onHost: (host: string) => `on ${host}`,
+      nothingOn: (count: number) => (count === 1 ? "nothing is on it" : "nothing is on them"),
+      stoppedNeed: (containers: readonly string[]) =>
+        `${new Intl.ListFormat("en").format(containers)} would not start again without it.`,
+      disconnect: (container: string, network: string) => `Disconnect ${container} from ${network}?`,
+      disconnectButton: "Disconnect",
+      staysOn: (others: readonly string[]) => `stays on: ${new Intl.ListFormat("en").format(others)}`,
+      onlyNetwork: (container: string) =>
+        `This is ${container}'s only network: it will reach nothing, and nothing will reach it, until it joins another.`,
+    },
     openNetwork: "Open the network",
     facts: { driver: "Driver", addresses: "Addresses", gateway: "Gateway", internet: "Internet", madeBy: "Made by" },
     yes: "Yes",

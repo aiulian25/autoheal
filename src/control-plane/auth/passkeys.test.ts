@@ -104,7 +104,7 @@ describe("passkeys", () => {
   }
 
   it("adds one once a current code says it is you, and signs in with it alone", async () => {
-    expect(await status()).toEqual({ usable: true, offered: false });
+    expect(await status()).toEqual({ usable: true });
     expect((await admin.post(API_ROUTES.accountPasskeyOptions, { code: "000000" })).json()).toMatchObject({
       error: "wrong_code",
     });
@@ -117,7 +117,11 @@ describe("passkeys", () => {
       lastUsedAt: null,
       otherAddress: null,
     });
-    expect(await status()).toEqual({ usable: true, offered: true });
+    // With one enrolled the public answer is what it was with none: it cannot tell of it.
+    expect(await status()).toEqual({ usable: true });
+    const unsigned = await controlPlane.client().get(API_ROUTES.passkeyStatus);
+    expect(unsigned.statusCode).toBe(200);
+    expect(unsigned.body).toBe(JSON.stringify({ usable: true }));
 
     const visitor = controlPlane.client();
     const signedIn = await signIn(passkey, visitor);
@@ -263,7 +267,7 @@ describe("passkeys", () => {
 
     await resetOwner(handle, auditLog, undefined, () => undefined);
     expect((await signIn(passkey)).statusCode).toBe(401);
-    expect(await status()).toEqual({ usable: true, offered: false });
+    expect(await status()).toEqual({ usable: true });
   });
 
   it("keeps passkeys to the address they were made for, and to a name: none at an IP address", async () => {
@@ -273,11 +277,11 @@ describe("passkeys", () => {
 
     const throttle = new LoginThrottle(databaseHandle);
     const moved = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://autoheal.home.lan");
-    expect(moved.status()).toEqual({ usable: true, offered: false });
+    expect(moved.status()).toEqual({ usable: true });
     expect(moved.list(session as never)[0]!.otherAddress).toBe("localhost");
 
     const atAddress = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://192.168.10.83:8443");
-    expect(atAddress.status()).toEqual({ usable: false, offered: false });
+    expect(atAddress.status()).toEqual({ usable: false });
     await expect(atAddress.signInOptions({ ip: "192.0.2.10" })).rejects.toMatchObject({ code: "passkeys_unavailable" });
   });
 

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { API_ROUTES, apiPath, type ContainerView, type HostView } from "../../../src/shared/api.js";
 import {
   NETWORK_STATE,
@@ -10,6 +10,7 @@ import {
 } from "../../../src/shared/networks.js";
 import { api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE } from "../components/confirm-band.js";
 import { Icon } from "../components/icons.js";
 import { TEXT } from "../constants.js";
 import { hostContainersQuery } from "../queries.js";
@@ -94,6 +95,8 @@ export function NetworkPanel({
   const queryClient = useQueryClient();
   const containers = useQuery(hostContainersQuery(host.id));
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
+  // The container whose taking off this network waits for a yes, in a band under its row.
+  const [leaving, setLeaving] = useState<string | null>(null);
   const change = useMutation({
     mutationFn: async ({ names, joined }: { names: readonly string[]; joined: boolean }) => {
       for (const containerName of names) {
@@ -121,22 +124,41 @@ export function NetworkPanel({
       <Facts network={network} />
       {network.members.map((member) => {
         const others = othersOf(member.name);
+        const asked = canMove && leaving === member.name;
         return (
-          <div key={member.name} className="network-panel-row">
-            <span className="mono">{member.name}</span>
-            <span className="mono muted">{member.address || text.stopped}</span>
-            <span className="muted">{others.length > 0 ? text.alsoOn(others) : text.onlyHere}</span>
-            {canMove && (
-              <button
-                type="button"
-                className={others.length === 0 ? "warning-button" : undefined}
-                disabled={change.isPending}
-                onClick={() => change.mutate({ names: [member.name], joined: false })}
-              >
-                {text.takeOff}
-              </button>
+          <Fragment key={member.name}>
+            <div className={asked ? "network-panel-row asked-leaving" : "network-panel-row"}>
+              <span className="mono">{member.name}</span>
+              <span className="mono muted">{member.address || text.stopped}</span>
+              <span className="muted">{others.length > 0 ? text.alsoOn(others) : text.onlyHere}</span>
+              {canMove && (
+                <button
+                  type="button"
+                  className={others.length === 0 ? "warning-button" : undefined}
+                  disabled={change.isPending}
+                  onClick={() => setLeaving(member.name)}
+                >
+                  {text.takeOff}
+                </button>
+              )}
+            </div>
+            {asked && (
+              <ConfirmBand
+                title={text.ask.disconnect(member.name, network.name)}
+                tone={BAND_TONE.warning}
+                icon="x"
+                facts={others.length > 0 ? [{ tone: FACT_TONE.kept, fact: text.ask.staysOn(others) }] : []}
+                {...(others.length === 0 ? { warning: text.ask.onlyNetwork(member.name) } : {})}
+                confirmLabel={text.ask.disconnectButton}
+                busy={change.isPending}
+                onCancel={() => setLeaving(null)}
+                onConfirm={() => {
+                  setLeaving(null);
+                  change.mutate({ names: [member.name], joined: false });
+                }}
+              />
             )}
-          </div>
+          </Fragment>
         );
       })}
       {canMove && addable.length > 0 && (

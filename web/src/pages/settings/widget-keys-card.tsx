@@ -1,6 +1,6 @@
-import { useAskInPlace } from "../../components/ask-in-place.js";
+import { useConfirmBand } from "../../components/confirm-band.js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent } from "react";
+import { Fragment, type FormEvent } from "react";
 import { API_ROUTES, apiPath, type CreatedWidgetKeyView, type WidgetKeyView } from "../../../../src/shared/api.js";
 import { WIDGET_KEY_SCOPE, WIDGET_KEY_SCOPES, type WidgetKeyScope } from "../../../../src/shared/constants.js";
 import { api } from "../../api-client.js";
@@ -13,7 +13,7 @@ const text = TEXT.settingsPage;
 
 export function WidgetKeysCard({ publicBaseUrl }: { publicBaseUrl: string }) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const keys = useQuery({
     queryKey: ["widget-keys"],
     queryFn: () => api<WidgetKeyView[]>("GET", API_ROUTES.widgetKeys),
@@ -36,7 +36,14 @@ export function WidgetKeysCard({ publicBaseUrl }: { publicBaseUrl: string }) {
   };
   const created = create.data;
   const confirmRevoke = (key: WidgetKeyView) => {
-    asking.confirm(TEXT.widgetKeys.revokeConfirm(key.name), () => revoke.mutate(key.id));
+    asking.ask(
+      TEXT.widgetKeys.revokeConfirm(key.name),
+      TEXT.widgetKeys.revokeNamed(key.name),
+      () => revoke.mutate(key.id),
+      {
+        at: key.id,
+      },
+    );
   };
   return (
     <SettingsFold title={text.keys.title} state={countState(keys.data, text.keys.count)} kind="keys-card">
@@ -59,17 +66,20 @@ export function WidgetKeysCard({ publicBaseUrl }: { publicBaseUrl: string }) {
         </div>
       )}
       {keys.data?.map((key) => (
-        <div key={key.id} className="key-row">
-          <span className="mono key-name">{key.name}</span>
-          <span className="small muted">
-            {text.keys.shortScopes[key.scope]}
-            {TEXT.separator}
-            {key.lastUsedAt === null ? text.keys.neverUsed : text.keys.lastUsed(timeAgo(key.lastUsedAt))}
-          </span>
-          <button className="quiet danger" type="button" onClick={() => confirmRevoke(key)}>
-            {TEXT.widgetKeys.revoke}
-          </button>
-        </div>
+        <Fragment key={key.id}>
+          <div className="key-row">
+            <span className="mono key-name">{key.name}</span>
+            <span className="small muted">
+              {text.keys.shortScopes[key.scope]}
+              {TEXT.separator}
+              {key.lastUsedAt === null ? text.keys.neverUsed : text.keys.lastUsed(timeAgo(key.lastUsedAt))}
+            </span>
+            <button className="quiet danger" type="button" onClick={() => confirmRevoke(key)}>
+              {TEXT.widgetKeys.revoke}
+            </button>
+          </div>
+          {asking.bandAt(key.id)}
+        </Fragment>
       ))}
       <form className="key-form" onSubmit={submit}>
         <label>
@@ -89,7 +99,6 @@ export function WidgetKeysCard({ publicBaseUrl }: { publicBaseUrl: string }) {
           </span>
         </label>
       </form>
-      {asking.question}
       <ErrorNotice error={keys.error ?? create.error ?? revoke.error} />
     </SettingsFold>
   );

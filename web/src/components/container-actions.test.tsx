@@ -96,7 +96,7 @@ it("asks before removing it, wherever this browser is set to ask or not, and rem
   const actionPath = apiPath(API_ROUTES.containerActions, { hostId: HOST, containerName: container.name });
   const answer = (said: string) =>
     fireEvent.click(
-      within(screen.getByRole("group", { name: "Remove database? Volumes are kept." })).getByRole("button", {
+      within(screen.getByRole("group", { name: "Remove database?" })).getByRole("button", {
         name: said,
       }),
     );
@@ -104,11 +104,40 @@ it("asks before removing it, wherever this browser is set to ask or not, and rem
   const removed = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "remove" }) });
 
   fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.remove }));
-  answer(TEXT.no);
+  // The band the table shows: what goes, what is kept, the safe answer under the keyboard.
+  const question = screen.getByRole("group", { name: "Remove database?" });
+  expect(within(question).getByText("goes: the container")).toBeTruthy();
+  expect(within(question).getByText("kept: its volumes")).toBeTruthy();
+  expect(document.activeElement).toBe(within(question).getByRole("button", { name: "Cancel" }));
+  answer("Cancel");
   expect(state.fetch).not.toHaveBeenCalledWith(actionPath, removed);
   fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.remove }));
-  answer(TEXT.yes);
+  answer("Remove database");
   await waitFor(() => expect(state.fetch).toHaveBeenCalledWith(actionPath, removed));
+});
+it("asks before recreating it from its panel, in amber, and says it is down meanwhile", async () => {
+  const actionPath = apiPath(API_ROUTES.containerActions, { hostId: HOST, containerName: container.name });
+  const fetch = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(
+    async () => new Response("[]", { headers: { "content-type": "application/json" } }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  client.setQueryData(SESSION_QUERY_KEY, session);
+  render(
+    <QueryClientProvider client={client}>
+      <ContainerActions container={container} parked={false} tools={null} />
+    </QueryClientProvider>,
+  );
+  const recreated = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "recreate" }) });
+
+  fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.recreate }));
+  const question = screen.getByRole("group", { name: "Recreate database?" });
+  expect(question.className).toContain("ask-band-warning");
+  expect(within(question).getByRole("note").textContent).toBe(TEXT.actions.askBand.recreateMeans);
+  expect(within(question).getByText("kept: its volumes")).toBeTruthy();
+  expect(fetch).not.toHaveBeenCalledWith(actionPath, recreated);
+  fireEvent.click(within(question).getByRole("button", { name: "Recreate database" }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith(actionPath, recreated));
 });
 it("asks once before a stop where this browser is set to, and sends it only on yes", async () => {
   const actionPath = apiPath(API_ROUTES.containerActions, { hostId: HOST, containerName: container.name });
@@ -120,10 +149,10 @@ it("asks once before a stop where this browser is set to, and sends it only on y
     const asked = (action: string) => expect.objectContaining({ method: "POST", body: JSON.stringify({ action }) });
 
     fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.stop }));
-    answer(TEXT.no);
+    answer("Cancel");
     expect(state.fetch).not.toHaveBeenCalledWith(actionPath, asked("stop"));
     fireEvent.click(screen.getByRole("button", { name: TEXT.actions.names.stop }));
-    answer(TEXT.yes);
+    answer("Stop database");
     await waitFor(() => expect(state.fetch).toHaveBeenCalledWith(actionPath, asked("stop")));
 
     // A restart never asks.

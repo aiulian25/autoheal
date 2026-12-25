@@ -7,8 +7,10 @@ import {
   HTTP_STATUS,
   JOB_ACTION,
   RUNNER_MESSAGES,
+  sizeText,
 } from "../shared/constants.js";
 import {
+  BACKUP_STEP,
   BACKUP_TEXT,
   CONTAINER_BACKUP,
   COPY_COMMAND,
@@ -214,6 +216,8 @@ function setup(
     operations: new OperationCoordinator(),
   };
   const openKey = vi.fn(async () => IDENTITY);
+  // Each step report as the dashboard was told it, while the job ran.
+  const told: string[] = [];
   const backups = new ContainerBackups({
     docker,
     stacks: null,
@@ -222,9 +226,12 @@ function setup(
     helperImage: async () => "sha256:self",
     openKey,
     reportProgress: async () => undefined,
+    reportOutput: async (_jobId: string, output: string) => {
+      told.push(output);
+    },
     sleep: async () => undefined,
   } as unknown as ContainerBackupsDependencies);
-  return { backups, docker, events, asked, helperMounts, running, policies, volumes, guard, openKey };
+  return { backups, docker, events, asked, helperMounts, running, policies, volumes, guard, openKey, told };
 }
 
 const job = (over: Partial<BackupJobDetails> = {}): BackupJobDetails => ({
@@ -299,6 +306,10 @@ const IDENTITY = "AGE-SECRET-KEY";
 const sealed = (one: BackupManifest): BackupManifest => ({ ...one, seal: manifestSeal(one, IDENTITY) });
 const unchecked = (one: BackupManifest) => ({ [COPY_COMMAND.read]: () => ({ manifest: one, key: "c2VhbGVk" }) });
 const readable = (one = manifest()) => ({ [COPY_COMMAND.read]: () => ({ manifest: sealed(one), key: "c2VhbGVk" }) });
+// A job's steps as it kept them, each without the time since it began.
+const stepsOf = (output: string | undefined) =>
+  (output ?? "").split("\n").map((line) => line.replace(/^\+\d+:\d{2} {2}/, ""));
+
 // What the helper was given for each time it was asked this.
 const inputsOf = (context: ReturnType<typeof setup>, what: string) =>
   context.asked.filter((one) => one.what === what).map(({ input }) => input as Record<string, unknown>);
@@ -1412,15 +1423,57 @@ describe("restoring", () => {
     it("puts the old database back, and says why, when its dump is not the file checked", async () => {
       const context = setup({ db: DATABASE }, { answers: readable(dumped) });
       refusingToReveal(context, "dump-0.sql.age does not match its checksum.");
-      const { succeeded, outcome } = await restore(context, { target });
+      const { succeeded, outcome, output } = await restore(context, { target });
       expect(succeeded).toBe(false);
       expect(outcome).toContain("dump-0.sql.age does not match its checksum.");
+      expect(stepsOf(output).slice(-3)).toEqual([
+        BACKUP_STEP.dumpNotLoaded("db", "dump-0.sql.age does not match its checksum."),
+        BACKUP_STEP.safetyBack,
+        BACKUP_STEP.started("db"),
+      ]);
       // Back from the copy taken a moment ago, held to that copy's own first blocks as its own check read them.
       const [, safetyChecked] = inputsOf(context, COPY_COMMAND.verify);
       const [putBack] = inputsOf(context, COPY_COMMAND.restore);
       expect(putBack!.firstBlockSha256).toBe(firstBlockOf(String(safetyChecked!.folder), String(putBack!.file)));
       expect(context.running.get("db")).toBe(true);
       expect(context.backups.isBlocked("db")).toBe(false);
+    });
+
+    describe("with the app that uses it, in its Compose project", () => {
+      const fleet: Record<string, FakeContainer> = {
+        db: { ...DATABASE, project: "wiki", service: "db" },
+        app: { image: "wiki:3", project: "wiki", service: "app", mounts: [FOLDER] },
+        files: { image: "files:1", mounts: [{ type: "bind", source: "/srv/files", target: "/srv" }] },
+      };
+
+      it("stops the app until the dump is in, then starts it again", async () => {
+        const context = setup(fleet, { answers: readable(dumped) });
+        const { succeeded, output } = await restore(context, { target });
+        expect(succeeded).toBe(true);
+        const order = (event: string) => context.events.indexOf(event);
+        expect(order("stop app")).toBeGreaterThanOrEqual(0);
+        expect(order("stop app")).toBeLessThan(order("feed db"));
+        expect(order("feed db")).toBeLessThan(order("start app"));
+        expect(context.running.get("app")).toBe(true);
+        expect(context.policies.get("app")).toBe("always");
+        // Neither of its project nor where it keeps its data: left alone.
+        expect(context.events).not.toContain("stop files");
+        expect(stepsOf(output)).toContain(BACKUP_STEP.stopped("db, app"));
+      });
+
+      it("names the app among what restoring it stops, before anything is asked", async () => {
+        const listed = setup(fleet, {
+          answers: { [COPY_COMMAND.list]: () => ({ manifests: [{ manifest: sealed(dumped), sizeBytes: 1 }] }) },
+        });
+        const answer = await listed.backups.answer({
+          id: "r",
+          kind: "list",
+          target,
+          directory: "/var/backups/autoheal",
+          hostId: HOST,
+        });
+        expect(answer.backups?.[0]?.stops).toEqual(["db", "app"]);
+      });
     });
 
     it("passes over its dump saying a role is already there", async () => {
@@ -2129,5 +2182,69 @@ describe("after a crash", () => {
     await context.backups.recover();
     expect(context.running.get("app")).toBe(false);
     expect(context.backups.isBlocked("app")).toBe(true);
+  });
+});
+
+describe("the steps a job keeps", () => {
+  it("keeps each step of a restore after the time since it began, and tells each as it is taken", async () => {
+    const context = setup({ app: APP }, { answers: readable() });
+    const { succeeded, output } = await restore(context);
+    expect(succeeded).toBe(true);
+    for (const line of output!.split("\n")) expect(line).toMatch(/^\+\d+:\d{2} {2}\S/);
+    expect(stepsOf(output)).toEqual([
+      BACKUP_STEP.checked(1, sizeText(10)),
+      BACKUP_STEP.stopped("app"),
+      expect.stringMatching(/^Took the safety copy of what is there now: /),
+      BACKUP_STEP.putBack(FOLDER.source, sizeText(10)),
+      BACKUP_STEP.started("app"),
+      BACKUP_STEP.up("app"),
+    ]);
+    expect(context.told).toHaveLength(6);
+    expect(context.told.at(-1)).toBe(output);
+  });
+
+  it("keeps each step of a backup", async () => {
+    const context = setup({ app: APP });
+    const { succeeded, output } = await backUp(context);
+    expect(succeeded).toBe(true);
+    expect(stepsOf(output)).toEqual([
+      BACKUP_STEP.stopped("app"),
+      expect.stringMatching(/^Saved it: /),
+      BACKUP_STEP.started("app"),
+      BACKUP_STEP.copyChecked,
+    ]);
+  });
+
+  it("ends with why it went no further", async () => {
+    const context = setup({ app: APP }, { answers: { ...readable(), [COPY_COMMAND.restore]: failing("disk gone") } });
+    const { succeeded, output } = await restore(context);
+    expect(succeeded).toBe(false);
+    expect(stepsOf(output).at(-1)).toBe(BACKUP_STEP.stoppedThere("disk gone"));
+  });
+
+  it("cannot say what restoring a backup stops when one of it is gone, as that restore is refused", async () => {
+    const listed = setup(
+      { app: APP },
+      {
+        answers: {
+          [COPY_COMMAND.list]: () => ({ manifests: [{ manifest: sealed(manifest({ name: "gone" })), sizeBytes: 1 }] }),
+        },
+      },
+    );
+    const answer = await listed.backups.answer({
+      id: "r",
+      kind: "list",
+      target: { container: null, stack: "app" },
+      directory: "/var/backups/autoheal",
+      hostId: HOST,
+    });
+    expect(answer.backups?.[0]?.stops).toBeNull();
+  });
+
+  it("keeps none for one refused before it began", async () => {
+    const context = setup({ app: APP }, { answers: { ...readable(), [COPY_COMMAND.verify]: failing("corrupt") } });
+    const { succeeded, output } = await restore(context);
+    expect(succeeded).toBe(false);
+    expect(output).toBeUndefined();
   });
 });

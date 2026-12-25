@@ -3,6 +3,7 @@ import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import { HOST_KIND, JOB_ACTION, RUNNER_UPDATE_REPORT } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
+import { BAND_TONE, useConfirmBand } from "../components/confirm-band.js";
 import { RUNNER_UPDATE_COMMAND, RUNNER_UPDATE_SHOWN_MILLISECONDS, TEXT } from "../constants.js";
 import { timeAgo } from "../format.js";
 import { settingsQuery } from "../queries.js";
@@ -11,7 +12,8 @@ import { CommandBlock } from "./ssh-setup.js";
 export const isRunnerHost = (host: HostView) => (host.kind ?? HOST_KIND.runner) === HOST_KIND.runner;
 
 /** Asks a sidecar runner to replace itself with the newest image behind its own tag; what happens next once asked. */
-export function UpdateRunnerButton({ hostId, asked }: { hostId: string; asked: string }) {
+export function UpdateRunnerButton({ hostId, hostLabel, asked }: { hostId: string; hostLabel: string; asked: string }) {
+  const asking = useConfirmBand();
   const update = useMutation({
     mutationFn: () => api("POST", apiPath(API_ROUTES.hostActions, { hostId }), { action: JOB_ACTION.updateRunner }),
   });
@@ -20,9 +22,19 @@ export function UpdateRunnerButton({ hostId, asked }: { hostId: string; asked: s
   }
   return (
     <>
-      <button type="button" disabled={update.isPending} onClick={() => update.mutate()}>
+      <button
+        type="button"
+        disabled={update.isPending}
+        onClick={() =>
+          asking.ask(TEXT.ssh.updateRunnerConfirm(hostLabel), TEXT.ssh.updateRunner, () => update.mutate(), {
+            tone: BAND_TONE.warning,
+            icon: "circleArrowUp",
+          })
+        }
+      >
         {TEXT.ssh.updateRunner}
       </button>
+      {asking.bandAt()}
       <ErrorNotice error={update.error} />
     </>
   );
@@ -75,7 +87,7 @@ export function RunnerBehind({ host, warning }: { host: HostView; warning?: stri
       <p>{TEXT.ssh.runnerBehind(runner, autoheal)}</p>
       {lastUpdate !== null && <LastRunnerUpdate update={lastUpdate} />}
       <div className="card-actions">
-        <UpdateRunnerButton hostId={host.id} asked={TEXT.ssh.updateRunnerAsked} />
+        <UpdateRunnerButton hostId={host.id} hostLabel={host.label} asked={TEXT.ssh.updateRunnerAsked} />
       </div>
       <p className="muted">{TEXT.ssh.orOnHost}</p>
       <CommandBlock command={RUNNER_UPDATE_COMMAND} />

@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { sayYesToBand } from "../../test-support/confirm-band.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type SelfUpdateView } from "../../../../src/shared/api.js";
 import { SELF_UPDATE_STATUS, SELF_UPDATE_TEXT } from "../../../../src/shared/constants.js";
@@ -125,7 +126,7 @@ describe("the settings page", () => {
       ),
     );
     fireEvent.click(within(gotify).getByRole("button", { name: "Remove" }));
-    fireEvent.click(within(gotify).getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     await waitFor(() =>
       expect(fetch).toHaveBeenCalledWith(
         apiPath(API_ROUTES.integration, { kind: "gotify" }),
@@ -324,6 +325,11 @@ describe("the settings page", () => {
     expect(within(card).getByText(words.runs("aaaaaaaaaaaa", "20 minutes ago"))).toBeTruthy();
 
     fireEvent.click(within(card).getByRole("button", { name: words.update }));
+    // It names the image and says the dashboard is away meanwhile; nothing starts before the yes.
+    expect(sent(fetch, "POST", API_ROUTES.selfUpdate)).toHaveLength(0);
+    const band = sayYesToBand();
+    expect(band.getAttribute("aria-label")).toBe(`Update Autoheal to ${selfUpdate.reference} now?`);
+    expect(band.className).toContain("ask-band-warning");
     await waitFor(() => expect(sent(fetch, "POST", API_ROUTES.selfUpdate)).toHaveLength(1));
     expect(await within(card).findByText(new RegExp(SELF_UPDATE_TEXT.started))).toBeTruthy();
     // Not twice while it goes on.

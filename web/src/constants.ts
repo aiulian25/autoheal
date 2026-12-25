@@ -109,9 +109,11 @@ export const POWER_TEXT = {
   shutdown: "Shut down",
   cancel: "Cancel",
   confirm: {
-    reboot: (label: string, containers: number) =>
-      `Reboot ${label} now? Its ${containers} containers stop and start again with it. Autoheal follows it back.`,
-    shutdown: (label: string) => `Shut ${label} down? It stays off until someone powers it on.`,
+    rebootTitle: (label: string) => `Reboot ${label} now?`,
+    rebootMeans: (containers: number) =>
+      `Its ${containers} containers stop and start again with it. Autoheal follows it back.`,
+    shutdownTitle: (label: string) => `Shut ${label} down?`,
+    shutdownMeans: "It stays off until someone powers it on.",
     // The machine the dashboard itself runs on.
     dashboardToo: "The dashboard goes down with it, and is back when it is.",
     go: { reboot: "Reboot now", shutdown: "Shut down" },

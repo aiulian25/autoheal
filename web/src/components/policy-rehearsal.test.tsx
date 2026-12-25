@@ -63,7 +63,8 @@ function show(expanded = true) {
     clearLeftNetworks: false,
     nextCleanupAt: null,
     timeZone: "UTC",
-    lastCleanup: null,
+    cleanups: { scheduled: null, nightly: null, networks: null, fullDisk: null, recent: [] },
+    missedCleanup: null,
   });
   const json = (data: unknown) =>
     new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });

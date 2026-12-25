@@ -13,6 +13,7 @@ import {
   apiPath,
   type EnrolledHostView,
   type IncidentDetailView,
+  type JobView,
   type TaskDetailView,
   type TaskSummaryView,
 } from "../../shared/api.js";
@@ -391,6 +392,58 @@ describe("newer versions handed to the Ollama agent", () => {
     });
     const after = (await admin.get(apiPath(API_ROUTES.task, { taskId: task!.id }))).json<TaskDetailView>();
     expect(after.status).toBe("done");
+  });
+
+  it.each([
+    ["its runner says which", { tagEnding: "recovered" }, "recovered"],
+    ["its runner is older and does not say", {}, null],
+  ] as const)(
+    "keeps how a change that failed ended on its job and in its task, when %s",
+    async (_when, said, ending) => {
+      await report();
+      await dispatch("app", "2.1");
+      const task = await taskOf("app", "2.1");
+      let jobs: WorkResponse["jobs"] = [];
+      await vi.waitFor(async () => {
+        jobs = (await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+        expect(jobs).toHaveLength(1);
+      });
+      const outcome = "app did not come back well on the new version. The files were put back on 2.0.";
+      const answered = await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: jobs[0]!.id }), {
+        succeeded: false,
+        outcome,
+        output: null,
+        ...said,
+      });
+      expect(answered.statusCode, answered.body).toBe(204);
+
+      const job = (await admin.get(apiPath(API_ROUTES.job, { jobId: jobs[0]!.id }))).json<JobView>();
+      expect(job).toMatchObject({
+        status: "failed",
+        outcome,
+        tagChange: { tag: "2.1", ending },
+      });
+      const detail = (await admin.get(apiPath(API_ROUTES.task, { taskId: task!.id }))).json<TaskDetailView>();
+      const ended = detail.activity.find((entry) => entry.kind === "job_finished");
+      expect(ended?.data).toMatchObject({ succeeded: false, outcome, tag: "2.1", ending });
+    },
+  );
+
+  it("refuses an ending that is none of the four", async () => {
+    await report();
+    await dispatch("app", "2.1");
+    let jobs: WorkResponse["jobs"] = [];
+    await vi.waitFor(async () => {
+      jobs = (await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+      expect(jobs).toHaveLength(1);
+    });
+    const answered = await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: jobs[0]!.id }), {
+      succeeded: false,
+      outcome: "Not moved.",
+      output: null,
+      tagEnding: "<b>fine</b>",
+    });
+    expect(answered.statusCode).toBe(400);
   });
 
   it("refuses a database's new major version, a container not from Compose, a version not out, and an old runner", async () => {

@@ -1,7 +1,7 @@
 import { desc, eq, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { JobView } from "../../shared/api.js";
-import { AGENT_NAMES, FORMER_USER_LABEL, HOST_PACKAGE_LIMIT } from "../../shared/constants.js";
+import { AGENT_NAMES, FORMER_USER_LABEL, HOST_PACKAGE_LIMIT, JOB_ACTION } from "../../shared/constants.js";
 import { packageNameSchema } from "../../shared/protocol.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { hosts, jobs, users } from "../database/schema.js";
@@ -41,6 +41,10 @@ export function jobViews(databaseHandle: DatabaseHandle, condition: SQL | undefi
       output: job.output,
       packages: packagesOf(job.packagesJson),
       recoveryBackupId: job.recoveryBackupId,
+      tagChange:
+        job.action === JOB_ACTION.changeTag && job.targetTag !== null
+          ? { tag: job.targetTag, ending: job.tagEnding }
+          : null,
       // Kept in memory while it runs: the jobs service adds it.
       progress: null,
       stack: job.stackJson === null ? null : (storedStack.safeParse(JSON.parse(job.stackJson)).data?.project ?? null),

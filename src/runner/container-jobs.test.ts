@@ -1,4 +1,5 @@
 import { UPDATE_GROUP_LABEL } from "./update-group.js";
+import type { LeftBehindNetwork } from "../shared/networks.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   DELEGATED_WORK_REFUSAL,
@@ -7,6 +8,8 @@ import {
   OUTCOME_TEXT_LIMIT,
   RUNNER_UPDATE_TEXT,
   STACK_OUTCOMES,
+  PRUNE_OUTCOMES,
+  PRUNE_SIZE_NOTE,
 } from "../shared/constants.js";
 import type {
   ContainerJob,
@@ -20,7 +23,13 @@ import type {
 import { OperationCoordinator } from "./operation-coordinator.js";
 import { ContainerJobs, type ContainerJobsDependencies } from "./container-jobs.js";
 import type { SettingsWrite } from "./stacks.js";
-import type { ContainerSummary, DockerNetwork, DockerVolume, ImageSummary } from "./docker-client.js";
+import {
+  DockerError,
+  type ContainerSummary,
+  type DockerNetwork,
+  type DockerVolume,
+  type ImageSummary,
+} from "./docker-client.js";
 import { exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 
 const job = (overrides: Partial<ContainerJob>): ContainerJob => ({
@@ -56,6 +65,8 @@ const CONTAINERS: ContainerSummary[] = [
   { Id: "c2", Names: ["/yt-dlp-web"], ImageID: "sha256:stopped", State: "exited", Status: "Exited (0)" },
 ];
 
+const IN_USE = new DockerError("Docker answered HTTP 409: image is being used by running container", 409);
+
 function jobsWith(
   overrides: {
     dryRun?: boolean;
@@ -65,6 +76,12 @@ function jobsWith(
     failRestart?: boolean;
     updateOutcome?: string;
     clearBuildCache?: boolean;
+    // What Docker answers a removal by this name with, in place of removing it; and a cache it cannot clear.
+    refuses?: (reference: string) => DockerError | null;
+    cacheFails?: boolean;
+    // An image Docker only takes the names off, so it stays on the host; and a host whose images cannot be read again.
+    onlyUntags?: (id: string) => boolean;
+    imagesUnreadable?: boolean;
     containerAccess?: boolean;
     editRefusal?: string;
     stacks?: ContainerJobsDependencies["stacks"];
@@ -81,6 +98,8 @@ function jobsWith(
   } = {},
 ) {
   const calls: string[] = [];
+  // The names and ids Docker took a removal for.
+  const gone = new Set<string>();
   const updateOptions: { allowWithoutCheckpoint?: boolean }[] = [];
   const container = exitedContainer("paperless", {
     Config: { Image: "paperless:2", Env: ["PAPERLESS_DBPASS=hunter2-but-longer"] },
@@ -110,7 +129,16 @@ function jobsWith(
       logs: async () => overrides.logs ?? "",
       allEnvironmentEntries: async () => ["DATABASE_URL=postgres://paperless:s3cr3t-password@db/paperless"],
       containerSummaries: async () => overrides.summaries ?? CONTAINERS,
-      images: async () => IMAGES,
+      // What Docker still holds: an image goes once each of its names, or its id, was removed, unless Docker only
+      // took its names off.
+      images: async () => {
+        if (overrides.imagesUnreadable && gone.size > 0) throw new DockerError("Docker answered HTTP 500", 500);
+        const went = (image: ImageSummary) => {
+          const names = (image.RepoTags ?? []).filter((name) => name !== "<none>:<none>");
+          return (names.length > 0 ? names : [image.Id]).every((reference) => gone.has(reference));
+        };
+        return IMAGES.filter((image) => !went(image) || overrides.onlyUntags?.(image.Id) === true);
+      },
       networks: async () => overrides.networks ?? [],
       createNetwork: async ({ name }) => {
         if (name === "taken") throw new Error("Docker answered HTTP 409: network taken already exists");
@@ -136,12 +164,15 @@ function jobsWith(
         calls.push(`remove volume ${name}`);
       },
       removeImage: async (reference) => {
-        if (reference === "whoami:1") {
-          throw new Error("Docker answered HTTP 409: image is being used by running container");
-        }
+        const refusal = overrides.refuses?.(reference) ?? null;
+        if (refusal !== null) throw refusal;
+        if (reference === "whoami:1") throw IN_USE;
         calls.push(`remove ${reference}`);
+        gone.add(reference);
+        return { untagged: reference.startsWith("sha256:") ? [] : [reference], deleted: [`layer-of-${reference}`] };
       },
       pruneBuildCache: async () => {
+        if (overrides.cacheFails) throw new DockerError("Docker answered HTTP 500: no space left on device", 500);
         calls.push("clear build cache");
         return 1_822_000_000;
       },
@@ -404,12 +435,153 @@ describe("ContainerJobs", () => {
   it("removes the images no container uses, by each name, and keeps each container's previous one", async () => {
     const { jobs, calls } = jobsWith();
 
+    // One of the three Docker refuses: the job is not a success, and says so before what it did remove.
     expect(await jobs.run(job({ containerName: "", action: "prune_images" }))).toEqual({
-      succeeded: true,
-      outcome: "Removed 2 images (20 MB). 1 image could not be removed.",
-      output: null,
+      succeeded: false,
+      outcome:
+        "Partly done. Removed 2 of 3 images that were unused (listed at 20 MB). Docker refused 1 image: in use again, or needed by another.",
+      output: [
+        "unused 3 · kept for going back 1 · removed 2 · gone already 0 · refused 1 · failed 0 · not confirmed 0",
+        // What Docker said it did, and that the size is the images' listed size, not space freed.
+        "Docker took off 2 names and deleted 3 images and layers.",
+        PRUNE_SIZE_NOTE,
+        "refused whoami:1: Docker answered HTTP 409: image is being used by running container",
+      ].join("\n"),
     });
     expect(calls).toEqual(["remove tika:2", "remove apache/tika:2", "remove sha256:dangling", "reported"]);
+  });
+
+  describe("a cleanup that does not all go through", () => {
+    const cleanup = job({ containerName: "", action: "prune_images" });
+
+    it("says nothing was done when Docker refuses every image, and never that none was unused", async () => {
+      const { jobs, calls } = jobsWith({ refuses: () => IN_USE });
+      const result = await jobs.run(cleanup);
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toBe(
+        "Not done. Removed 0 of 3 images that were unused (listed at 0 kB). Docker refused 3 images: in use again, or needed by another.",
+      );
+      expect(result.output?.split("\n")[0]).toBe(
+        "unused 3 · kept for going back 1 · removed 0 · gone already 0 · refused 3 · failed 0 · not confirmed 0",
+      );
+      // The host's list is read again all the same.
+      expect(calls).toEqual(["reported"]);
+    });
+
+    it("tells one gone already, one refused and one that failed apart, and succeeds only without the last two", async () => {
+      const answers: Record<string, DockerError> = {
+        "tika:2": new DockerError("Docker answered HTTP 404: No such image: tika:2", 404),
+        "apache/tika:2": new DockerError("Docker answered HTTP 404: No such image: apache/tika:2", 404),
+        "sha256:dangling": new DockerError("Docker answered HTTP 500: driver failed to remove root filesystem", 500),
+      };
+      const mixed = await jobsWith({ refuses: (reference) => answers[reference] ?? null }).jobs.run(cleanup);
+      expect(mixed.succeeded).toBe(false);
+      expect(mixed.outcome).toBe(
+        "Not done. Removed 0 of 3 images that were unused (listed at 0 kB). 1 image was gone already. Docker refused 1 image: in use again, or needed by another. 1 image could not be removed.",
+      );
+      expect(mixed.output?.split("\n")).toEqual([
+        "unused 3 · kept for going back 1 · removed 0 · gone already 1 · refused 1 · failed 1 · not confirmed 0",
+        "Docker took off 0 names and deleted 0 images and layers.",
+        PRUNE_SIZE_NOTE,
+        "refused whoami:1: Docker answered HTTP 409: image is being used by running container",
+        "failed sha256:dangling: Docker answered HTTP 500: driver failed to remove root filesystem",
+      ]);
+
+      // Gone already is no failure: with nothing refused, the run is a success.
+      const gone = await jobsWith({
+        refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+      }).jobs.run(cleanup);
+      expect(gone).toMatchObject({
+        succeeded: true,
+        outcome: "Removed 2 of 3 images that were unused (listed at 20 MB). 1 image was gone already.",
+      });
+    });
+
+    it("keeps the images it removed when the build cache then fails to clear, and still reads the list again", async () => {
+      const { jobs, calls } = jobsWith({
+        clearBuildCache: true,
+        cacheFails: true,
+        refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+      });
+      const result = await jobs.run(cleanup);
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toBe(
+        "Partly done. Removed 2 of 3 images that were unused (listed at 20 MB). 1 image was gone already. The build cache could not be cleared.",
+      );
+      expect(result.output).toContain("build cache: Docker answered HTTP 500: no space left on device");
+      expect(calls.at(-1)).toBe("reported");
+    });
+
+    it("keeps at most ten reasons, each cut short, and says how many more there were", async () => {
+      const long = new DockerError(`Docker answered HTTP 409: ${"x".repeat(500)}`, 409);
+      const many = PRUNE_OUTCOMES.counted(
+        {
+          eligible: 12,
+          kept: 0,
+          removed: 0,
+          removedBytes: 0,
+          absent: 0,
+          refused: 12,
+          failed: 0,
+          unconfirmed: 0,
+          docker: { untagged: 0, deleted: 0 },
+          cache: null,
+        },
+        Array.from({ length: 12 }, (_unused, index) => `refused image-${index}: ${long.message}`),
+      ).split("\n");
+      expect(many).toHaveLength(14);
+      expect(many[3]).toHaveLength(200);
+      expect(many.at(-1)).toBe("and 2 more");
+    });
+  });
+
+  describe("an image Docker took a removal for", () => {
+    const cleanup = job({ containerName: "", action: "prune_images" });
+
+    it("counts as removed only once it is gone from the host: one whose names only came off does not", async () => {
+      // Docker answers each request for the two-named image, yet keeps the image itself.
+      const { jobs, calls } = jobsWith({
+        onlyUntags: (id) => id === "sha256:old-tika",
+        refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+      });
+      const result = await jobs.run(cleanup);
+      expect(calls).toEqual(["remove tika:2", "remove apache/tika:2", "remove sha256:dangling", "reported"]);
+      expect(result.succeeded).toBe(false);
+      // Only the dangling one is removed, and only its own listed size is said: never the surviving image's.
+      expect(result.outcome).toBe(
+        "Partly done. Removed 1 of 3 images that were unused (listed at 8 MB). 1 image was gone already. 1 image was not confirmed gone: still on the host after Docker took the request.",
+      );
+      expect(result.output?.split("\n")).toEqual([
+        "unused 3 · kept for going back 1 · removed 1 · gone already 1 · refused 0 · failed 0 · not confirmed 1",
+        "Docker took off 2 names and deleted 3 images and layers.",
+        PRUNE_SIZE_NOTE,
+        "not confirmed tika:2: still on the host; Docker took off 2 names and deleted 2",
+      ]);
+    });
+
+    it("counts none as removed when the host's images cannot be read again to tell", async () => {
+      const result = await jobsWith({
+        imagesUnreadable: true,
+        refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+      }).jobs.run(cleanup);
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toContain("Removed 0 of 3 images that were unused (listed at 0 kB).");
+      expect(result.outcome).toContain("2 images were not confirmed gone");
+      expect(result.output).toContain("not confirmed tika:2: the host's images could not be read again");
+    });
+
+    it("says a size only as what Docker lists, and keeps the build cache's own figure apart", async () => {
+      const result = await jobsWith({
+        clearBuildCache: true,
+        refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+      }).jobs.run(cleanup);
+      expect(result).toMatchObject({
+        succeeded: true,
+        outcome:
+          "Removed 2 of 3 images that were unused (listed at 20 MB). 1 image was gone already. Cleared 1.8 GB of build cache.",
+      });
+      expect(result.output).toContain("this is not the space freed");
+    });
   });
 
   describe("volumes", () => {
@@ -554,6 +726,85 @@ describe("ContainerJobs", () => {
       expect(calls).toEqual(["remove network empty", "reported"]);
     });
 
+    describe("chosen by the clean-up", () => {
+      const COMPOSE_PROJECT = "com.docker.compose.project";
+      const left: DockerNetwork = { Name: "wiki_default", Id: "net-1", Labels: { [COMPOSE_PROJECT]: "wiki" } };
+      const chosen = { name: "wiki_default", id: "net-1", project: "wiki" };
+      const cleanUp = (leftBehind: LeftBehindNetwork[] = [chosen]): NetworkRemovalJob => ({
+        ...removalJob(["wiki_default"]),
+        requestedBy: "Autoheal",
+        removal: { names: ["wiki_default"], evenIfStoppedNeedIt: false, leftBehind },
+      });
+      const removals = (calls: readonly string[]) => calls.filter((call) => call.startsWith("remove network"));
+
+      it("removes it, by its id, while it is still the network an app left behind", async () => {
+        const { jobs, calls } = jobsWith({ networks: [left], summaries: [] });
+        expect(await jobs.run(cleanUp())).toMatchObject({ succeeded: true, outcome: "Removed wiki_default." });
+        expect(removals(calls)).toEqual(["remove network net-1"]);
+      });
+
+      it("leaves one a person made since under the same name", async () => {
+        const byHand: DockerNetwork = { Name: "wiki_default", Id: "net-2" };
+        const { jobs, calls } = jobsWith({ networks: [byHand], summaries: [] });
+        const result = await jobs.run(cleanUp());
+        expect(result).toMatchObject({
+          succeeded: true,
+          outcome: "Kept wiki_default: another network has taken its name since the clean-up chose it.",
+        });
+        expect(removals(calls)).toEqual([]);
+
+        // The same app made it again: another network all the same.
+        const remade = jobsWith({ networks: [{ ...left, Id: "net-3" }], summaries: [] });
+        expect((await remade.jobs.run(cleanUp())).outcome).toContain("another network has taken its name");
+        expect(removals(remade.calls)).toEqual([]);
+      });
+
+      it("leaves it once its app has a container here again", async () => {
+        const back: ContainerSummary = {
+          Id: "wiki",
+          Names: ["/wiki"],
+          State: "exited",
+          Status: "Exited (0)",
+          Labels: { [COMPOSE_PROJECT]: "wiki" },
+        };
+        const { jobs, calls } = jobsWith({ networks: [left], summaries: [back] });
+        expect((await jobs.run(cleanUp())).outcome).toBe("Kept wiki_default: wiki has a container here again.");
+        expect(removals(calls)).toEqual([]);
+      });
+
+      it("leaves it once a stopped container is on it, and once a running one is", async () => {
+        const stopped = jobsWith({ networks: [left], summaries: [on("old", "exited", "wiki_default")] });
+        expect((await stopped.jobs.run(cleanUp())).outcome).toBe(
+          "Kept wiki_default: old would not start again without it.",
+        );
+        expect(removals(stopped.calls)).toEqual([]);
+
+        const running = jobsWith({ networks: [left], summaries: [on("runs", "running", "wiki_default")] });
+        expect((await running.jobs.run(cleanUp())).outcome).toBe("Kept wiki_default: runs is on it now.");
+        expect(removals(running.calls)).toEqual([]);
+      });
+
+      it("leaves one the clean-up named without having chosen it, and goes by the app alone for an older report", async () => {
+        const unnamed = jobsWith({ networks: [left], summaries: [] });
+        expect((await unnamed.jobs.run(cleanUp([]))).outcome).toContain("another network has taken its name");
+        expect(removals(unnamed.calls)).toEqual([]);
+
+        // A control plane that knew no id: the app still has to be the one that made it.
+        const noId = jobsWith({ networks: [left], summaries: [] });
+        expect((await noId.jobs.run(cleanUp([{ ...chosen, id: null }]))).outcome).toBe("Removed wiki_default.");
+        const other = jobsWith({ networks: [{ ...left, Labels: { [COMPOSE_PROJECT]: "blog" } }], summaries: [] });
+        expect((await other.jobs.run(cleanUp([{ ...chosen, id: null }]))).outcome).toContain("taken its name");
+        expect(removals(other.calls)).toEqual([]);
+      });
+
+      it("still removes an empty network a person chose by name, whoever made it", async () => {
+        const byHand: DockerNetwork = { Name: "wiki_default", Id: "net-2" };
+        const { jobs, calls } = jobsWith({ networks: [byHand], summaries: [] });
+        expect((await jobs.run(removalJob(["wiki_default"]))).outcome).toBe("Removed wiki_default.");
+        expect(removals(calls)).toEqual(["remove network wiki_default"]);
+      });
+    });
+
     it("removes one a stopped container needs only when a person said so", async () => {
       const { jobs, calls } = jobsWith({ networks, summaries });
 
@@ -601,29 +852,48 @@ describe("ContainerJobs", () => {
     const { jobs, calls } = jobsWith();
     const ticked = ["sha256:paperless-before", "sha256:dangling", "sha256:taken-meanwhile", "sha256:paperless"];
 
+    // Three of the four are still unused; Docker refuses one of those, so the run is not a success.
     expect(await jobs.run(imageJob(ticked))).toEqual({
+      succeeded: false,
+      outcome:
+        "Partly done. Removed 2 of 3 images that were unused (listed at 488 MB). Docker refused 1 image: in use again, or needed by another. 1 image stayed: in use again, or gone already.",
+      output: [
+        "unused 3 · removed 2 · gone already 0 · refused 1 · failed 0 · not confirmed 0",
+        "Docker took off 1 name and deleted 2 images and layers.",
+        PRUNE_SIZE_NOTE,
+        "refused whoami:1: Docker answered HTTP 409: image is being used by running container",
+      ].join("\n"),
+    });
+
+    // With that one gone by the time it is asked for, all that could go went.
+    const allWent = await jobsWith({
+      refuses: (reference) => (reference === "whoami:1" ? new DockerError("Docker answered HTTP 404", 404) : null),
+    }).jobs.run(imageJob(ticked));
+    expect(allWent).toMatchObject({
       succeeded: true,
-      outcome: "Removed 2 images (488 MB). 2 images stayed: in use again, or gone already.",
-      output: null,
+      outcome:
+        "Removed 2 of 3 images that were unused (listed at 488 MB). 1 image was gone already. 1 image stayed: in use again, or gone already.",
     });
     expect(calls).toEqual(["remove paperless:2-autoheal-previous", "remove sha256:dangling", "reported"]);
 
     const watching = jobsWith({ dryRun: true });
-    expect((await watching.jobs.run(imageJob(ticked))).outcome).toBe("DRY RUN: would remove 3 images (492 MB).");
+    expect((await watching.jobs.run(imageJob(ticked))).outcome).toBe(
+      "DRY RUN: would remove 3 images (listed at 492 MB).",
+    );
     expect(watching.calls).toEqual([]);
   });
 
   it("clears the build cache too when the host's page says so, and only says what it would do in dry-run", async () => {
     const live = jobsWith({ clearBuildCache: true });
     expect((await live.jobs.run(job({ containerName: "", action: "prune_images" }))).outcome).toBe(
-      "Removed 2 images (20 MB). Cleared 1.8 GB of build cache. 1 image could not be removed.",
+      "Partly done. Removed 2 of 3 images that were unused (listed at 20 MB). Docker refused 1 image: in use again, or needed by another. Cleared 1.8 GB of build cache.",
     );
     expect(live.calls.slice(-2)).toEqual(["clear build cache", "reported"]);
 
     const watching = jobsWith({ dryRun: true, clearBuildCache: true });
     expect(await watching.jobs.run(job({ containerName: "", action: "prune_images" }))).toEqual({
       succeeded: false,
-      outcome: "DRY RUN: would remove 3 images (24 MB) and clear the build cache.",
+      outcome: "DRY RUN: would remove 3 images (listed at 24 MB) and clear the build cache.",
       output: null,
     });
     expect(watching.calls).toEqual([]);

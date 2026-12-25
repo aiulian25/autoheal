@@ -66,10 +66,14 @@ const KEPT = image({
 const NAMELESS = image({ id: digest("b"), repository: "ghcr.io/immich-app/immich-server", sizeBytes: 1_200_000_000 });
 const BUILT_HERE = image({ id: digest("c"), sizeBytes: 20_000_000 });
 
-function serve(view: HostImagesView, credentials: RegistryCredentialView[] = []) {
+function serve(view: HostImagesView, credentials: RegistryCredentialView[] = [], control: unknown = []) {
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const reading = (init?.method ?? "GET") === "GET";
-    const answers: Record<string, unknown> = { [IMAGES]: view, [API_ROUTES.registryCredentials]: credentials };
+    const answers: Record<string, unknown> = {
+      [apiPath(API_ROUTES.hostControl, { hostId: "h1" })]: control,
+      [IMAGES]: view,
+      [API_ROUTES.registryCredentials]: credentials,
+    };
     const answer = reading ? (answers[url] ?? []) : { id: "j1", status: "pending" };
     return new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } });
   });
@@ -120,11 +124,26 @@ describe("a host's old images", () => {
     expect(screen.queryByText("last month")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Remove ghcr.io/lmmendes/attic:2.7.0-autoheal-previous" }));
 
-    answer(
-      "Remove ghcr.io/lmmendes/attic:2.7.0-autoheal-previous from Alder? Going back to it by hand needs it: a container ran it before its last update.",
-      TEXT.yes,
-    );
+    // What goes and where, and beside the answers that an update kept it as the way back.
+    const question = screen.getByRole("group", { name: `Remove image ${KEPT.tags[0]}?` });
+    expect(within(question).getByText("goes: the image, 480 MB")).toBeTruthy();
+    expect(within(question).getByText("on Alder")).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe(TEXT.hostImages.ask.keptOne);
+    expect(document.activeElement).toBe(within(question).getByRole("button", { name: "Cancel" }));
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    fireEvent.click(within(question).getByRole("button", { name: "Remove image" }));
     await removal(fetch, [KEPT.id]);
+  });
+
+  it("says under each why it is still here and when it may first go, by the host's clean-up settings", async () => {
+    const control = { imageCleanup: "weekly", nextCleanupAt: null, timeZone: "UTC" };
+    serve({ images: [KEPT, BUILT_HERE], lastRemoval: null }, [], control);
+    show(<HostImages host={alder(false)} />);
+
+    const kept = (await screen.findByText(KEPT.tags[0]!)).closest("tr")!;
+    expect(within(kept).getByText(/^(Kept for going back until|Its days for going back are over)/)).toBeTruthy();
+    const ordinary = screen.getByRole("checkbox", { name: "Select cccccccccccc" }).closest("tr")!;
+    expect(within(ordinary).getByText("Goes with the next scheduled clean-up, if still unused.")).toBeTruthy();
   });
 
   it("removes the selected ones, or all of them, only once asked", async () => {
@@ -136,14 +155,22 @@ describe("a host's old images", () => {
     );
     fireEvent.click(screen.getByRole("checkbox", { name: "Select cccccccccccc" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove selected (2)" }));
-    answer("Remove 2 images (1.2 GB) from Alder?", TEXT.yes);
+    // None of the two was kept by an update: nothing to warn of.
+    const two = screen.getByRole("group", { name: "Remove 2 images?" });
+    expect(within(two).getByText("goes: 2 images, 1.2 GB in all")).toBeTruthy();
+    expect(within(two).queryByRole("note")).toBeNull();
+    answer("Remove 2 images?", "Remove 2 images");
     await removal(fetch, [NAMELESS.id, BUILT_HERE.id]);
 
     fireEvent.click(screen.getByRole("button", { name: "Remove all" }));
-    answer("Remove 3 images (1.7 GB) from Alder? 1 of them is kept from an update, for going back by hand.", TEXT.no);
+    const all = screen.getByRole("group", { name: "Remove 3 images?" });
+    expect(within(all).getByText("goes: 3 images, 1.7 GB in all")).toBeTruthy();
+    expect(within(all).getByRole("note").textContent).toBe("1 of them is kept from an update, for going back by hand.");
+    fireEvent.keyDown(all, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Remove 3 images?" })).toBeNull();
     fireEvent.click(screen.getByRole("checkbox", { name: "Select every image" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove selected (3)" }));
-    answer("Remove 3 images (1.7 GB) from Alder? 1 of them is kept from an update, for going back by hand.", TEXT.yes);
+    answer("Remove 3 images?", "Remove 3 images");
     await removal(fetch, [KEPT.id, NAMELESS.id, BUILT_HERE.id]);
     expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
   });
@@ -153,15 +180,15 @@ describe("a host's old images", () => {
     show(<HostImages host={alder(false)} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Remove all" }));
-    const all = screen.getByRole("group", {
-      name: "Remove 3 images (1.7 GB) from Alder? 1 of them is kept from an update, for going back by hand.",
-    });
+    const all = screen.getByRole("group", { name: "Remove 3 images?" });
     expect(screen.getByRole("group", { name: TEXT.hostImages.actions }).nextElementSibling).toBe(all);
+    expect(document.querySelector("tr.asked-first")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove cccccccccccc" }));
-    const one = screen.getByRole("group", { name: "Remove cccccccccccc from Alder?" });
+    const one = screen.getByRole("group", { name: "Remove image cccccccccccc?" });
     const row = screen.getByRole("button", { name: "Remove cccccccccccc" }).closest("tr");
     expect(row?.nextElementSibling?.contains(one)).toBe(true);
+    expect(row?.className).toContain("asked-first");
     // One question at a time: the one above has gone.
     expect(screen.queryByRole("group", { name: /Remove 3 images/ })).toBeNull();
   });

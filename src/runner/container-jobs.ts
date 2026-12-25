@@ -18,7 +18,10 @@ import {
   JOB_OUTPUT_CHARACTERS,
   JOB_VERBS,
   OUTCOME_TEXT_LIMIT,
+  HTTP_STATUS,
   PRUNE_OUTCOMES,
+  pruneComplete,
+  type PruneCounts,
   STOP_GRACE_SECONDS,
   OLD_CONTAINER_SUFFIX,
   UPDATE_PHASE,
@@ -33,7 +36,15 @@ import {
   type ContainerAction,
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
-import { isLocked, type NetworkRemoval, type NewNetwork } from "../shared/networks.js";
+import {
+  isLeftBehind,
+  isLocked,
+  isSameNetwork,
+  type LeftBehindNetwork,
+  type NetworkRemoval,
+  type NetworkReport,
+  type NewNetwork,
+} from "../shared/networks.js";
 import type {
   ContainerJob,
   ContainerSettings,
@@ -48,7 +59,13 @@ import type {
 } from "../shared/protocol.js";
 import { redactSecrets } from "../shared/redaction.js";
 import type { ActionResult, ContainerUpdater } from "./container-updater.js";
-import type { DockerClient, DockerNetwork, ImageSummary } from "./docker-client.js";
+import {
+  DockerError,
+  type DockerClient,
+  type DockerNetwork,
+  type ImageRemovalSteps,
+  type ImageSummary,
+} from "./docker-client.js";
 import type { ImageUpdateChecker } from "./image-updates.js";
 import type { RemedyGuard } from "./remedy-guard.js";
 import { networksReport } from "./networks.js";
@@ -161,6 +178,75 @@ const isBackupJob = (job: DockerJob): job is BackupJob =>
   job.action === JOB_ACTION.backupContainer || job.action === JOB_ACTION.restoreContainer;
 
 const asJobResult = ({ succeeded, outcome }: ActionResult): JobResult => ({ succeeded, outcome, output: null });
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+// Why the clean-up leaves a network it chose a moment ago, or null while it is still that network, still left behind:
+// one named by no choice of its own, one made since under the same name, one whose app or a container came back.
+function keptFromCleanUp(network: NetworkReport, chosen: readonly LeftBehindNetwork[]): string | null {
+  const expected = chosen.find(({ name }) => name === network.name);
+  if (expected === undefined || !isSameNetwork(network, expected)) return NETWORK_OUTCOMES.replaced(network.name);
+  if (isLeftBehind(network)) return null;
+  const members = network.members.map((member) => member.name);
+  if (network.members.some((member) => member.running)) return NETWORK_OUTCOMES.joined(network.name, members);
+  if (members.length > 0) return NETWORK_OUTCOMES.neededByStopped(network.name, members);
+  if (network.projectHere) return NETWORK_OUTCOMES.appBack(network.name, expected.project);
+  return NETWORK_OUTCOMES.notLeftBehind(network.name);
+}
+
+// Why an image Docker took a removal for is not counted as removed, or null when it is gone from the host: its id is
+// still listed (only names came off), or the list could not be read to tell.
+function unconfirmedReason(
+  image: ImageSummary,
+  steps: ImageRemovalSteps,
+  still: ReadonlySet<string> | { error: string },
+): string | null {
+  const name = nameOfImage(image);
+  if (!(still instanceof Set)) return PRUNE_OUTCOMES.unchecked(name, (still as { error: string }).error);
+  return still.has(image.Id) ? PRUNE_OUTCOMES.stillHere(name, steps.untagged.length, steps.deleted.length) : null;
+}
+
+// How one image's removal went: gone now, gone before its turn, refused by Docker, or failed otherwise.
+const IMAGE_WENT = { removed: "removed", absent: "absent", refused: "refused", failed: "failed" } as const;
+type ImageWent =
+  | { how: typeof IMAGE_WENT.removed | typeof IMAGE_WENT.absent; steps: ImageRemovalSteps }
+  | { how: typeof IMAGE_WENT.refused | typeof IMAGE_WENT.failed; reason: string; steps: ImageRemovalSteps };
+interface ImageRemovals {
+  // Docker took the request and the image is no longer on the host: the only ones counted as removed.
+  removed: ImageSummary[];
+  absent: number;
+  // Why, an image a line: which, and what Docker said.
+  refused: string[];
+  failed: string[];
+  // Docker took the request, yet the image is still listed, or the list could not be read to tell.
+  unconfirmed: string[];
+  // What Docker said it did, added up: names taken off, images and layers deleted.
+  docker: { untagged: number; deleted: number };
+}
+const noSteps = (): ImageRemovalSteps => ({ untagged: [], deleted: [] });
+const nameOfImage = (image: ImageSummary) => namesOf(image)[0] ?? image.Id;
+const countsOf = (
+  eligible: number,
+  kept: number | null,
+  removal: ImageRemovals,
+  cache: PruneCounts["cache"],
+): PruneCounts => ({
+  eligible,
+  kept,
+  removed: removal.removed.length,
+  removedBytes: sizeOf(removal.removed),
+  absent: removal.absent,
+  refused: removal.refused.length,
+  failed: removal.failed.length,
+  unconfirmed: removal.unconfirmed.length,
+  docker: removal.docker,
+  cache,
+});
+// Succeeded only when nothing was refused or failed; the counts and each reason stay with the job either way.
+const pruneResult = (counts: PruneCounts, removal: ImageRemovals, also: string): JobResult => ({
+  succeeded: pruneComplete(counts),
+  outcome: PRUNE_OUTCOMES.cleaned(counts) + also,
+  output: PRUNE_OUTCOMES.counted(counts, [...removal.refused, ...removal.failed, ...removal.unconfirmed]),
+});
 
 // The actions that recreate or restart a container together with those in its network.
 const GROUP_ACTIONS: ReadonlySet<string> = new Set([JOB_ACTION.update, JOB_ACTION.rollBack]);
@@ -366,7 +452,7 @@ export class ContainerJobs {
       return backups.run(job.id, job.action, job.backup).then((result) => {
         reportInventory();
         const recovery = result.recoveryBackupId === undefined ? {} : { recoveryBackupId: result.recoveryBackupId };
-        return { ...asJobResult(result), ...recovery };
+        return { ...asJobResult(result), output: result.output ?? null, ...recovery };
       });
     }
     if (isStackJob(job)) {
@@ -698,7 +784,8 @@ export class ContainerJobs {
    */
   private async pruneImages(): Promise<JobResult> {
     const { docker, settings, clearBuildCache, reportInventory } = this.dependencies;
-    const unused = (await unusedImages(docker)).filter((image) => !isKeptByUpdate(image));
+    const found = await unusedImages(docker);
+    const unused = found.filter((image) => !isKeptByUpdate(image));
     const withCache = clearBuildCache();
     if (settings.dryRun) {
       return asJobResult({
@@ -706,14 +793,20 @@ export class ContainerJobs {
         outcome: PRUNE_OUTCOMES.dryRun(unused.length, sizeOf(unused), withCache),
       });
     }
-    const removed = await this.removeEach(unused);
-    const cacheBytes = withCache ? await docker.pruneBuildCache() : null;
+    const removal = await this.removeEach(unused);
+    // A cache that will not clear takes nothing back from the images that went: both are said.
+    const cache = withCache ? await this.clearedCache() : null;
+    // Whatever went, the host's list of unused images is read again.
     reportInventory();
-    const refused = unused.length - removed.length;
-    const outcome =
-      PRUNE_OUTCOMES.pruned(removed.length, sizeOf(removed), cacheBytes) +
-      (refused > 0 ? PRUNE_OUTCOMES.refused(refused) : "");
-    return asJobResult({ succeeded: true, outcome });
+    return pruneResult(countsOf(unused.length, found.length - unused.length, removal, cache), removal, "");
+  }
+
+  private async clearedCache(): Promise<NonNullable<PruneCounts["cache"]>> {
+    try {
+      return { bytes: await this.dependencies.docker.pruneBuildCache() };
+    } catch (error) {
+      return { error: errorText(error) };
+    }
   }
 
   /**
@@ -727,36 +820,78 @@ export class ContainerJobs {
     if (settings.dryRun) {
       return asJobResult({ succeeded: false, outcome: PRUNE_OUTCOMES.dryRun(chosen.length, sizeOf(chosen), false) });
     }
-    const removed = await this.removeEach(chosen);
+    const removal = await this.removeEach(chosen);
     reportInventory();
-    const stayed = wanted.size - removed.length;
-    const outcome =
-      PRUNE_OUTCOMES.removed(removed.length, sizeOf(removed)) + (stayed > 0 ? PRUNE_OUTCOMES.stayed(stayed) : "");
-    return asJobResult({ succeeded: true, outcome });
+    // Ticked, but no longer on the host's unused list: a container took it into use, or it went already.
+    const stayed = wanted.size - chosen.length;
+    return pruneResult(
+      countsOf(chosen.length, null, removal, null),
+      removal,
+      stayed > 0 ? PRUNE_OUTCOMES.stayed(stayed) : "",
+    );
   }
 
   // One at a time, never forced: Docker refuses one a container started using meanwhile, and the others still go.
-  private async removeEach(images: readonly ImageSummary[]): Promise<ImageSummary[]> {
-    const removed: ImageSummary[] = [];
+  private async removeEach(images: readonly ImageSummary[]): Promise<ImageRemovals> {
+    const removal: ImageRemovals = {
+      removed: [],
+      absent: 0,
+      refused: [],
+      failed: [],
+      unconfirmed: [],
+      docker: { untagged: 0, deleted: 0 },
+    };
+    const taken: { image: ImageSummary; steps: ImageRemovalSteps }[] = [];
     for (const image of images) {
-      if (await this.removeImage(image)) {
-        removed.push(image);
-      }
+      const went = await this.removeImage(image);
+      removal.docker.untagged += went.steps.untagged.length;
+      removal.docker.deleted += went.steps.deleted.length;
+      if (went.how === IMAGE_WENT.removed) taken.push({ image, steps: went.steps });
+      if (went.how === IMAGE_WENT.absent) removal.absent += 1;
+      if (went.how === IMAGE_WENT.refused) removal.refused.push(went.reason);
+      if (went.how === IMAGE_WENT.failed) removal.failed.push(went.reason);
     }
-    return removed;
+    // Docker taking a request is not the image going: taking a name off deletes nothing while something else holds
+    // the image. The host's images are read again, and only one no longer among them counts as removed.
+    const still = await this.imagesStillHere();
+    for (const { image, steps } of taken) {
+      const problem = unconfirmedReason(image, steps, still);
+      if (problem === null) removal.removed.push(image);
+      else removal.unconfirmed.push(problem);
+    }
+    return removal;
   }
 
-  // By each of its names, as Docker refuses one with several by its id; one without a name goes by its id.
-  private async removeImage(image: ImageSummary): Promise<boolean> {
-    const names = namesOf(image);
+  // The ids on the host now, or why they could not be read.
+  private async imagesStillHere(): Promise<ReadonlySet<string> | { error: string }> {
     try {
-      for (const reference of names.length > 0 ? names : [image.Id]) {
-        await this.dependencies.docker.removeImage(reference);
-      }
-      return true;
-    } catch {
-      return false;
+      return new Set((await this.dependencies.docker.images()).map((image) => image.Id));
+    } catch (error) {
+      return { error: errorText(error) };
     }
+  }
+
+  // By each of its names, as Docker refuses one with several by its id; one without a name goes by its id. A name
+  // Docker no longer knows is no failure: only an image none of whose names it knew was gone already.
+  private async removeImage(image: ImageSummary): Promise<ImageWent> {
+    const names = namesOf(image);
+    const references = names.length > 0 ? names : [image.Id];
+    let removedAny = false;
+    const steps = noSteps();
+    for (const reference of references) {
+      try {
+        const did = await this.dependencies.docker.removeImage(reference);
+        steps.untagged.push(...did.untagged);
+        steps.deleted.push(...did.deleted);
+        removedAny = true;
+      } catch (error) {
+        const status = error instanceof DockerError ? error.status : null;
+        if (status === HTTP_STATUS.notFound) continue;
+        const how = status === HTTP_STATUS.conflict ? IMAGE_WENT.refused : IMAGE_WENT.failed;
+        return { how, reason: `${how} ${reference}: ${errorText(error)}`, steps };
+      }
+    }
+    return { how: removedAny ? IMAGE_WENT.removed : IMAGE_WENT.absent, steps };
   }
 
   /** Its containers are put on it one by one: one that cannot join does not undo the network. */
@@ -813,13 +948,20 @@ export class ContainerJobs {
         stayed.push(NETWORK_OUTCOMES.locked(name));
         continue;
       }
+      // The clean-up's own choice is looked at again as it is now: a person's choice is theirs, and is not.
+      const kept = removal.leftBehind === undefined ? null : keptFromCleanUp(network, removal.leftBehind);
+      if (kept !== null) {
+        stayed.push(kept);
+        continue;
+      }
       const stopped = network.members.filter((member) => !member.running).map((member) => member.name);
       if (stopped.length > 0 && !removal.evenIfStoppedNeedIt) {
         stayed.push(NETWORK_OUTCOMES.neededByStopped(name, stopped));
         continue;
       }
       try {
-        await docker.removeNetwork(name);
+        // By its id where the clean-up chose it: a name can change hands between the look and the removal.
+        await docker.removeNetwork(removal.leftBehind === undefined ? name : (network.id ?? name));
         removed.push(name);
       } catch (error) {
         failed = true;

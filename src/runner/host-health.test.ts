@@ -188,6 +188,18 @@ describe("readHostHealth", () => {
     const health = await readHostHealth({ hostRoot, filesystems: [], procRoot, packages: "off" });
 
     expect(health.disks.map((disk) => disk.path)).toEqual(["/"]);
+    // It reports nothing of that disk, and says which one, so a person can be told.
+    expect(health.disksNotInView).toEqual(["/mnt/later"]);
+  });
+
+  it("names no disk as out of its view when it sees them all, or was told which to report", async () => {
+    write(hostRoot, "proc/1/mounts", "/dev/sda2 / ext4 rw 0 0\n");
+    const seesAll = await readHostHealth({ hostRoot, filesystems: [], procRoot, packages: "off" });
+    expect(seesAll.disksNotInView).toEqual([]);
+
+    write(hostRoot, "proc/1/mounts", "/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /mnt/later ext4 rw 0 0\n");
+    const told = await readHostHealth({ hostRoot, filesystems: ["/"], procRoot, packages: "off" });
+    expect(told.disksNotInView).toEqual([]);
   });
 
   it("leaves out a boot ID it cannot read", async () => {

@@ -215,8 +215,12 @@ describe("reading a project's page", () => {
       url.endsWith("/docker/example.env")
         ? new Response("A=1")
         : new Response("", { status: 404 })) as unknown as typeof fetch;
-    expect(await readProjectSettings({ owner: "a", name: "b", folder: "docker" }, fetcher)).toBe("A=1");
-    expect(await readProjectSettings({ owner: "a", name: "b", folder: "" }, fetcher)).toBeNull();
+    expect(
+      await readProjectSettings({ forge: "github" as const, owner: "a", name: "b", folder: "docker" }, fetcher),
+    ).toBe("A=1");
+    expect(
+      await readProjectSettings({ forge: "github" as const, owner: "a", name: "b", folder: "" }, fetcher),
+    ).toBeNull();
   });
 
   it.each([
@@ -261,7 +265,7 @@ describe("reading a project's page", () => {
       asked.push(url);
       return new Response("A=1");
     }) as unknown as typeof fetch;
-    const source = { owner: "a", name: "b", folder: "docker/compose" };
+    const source = { forge: "github" as const, owner: "a", name: "b", folder: "docker/compose" };
     expect(await readProjectFile(source, "docker-compose.env", fetcher)).toBe("A=1");
     expect(asked).toEqual(["https://raw.githubusercontent.com/a/b/HEAD/docker/compose/docker-compose.env"]);
     expect(await readProjectFile(source, "../../../etc/passwd", fetcher)).toBeNull();
@@ -298,7 +302,11 @@ describe("reading a project's page", () => {
     });
     const fetcher = (async () => new Response(body)) as unknown as typeof fetch;
 
-    const text = await readProjectFile({ owner: "a", name: "b", folder: "" }, "big.env", fetcher);
+    const text = await readProjectFile(
+      { forge: "github" as const, owner: "a", name: "b", folder: "" },
+      "big.env",
+      fetcher,
+    );
 
     expect(text).toBe(PROJECT_FILE_TOO_LARGE);
     expect(pulled).toBeLessThan(PROJECT_PAGE.readCharacters + 4 * piece.length);
@@ -311,7 +319,12 @@ describe("reading a project's page", () => {
       return new Response("A=1");
     }) as unknown as typeof fetch;
 
-    await readProjectFile({ owner: "a", name: "b", folder: "" }, "a.env", fetcher, AbortSignal.abort());
+    await readProjectFile(
+      { forge: "github" as const, owner: "a", name: "b", folder: "" },
+      "a.env",
+      fetcher,
+      AbortSignal.abort(),
+    );
 
     expect(told[0]?.aborted).toBe(true);
   });
@@ -322,6 +335,101 @@ describe("reading a project's page", () => {
       candidates: ["ghcr.io/someone/app:latest", "someone/app:latest"],
     });
     expect(await readProjectPage("https://example.com/app", page({}))).toEqual({ kind: "unknownSite" });
+  });
+
+  describe("on GitLab and Codeberg", () => {
+    // Each site's own addresses, answered from what the project holds; every address asked is kept.
+    const site = (files: Record<string, string>, listing: unknown) => {
+      const asked: string[] = [];
+      const fetchFake = (async (url: string) => {
+        asked.push(url);
+        const isListing = url.includes("/repository/tree?") || url.includes("/git/trees/HEAD?");
+        if (isListing) return listing === null ? new Response("", { status: 404 }) : Response.json(listing);
+        const file = url.split("/HEAD/")[1] ?? "";
+        return file in files ? new Response(files[file]) : new Response("", { status: 404 });
+      }) as unknown as typeof fetch;
+      return { asked, fetchFake };
+    };
+    const COMPOSE = "services:\n  app:\n    image: app:1\n";
+
+    it("reads a GitLab project's README where GitLab keeps it", async () => {
+      const { asked, fetchFake } = site({ "README.md": PEEKAPING_STYLE }, []);
+      const found = await readProjectPage("https://gitlab.com/someone/app", fetchFake);
+      expect(found).toMatchObject({ kind: "found", hints: { image: "0xfurai/peekaping:latest" } });
+      expect(asked).toEqual(["https://gitlab.com/someone/app/-/raw/HEAD/README.md"]);
+    });
+
+    it("lists a GitLab project's Compose files from its list of entries, in a group within a group too", async () => {
+      const listing = [
+        { path: "selfhost", type: "tree" },
+        { path: "selfhost/app-compose.yml", type: "blob" },
+        { path: "src/main.go", type: "blob" },
+      ];
+      const { asked, fetchFake } = site({ "selfhost/app-compose.yml": COMPOSE }, listing);
+      const found = await readProjectPage("https://gitlab.com/group/sub/app/-/tree/main", fetchFake);
+      expect(found).toEqual({
+        kind: "compose",
+        text: COMPOSE,
+        files: ["selfhost/app-compose.yml"],
+        file: "selfhost/app-compose.yml",
+        folder: "selfhost",
+        forge: "gitlab",
+        owner: "group/sub",
+        name: "app",
+      });
+      expect(asked).toContain(
+        "https://gitlab.com/api/v4/projects/group%2Fsub%2Fapp/repository/tree?recursive=true&per_page=100",
+      );
+      expect(asked).toContain("https://gitlab.com/group/sub/app/-/raw/HEAD/selfhost/app-compose.yml");
+    });
+
+    it("tries the usual names where a list in pages names no Compose file: it may be past the first page", async () => {
+      const firstPage = [{ path: "src/main.go", type: "blob" }];
+      const { fetchFake } = site({ "compose.yaml": COMPOSE }, firstPage);
+      const found = await readProjectPage("https://gitlab.com/someone/app", fetchFake);
+      expect(found).toMatchObject({ kind: "compose", file: "compose.yaml", forge: "gitlab" });
+    });
+
+    it("reads a Codeberg project where Codeberg keeps it, and the files beside its Compose file", async () => {
+      const listing = { tree: [{ path: "docker-compose.yml", type: "blob" }] };
+      const { asked, fetchFake } = site({ "docker-compose.yml": COMPOSE, ".env.example": "PORT=8080\n" }, listing);
+      const found = await readProjectPage("https://codeberg.org/someone/app.git", fetchFake);
+      expect(found).toMatchObject({ kind: "compose", file: "docker-compose.yml", forge: "codeberg", owner: "someone" });
+      expect(asked).toContain("https://codeberg.org/api/v1/repos/someone/app/git/trees/HEAD?recursive=true");
+      expect(asked).toContain("https://codeberg.org/someone/app/raw/branch/HEAD/docker-compose.yml");
+      const source = { forge: "codeberg" as const, owner: "someone", name: "app", folder: "" };
+      expect(await readProjectSettings(source, fetchFake)).toBe("PORT=8080\n");
+      expect(asked.at(-1)).toMatch(/^https:\/\/codeberg\.org\/someone\/app\/raw\/branch\/HEAD\//);
+    });
+
+    it("guesses an image in each site's own registry when nothing says", async () => {
+      expect(await readProjectPage("https://gitlab.com/group/sub/app", site({}, []).fetchFake)).toEqual({
+        kind: "guess",
+        candidates: ["registry.gitlab.com/group/sub/app:latest"],
+      });
+      expect(await readProjectPage("https://codeberg.org/someone/app", site({}, { tree: [] }).fetchFake)).toEqual({
+        kind: "guess",
+        candidates: ["codeberg.org/someone/app:latest"],
+      });
+    });
+
+    it("asks nothing of any other site, even one that looks like one of these", async () => {
+      for (const address of [
+        "https://gitlab.example.org/a/b",
+        "https://git.example.org/a/b",
+        "https://gitlab.com.example.org/a/b",
+        "https://notgitlab.com/a/b",
+        "https://pages.codeberg.org/a/b",
+        "https://gitlab.com@example.org/a/b",
+        "https://example.org/gitlab.com/a/b",
+        "ftp://gitlab.com/a/b",
+        "https://gitlab.com/onlyone",
+      ]) {
+        const { asked, fetchFake } = site({}, []);
+        expect(await readProjectPage(address, fetchFake), address).toEqual({ kind: "unknownSite" });
+        expect(asked, address).toEqual([]);
+      }
+    });
   });
 
   it("copes with a site that does not answer", async () => {

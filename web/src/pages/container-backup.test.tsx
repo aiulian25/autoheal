@@ -37,6 +37,7 @@ const backup = (id: string, over: Partial<BackupEntry> = {}): BackupEntry => ({
   hasSettings: true,
   leftOut: [],
   unsealed: false,
+  stops: null,
   ...over,
 });
 
@@ -46,7 +47,7 @@ let job: object;
 
 beforeEach(() => {
   sent = [];
-  job = { id: "j1", status: JOB_STATUS.delivered, progress: null, outcome: null };
+  job = { id: "j1", status: JOB_STATUS.delivered, progress: null, outcome: null, output: null };
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -205,6 +206,42 @@ describe("restoring", () => {
     show(BACKUP_DIALOG.restore);
     await screen.findByText(text.notSealed);
     expect(screen.queryByRole("button", { name: text.restoreThis })).toBeNull();
+  });
+
+  it("names everything a restore stops while it works, not only the one restored", async () => {
+    answer = { refusal: null, backups: [backup("20261101T000000Z", { stops: ["wikijs", "wikijs-db", "files"] })] };
+    show(BACKUP_DIALOG.restore);
+    expect(await screen.findByText(text.restoreStopsThese("wikijs, wikijs-db, files"))).toBeTruthy();
+  });
+
+  it("says it stops only itself when nothing else shares its data", async () => {
+    answer = { refusal: null, backups: [backup("20261101T000000Z", { stops: ["wikijs"] })] };
+    show(BACKUP_DIALOG.restore);
+    expect(await screen.findByText(text.restoreStopsItself)).toBeTruthy();
+  });
+
+  it("shows each step as it is taken", async () => {
+    answer = { refusal: null, backups: [backup("20261101T000000Z")] };
+    job = { ...job, output: "+0:06  Stopped wikijs." };
+    show(BACKUP_DIALOG.restore);
+    fireEvent.click(await screen.findByRole("button", { name: text.restoreThis }));
+    expect(await screen.findByText("+0:06 Stopped wikijs.")).toBeTruthy();
+    expect(screen.getByText(text.canClose)).toBeTruthy();
+  });
+
+  it("keeps the steps it took under how it ended", async () => {
+    answer = { refusal: null, backups: [backup("20261101T000000Z")] };
+    job = {
+      ...job,
+      status: JOB_STATUS.succeeded,
+      outcome: "Restored.",
+      output: "+0:06  Stopped wikijs.\n+0:09  wikijs came back up.",
+    };
+    show(BACKUP_DIALOG.restore);
+    fireEvent.click(await screen.findByRole("button", { name: text.restoreThis }));
+    expect(await screen.findByText("Restored.")).toBeTruthy();
+    expect(screen.getByText(text.steps)).toBeTruthy();
+    expect(screen.getByText(/wikijs came back up\./)).toBeTruthy();
   });
 
   it("warns of an older version", async () => {

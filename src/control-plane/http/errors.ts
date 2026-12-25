@@ -105,6 +105,8 @@ const DOMAIN_ERROR_STATUS: Partial<Record<ApiErrorCode, number>> = {
   [API_ERRORS.notDispatchable]: HTTP_STATUS.unprocessableContent,
   [API_ERRORS.containerNotFound]: HTTP_STATUS.notFound,
   [API_ERRORS.restartResetUnsupported]: HTTP_STATUS.unprocessableContent,
+  [API_ERRORS.checkpointExceptionLimit]: HTTP_STATUS.conflict,
+  [API_ERRORS.checkpointExceptionNotFound]: HTTP_STATUS.notFound,
   [API_ERRORS.resultConflict]: HTTP_STATUS.conflict,
   [API_ERRORS.jobNotFound]: HTTP_STATUS.notFound,
   [API_ERRORS.jobUnavailable]: HTTP_STATUS.unprocessableContent,

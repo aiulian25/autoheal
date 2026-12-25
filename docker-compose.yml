@@ -34,8 +34,9 @@ services:
       # This machine, looked after in place. Root-equivalent: ":ro" would not make the API read-only, so it is not
       # pretended here. Without it, the dashboard runs alone and this machine needs a runner of its own.
       - /var/run/docker.sock:/var/run/docker.sock
-      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait.
-      - /:/host/root:ro
+      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait. "rslave" follows a
+      # disk the host mounts later.
+      - /:/host/root:ro,rslave
       # Any folder of the host can be mounted here the same way. This one lets Ollama read Home Assistant's
       # configuration, to explain errors and suggest automations and clean-ups: set HOME_ASSISTANT_CONFIG_PATH in
       # .env. Unset, /dev/null stands in: nothing is read, and the Home page says so. Read-only: Autoheal only

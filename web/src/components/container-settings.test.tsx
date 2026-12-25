@@ -138,6 +138,7 @@ describe("a container's settings, in the dashboard", () => {
         memory: { percentileBytes: 800 * BYTES_PER_MEBIBYTE, suggestedBytes: 1024 * BYTES_PER_MEBIBYTE, buckets: 2016 },
         limitBytes: null,
         oomKills: 3,
+        cpu: null,
       },
     );
     show();
@@ -149,8 +150,21 @@ describe("a container's settings, in the dashboard", () => {
     expect(note.className).toContain("warning");
   });
 
+  it("warns when its CPU limit holds it back, with the limit to try", async () => {
+    serve(
+      { error: null, settings },
+      { memory: null, oomKills: 0, cpu: { limitCores: 0.5, throttledPercent: 40, suggestedCores: 0.75 } },
+    );
+    show();
+    const note = await screen.findByRole("note");
+    expect(note.textContent).toContain(
+      "its limit of 0.5 CPUs held it back 40% of the time. Try 0.75 CPUs (cpus: 0.75)",
+    );
+    expect(note.className).toContain("warning");
+  });
+
   it("says a limit waits for a day of readings, and says nothing of a limit it has not read", async () => {
-    serve({ error: null, settings }, { memory: null, oomKills: 0 });
+    serve({ error: null, settings }, { memory: null, oomKills: 0, cpu: null });
     show();
     const note = await screen.findByRole("note");
     expect(note.textContent).toBe("A limit is suggested once a day of its memory readings is in.");

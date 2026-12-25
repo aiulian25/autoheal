@@ -3,7 +3,9 @@ import {
   NO_ARRANGEMENT,
   arrangedCards,
   hiddenAway,
+  forgetLegacyHostArrangements,
   keepArrangement,
+  legacyHostArrangements,
   pinnedFirst,
   shownAgain,
   storedArrangement,
@@ -56,12 +58,26 @@ describe("a page's cards as a person arranged them", () => {
     expect(window.localStorage.getItem(KEY)).toBeNull();
   });
 
-  it("keeps each host's arrangement apart from every other host's", () => {
-    keepArrangement(CARD_PAGES.host, hiddenAway(NO_ARRANGEMENT, "history"), "h1");
-    expect(storedArrangement(CARD_PAGES.host, "h1")).toEqual({ pinned: [], hidden: ["history"] });
-    expect(storedArrangement(CARD_PAGES.host, "h2")).toEqual(NO_ARRANGEMENT);
-    keepArrangement(CARD_PAGES.host, NO_ARRANGEMENT, "h1");
-    expect(window.localStorage.getItem(`${KEY}-h1`)).toBeNull();
+  it("finds what an earlier version kept per host, and removes that alone", () => {
+    const hidden = JSON.stringify({ pinned: [], hidden: ["history"] });
+    window.localStorage.setItem(`${KEY}-h1`, hidden);
+    window.localStorage.setItem(`${KEY}-h2`, "not json");
+    // None of these names a host: the page's own choice, another page's, and what is not a card choice at all.
+    window.localStorage.setItem(KEY, hidden);
+    window.localStorage.setItem(`${CARD_STORAGE_KEY_PREFIX}${CARD_PAGES.attention}`, hidden);
+    window.localStorage.setItem("autoheal-theme", "dark");
+
+    expect(legacyHostArrangements()).toEqual([
+      { hostId: "h1", arrangement: { pinned: [], hidden: ["history"] } },
+      { hostId: "h2", arrangement: NO_ARRANGEMENT },
+    ]);
+    forgetLegacyHostArrangements();
+    expect(legacyHostArrangements()).toEqual([]);
+    expect(Object.keys(window.localStorage).toSorted()).toEqual([
+      "autoheal-cards-attention",
+      "autoheal-cards-host",
+      "autoheal-theme",
+    ]);
   });
 
   it("reads anything else kept under its key as nothing arranged, and what it can of a list", () => {

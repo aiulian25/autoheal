@@ -12,6 +12,8 @@ const networkMemberSchema = z.object({
 
 export const networkReportSchema = z.object({
   name: reportedName,
+  // Docker's own id for it: a network made later under the same name has another. Older runners report none.
+  id: reportedName.optional(),
   driver: reportedName,
   subnet: reportedName.nullable(),
   gateway: reportedName.nullable(),
@@ -71,7 +73,14 @@ export const networkRemovalSchema = z.object({
   names: z.array(z.string().regex(NETWORK_NAME)).min(1).max(REPORT_LIMITS.networks),
   // A person's "remove anyway": a stopped container on it will not start again.
   evenIfStoppedNeedIt: z.boolean(),
+  // Set by the clean-up alone, never by a person's choice: each network as it was when chosen. The runner removes
+  // one only while it is still that network, still left behind by that app.
+  leftBehind: z
+    .array(z.object({ name: z.string().regex(NETWORK_NAME), id: reportedName.nullable(), project: reportedName }))
+    .max(REPORT_LIMITS.networks)
+    .optional(),
 });
+export type LeftBehindNetwork = NonNullable<z.infer<typeof networkRemovalSchema>["leftBehind"]>[number];
 export type NetworkRemoval = z.infer<typeof networkRemovalSchema>;
 
 export const NETWORK_STATE = {
@@ -102,6 +111,10 @@ export const isCleanable = (network: NetworkReport) => stateIs(network, NETWORK_
 
 /** What the nightly clean-up takes: only what Compose made and left, never one a person made and may want. */
 export const isLeftBehind = (network: NetworkReport) => stateIs(network, NETWORK_STATE.leftBehind);
+
+/** Whether a network is still the one the clean-up chose: the same one, made by the same app. */
+export const isSameNetwork = (network: NetworkReport, chosen: LeftBehindNetwork) =>
+  network.project === chosen.project && (chosen.id === null || network.id === chosen.id);
 
 /** Docker's or Autoheal's own: never removed from here. */
 export const isLocked = (network: NetworkReport) =>

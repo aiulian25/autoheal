@@ -29,6 +29,7 @@ export async function networksReport(docker: NetworkLister, selfContainerName: s
     const addresses = addressesOf(network);
     return {
       name: network.Name,
+      ...(network.Id === undefined ? {} : { id: network.Id }),
       driver: network.Driver ?? "",
       subnet: addresses?.Subnet ?? null,
       gateway: addresses?.Gateway ?? null,

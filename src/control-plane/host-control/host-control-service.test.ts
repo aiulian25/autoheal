@@ -36,6 +36,7 @@ import {
   MILLISECONDS_PER_HOUR,
   RESTART_CHOICE,
   UPDATE_CHOICE,
+  CHECKPOINT_COVERAGE,
 } from "../../shared/constants.js";
 import type { Actor } from "../audit/audit-log.js";
 import { auditEvents, hosts, ignoredVersions, users } from "../database/schema.js";
@@ -127,6 +128,8 @@ describe("what each host's page lets Autoheal do on its own", () => {
       undoFailedUpdates: [],
       clearBuildCache: false,
       restartsResetAt: {},
+      // Nothing is left out of any copy until a person says so.
+      checkpointExceptions: {},
     });
     expect((await byName("paperless")).byItself).toEqual({
       restart: "ask",
@@ -343,6 +346,7 @@ describe("what each host's page lets Autoheal do on its own", () => {
   describe("networks left behind", () => {
     const left: NetworkReport = {
       name: "wyrmrss_default",
+      id: "net-wyrm",
       driver: "bridge",
       subnet: null,
       gateway: null,
@@ -371,8 +375,203 @@ describe("what each host's page lets Autoheal do on its own", () => {
       expect(work.map(({ action }) => action)).toEqual(["prune_images", "remove_networks"]);
       expect(work[1]).toMatchObject({
         requestedBy: "Autoheal",
-        removal: { names: ["wyrmrss_default"], evenIfStoppedNeedIt: false },
+        removal: {
+          names: ["wyrmrss_default"],
+          evenIfStoppedNeedIt: false,
+          // What it chose, as it was: the runner removes it only while it is still this.
+          leftBehind: [{ name: "wyrmrss_default", id: "net-wyrm", project: "wyrmrss" }],
+        },
       });
+    });
+  });
+
+  describe("a mount a person said to leave out of copies", () => {
+    const EXCEPTIONS = apiPath(API_ROUTES.checkpointExceptions, { hostId: "", containerName: "paperless" });
+    const path = () => EXCEPTIONS.replace("/hosts//", `/hosts/${hostId}/`);
+    const SHARED = { target: "/srv/docker", source: "/srv/docker" };
+
+    it("is kept with who reviewed it and when, told to the host's runner, and covered again once withdrawn", async () => {
+      await report();
+      expect((await admin.get(path())).json()).toEqual([]);
+      expect((await report()).control?.checkpointExceptions).toEqual({});
+
+      const reviewed = await admin.put(path(), SHARED);
+      expect(reviewed.statusCode).toBe(200);
+      expect(reviewed.json()).toEqual([
+        { ...SHARED, kind: "shared_directory", reviewedBy: "admin", reviewedAt: controlPlane.clock.now },
+      ]);
+      // Only where it is mounted and from where goes to the runner, which alone decides whether it is left out.
+      expect((await report()).control?.checkpointExceptions).toEqual({
+        paperless: [{ ...SHARED, kind: "shared_directory" }],
+      });
+
+      // Reviewed again from another folder of the host: that is what is kept, once.
+      const moved = { target: "/srv/docker", source: "/mnt/projects" };
+      expect((await admin.put(path(), moved)).json()).toHaveLength(1);
+      expect((await report()).control?.checkpointExceptions).toEqual({
+        paperless: [{ ...moved, kind: "shared_directory" }],
+      });
+
+      const withdrawn = await admin.delete(`${path()}?target=${encodeURIComponent("/srv/docker")}`);
+      expect(withdrawn.json()).toEqual([]);
+      expect((await report()).control?.checkpointExceptions).toEqual({});
+      expect((await admin.delete(`${path()}?target=${encodeURIComponent("/srv/docker")}`)).json()).toEqual({
+        error: "checkpoint_exception_not_found",
+      });
+    });
+
+    it("keeps a review of its sockets and pipes apart from a review of the directory, each withdrawn on its own", async () => {
+      await report();
+      const SOCKETS = { target: "/srv/docker", source: "/srv/docker", kind: "runtime_objects" };
+      await admin.put(path(), SHARED);
+      expect((await admin.put(path(), SOCKETS)).json()).toHaveLength(2);
+      expect((await report()).control?.checkpointExceptions).toEqual({
+        paperless: expect.arrayContaining([{ ...SHARED, kind: "shared_directory" }, SOCKETS]),
+      });
+
+      const target = encodeURIComponent("/srv/docker");
+      const left = await admin.delete(`${path()}?target=${target}&kind=runtime_objects`);
+      expect(left.json()).toEqual([expect.objectContaining({ kind: "shared_directory" })]);
+      expect((await admin.put(path(), { ...SHARED, kind: "everything" })).statusCode).toBe(400);
+    });
+
+    it("takes one mount of a container the host has, and nothing else", async () => {
+      await report();
+      expect((await admin.put(path(), { target: "/srv/docker" })).statusCode).toBe(400);
+      expect((await admin.put(path(), { ...SHARED, everything: true })).statusCode).toBe(400);
+      expect((await admin.put(path(), { ...SHARED, source: "" })).statusCode).toBe(400);
+      const gone = path().replace("paperless", "no-such-container");
+      expect((await admin.put(gone, SHARED)).json()).toEqual({ error: "container_not_found" });
+      expect((await controlPlane.client().put(path(), SHARED)).statusCode).toBe(401);
+      expect((await report()).control?.checkpointExceptions).toEqual({});
+
+      for (let index = 0; index < CHECKPOINT_COVERAGE.exceptions; index += 1) {
+        expect((await admin.put(path(), { target: `/shared/${index}`, source: `/srv/${index}` })).statusCode).toBe(200);
+      }
+      expect((await admin.put(path(), SHARED)).json()).toEqual({ error: "checkpoint_exception_limit" });
+      // One already reviewed can still be reviewed again at the limit.
+      expect((await admin.put(path(), { target: "/shared/0", source: "/srv/elsewhere" })).statusCode).toBe(200);
+    });
+  });
+
+  describe("a scheduled clean-up that does not finish", () => {
+    const TWENTY_MINUTES = 20 * 60 * 1000;
+    const WINDOW_CLOSED = NEXT_SUNDAY_OPENS + 2 * MILLISECONDS_PER_HOUR + 60_000;
+    const view = () => controlPlane.services.hostControl.view(hostId);
+    const answerJob = (id: string, succeeded: boolean, outcome: string) =>
+      controlPlane.runnerApp.inject({
+        method: "POST",
+        url: apiPath(RUNNER_ROUTES.jobResult, { jobId: id }),
+        payload: { succeeded, outcome, output: null },
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const FELL_SHORT = "Partly done. Removed 1 of 2 images that were unused (listed at 8 MB).";
+    // The host reports, the schedule looks, and what it asked for is taken.
+    const attemptAt = async (moment: number) => {
+      controlPlane.clock.now = moment;
+      await report();
+      controlPlane.services.hostControl.tick();
+      controlPlane.services.hostControl.tick();
+      return (await takeWork()).filter(({ action }) => action === "prune_images");
+    };
+
+    it("is tried again in the same window after a pause, three times in all, then waits for the next window and says this one was missed", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      const [first] = await attemptAt(IN_SUNDAY_WINDOW);
+      await answerJob(first!.id, false, FELL_SHORT);
+
+      // Not at once: after its pause, and the page says when.
+      expect(await attemptAt(IN_SUNDAY_WINDOW + 60_000)).toEqual([]);
+      expect(view().nextCleanupAt).toBe(IN_SUNDAY_WINDOW + TWENTY_MINUTES);
+      const [second] = await attemptAt(IN_SUNDAY_WINDOW + TWENTY_MINUTES);
+      await answerJob(second!.id, false, FELL_SHORT);
+      const [third] = await attemptAt(IN_SUNDAY_WINDOW + 2 * TWENTY_MINUTES);
+      await answerJob(third!.id, false, FELL_SHORT);
+
+      // The window is still open, but it has had its three tries: the next start is next Sunday's.
+      expect(await attemptAt(IN_SUNDAY_WINDOW + 3 * TWENTY_MINUTES)).toEqual([]);
+      expect(view()).toMatchObject({
+        nextCleanupAt: NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY,
+        missedCleanup: null,
+      });
+
+      controlPlane.clock.now = WINDOW_CLOSED;
+      expect(view().missedCleanup).toEqual({ opensAt: NEXT_SUNDAY_OPENS, attempts: 3, lastOutcome: FELL_SHORT });
+
+      // Next Sunday it runs again, and once that one is done nothing is missed any more.
+      const [again] = await attemptAt(NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY + 60_000);
+      expect(again).toMatchObject({ action: "prune_images" });
+      await answerJob(again!.id, true, "No image was unused.");
+      expect(await attemptAt(NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY + TWENTY_MINUTES)).toEqual([]);
+      expect(view().missedCleanup).toBeNull();
+    });
+
+    it("is asked for again when its runner never collected it, and never twice while one is on its way", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      controlPlane.clock.now = IN_SUNDAY_WINDOW;
+      await report();
+      controlPlane.services.hostControl.tick();
+      // On its way: every further look asks for nothing more.
+      controlPlane.clock.now = IN_SUNDAY_WINDOW + 5 * 60_000;
+      controlPlane.services.hostControl.tick();
+      controlPlane.services.hostControl.tick();
+      expect(view().cleanups.recent).toHaveLength(1);
+
+      // Its runner never collected it and it expired: the week is not used up, and it is asked for again after the pause.
+      expect(await attemptAt(IN_SUNDAY_WINDOW + 11 * 60_000)).toEqual([]);
+      expect(view().cleanups.scheduled).toMatchObject({ status: "expired" });
+      const retried = await attemptAt(IN_SUNDAY_WINDOW + 11 * 60_000 + TWENTY_MINUTES);
+      expect(retried).toHaveLength(1);
+      expect(view().cleanups.recent).toHaveLength(2);
+    });
+
+    it("asks for no second one while the first is still at work, however long that takes", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      // Collected by its runner, and not answered yet: past the pause between tries, it is still the only one.
+      expect(await attemptAt(IN_SUNDAY_WINDOW)).toHaveLength(1);
+      expect(await attemptAt(IN_SUNDAY_WINDOW + TWENTY_MINUTES + 60_000)).toEqual([]);
+      expect(view().cleanups.recent).toHaveLength(1);
+      expect(view().cleanups.scheduled).toMatchObject({ status: "delivered" });
+    });
+
+    it("says a window was missed when the host could not act in it, but not on a host whose schedule never ran", async () => {
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      // Never ran: the Sunday before is no miss.
+      controlPlane.clock.now = NEXT_SUNDAY_OPENS - 3 * MILLISECONDS_PER_DAY;
+      expect(view().missedCleanup).toBeNull();
+
+      const [first] = await attemptAt(IN_SUNDAY_WINDOW);
+      await answerJob(first!.id, true, "No image was unused.");
+      controlPlane.clock.now = WINDOW_CLOSED;
+      expect(view().missedCleanup).toBeNull();
+
+      // The next Sunday its runner is away for the whole window: nothing is asked of it, and the page says so.
+      controlPlane.clock.now = NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY + 60_000;
+      controlPlane.services.hostControl.tick();
+      controlPlane.clock.now = WINDOW_CLOSED + 7 * MILLISECONDS_PER_DAY;
+      expect(view().missedCleanup).toEqual({
+        opensAt: NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY,
+        attempts: 0,
+        lastOutcome: null,
+      });
+      await report();
+      expect((await takeWork()).filter(({ action }) => action === "prune_images")).toEqual([]);
+    });
+
+    it("runs in the window the page names when that window runs past midnight", async () => {
+      await admin.put(API_ROUTES.hostUpdateSettings, {
+        securityInWindow: true,
+        windowStart: "23:00",
+        windowEnd: "02:00",
+      });
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      const sundayEvening = Date.UTC(2026, 9, 25, 23, 0);
+
+      // Half past midnight on Sunday is Saturday's window: nothing runs, and the page says Sunday evening.
+      expect(await attemptAt(Date.UTC(2026, 9, 25, 0, 30))).toEqual([]);
+      expect(view().nextCleanupAt).toBe(sundayEvening);
+      // Half past midnight on Monday is Sunday's window.
+      expect(await attemptAt(Date.UTC(2026, 9, 26, 0, 30))).toHaveLength(1);
     });
   });
 
@@ -399,7 +598,7 @@ describe("what each host's page lets Autoheal do on its own", () => {
     controlPlane.services.hostControl.tick();
     expect(await takeWork()).toEqual([]);
     // Days later the admin's session has long expired: read what the page would show directly.
-    expect(controlPlane.services.hostControl.view(hostId).lastCleanup).toMatchObject({
+    expect(controlPlane.services.hostControl.view(hostId).cleanups.scheduled).toMatchObject({
       status: "succeeded",
       outcome: "Removed 3 images (24 MB).",
     });
@@ -502,14 +701,27 @@ describe("what each host's page lets Autoheal do on its own", () => {
       await finishWork(atOnce!.id);
 
       const nextSunday = NEXT_SUNDAY_OPENS + 7 * MILLISECONDS_PER_DAY;
+      // The run for the full disk is its own kind: it is not the schedule's last run, which has yet to come.
       expect(controlPlane.services.hostControl.view(hostId)).toMatchObject({
-        lastCleanup: { id: atOnce!.id },
+        cleanups: { scheduled: null, fullDisk: { id: atOnce!.id }, nightly: null, networks: null },
         nextCleanupAt: nextSunday,
       });
       await reportAt(nextSunday, [earlier]);
       expect(await nightly()).toEqual([
         ["prune_images", "Autoheal", []],
         ["remove_images", "Autoheal", [earlier.id]],
+      ]);
+      // Sunday's run and the nightly removal each have their line, the full disk's keeps its own, and all three can
+      // be looked back over, newest first.
+      const { cleanups } = controlPlane.services.hostControl.view(hostId);
+      expect(cleanups.scheduled).toMatchObject({ action: "prune_images", taskId: null, createdAt: nextSunday });
+      expect(cleanups.nightly).toMatchObject({ action: "remove_images", requestedBy: "Autoheal" });
+      expect(cleanups.fullDisk?.id).toBe(atOnce!.id);
+      expect(cleanups.recent.at(-1)?.id).toBe(atOnce!.id);
+      expect(cleanups.recent.map(({ action }) => action).toSorted()).toEqual([
+        "prune_images",
+        "prune_images",
+        "remove_images",
       ]);
     });
   });

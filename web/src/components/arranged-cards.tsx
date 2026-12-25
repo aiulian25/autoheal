@@ -1,5 +1,11 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type ReactNode } from "react";
+import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
+import type { ViewPreferences } from "../../../src/shared/view-preferences.js";
+import { api } from "../api-client.js";
+import { viewPreferencesQuery } from "../queries.js";
 import {
+  NO_ARRANGEMENT,
   arrangedCards,
   hiddenAway,
   isHidden,
@@ -42,18 +48,31 @@ export interface PageArrangement {
 }
 
 /**
- * A host's page arranges that host's cards alone. The page stays drawn from one host to the next, so another host's
- * arrangement is read as its page opens.
+ * A page of its own keeps its arrangement in this browser. A host's page arranges that host's cards alone and keeps the
+ * choice with the person's account, never in the browser, where a key naming the host would outlive signing out. The
+ * page stays drawn from one host to the next, so another host's arrangement is taken as its page opens.
  */
-export function usePageArrangement(page: CardPage, owner?: string): PageArrangement {
-  const [kept, setKept] = useState(() => ({ owner, arrangement: storedArrangement(page, owner) }));
+export function usePageArrangement(page: CardPage, hostId?: string): PageArrangement {
+  const queryClient = useQueryClient();
+  const perHost = hostId !== undefined;
+  const preferences = useQuery({ ...viewPreferencesQuery, enabled: perHost });
+  // What was chosen on this page since it opened, shown at once; until then, what the browser or the account keeps.
+  const fresh = () => ({ hostId, chosen: perHost ? null : storedArrangement(page) });
+  const [kept, setKept] = useState(fresh);
   const [arranging, setArranging] = useState(false);
-  if (kept.owner !== owner) setKept({ owner, arrangement: storedArrangement(page, owner) });
+  if (kept.hostId !== hostId) setKept(fresh());
+  const save = useMutation({
+    mutationFn: ({ host, next }: { host: string; next: CardArrangement }) =>
+      api<ViewPreferences>("PUT", apiPath(API_ROUTES.accountHostCards, { hostId: host }), next),
+    onSuccess: (saved) => queryClient.setQueryData(viewPreferencesQuery.queryKey, saved),
+  });
+  const fromAccount = perHost ? preferences.data?.hostCards[hostId] : undefined;
   const change = (next: CardArrangement) => {
-    setKept({ owner, arrangement: next });
-    keepArrangement(page, next, owner);
+    setKept({ hostId, chosen: next });
+    if (!perHost) keepArrangement(page, next);
+    else if (hostId !== "") save.mutate({ host: hostId, next });
   };
-  return { arrangement: kept.arrangement, change, arranging, setArranging };
+  return { arrangement: kept.chosen ?? fromAccount ?? NO_ARRANGEMENT, change, arranging, setArranging };
 }
 
 const text = TEXT.arrange;

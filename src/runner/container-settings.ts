@@ -15,7 +15,7 @@ import {
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 import { isDeniedSource } from "../shared/install.js";
-import type { ContainerSettings, SettingsAnswer, SettingsRequest } from "../shared/protocol.js";
+import type { ContainerSettings, MountCoverage, SettingsAnswer, SettingsRequest } from "../shared/protocol.js";
 import { detailsOf, hasFixedNetworkMode, joinableNetworks } from "./container-details.js";
 import { containerAccessRefusal, type ContainerAccessSettings } from "./container-access-guard.js";
 import type { RecreateSpecification } from "./container-updater.js";
@@ -144,6 +144,8 @@ export interface SettingsReaderDependencies {
   settings: ContainerAccessSettings;
   // A network change shows on the host's page without waiting for a heartbeat.
   reportInventory?: () => void;
+  // What a copy of a container's data before a change would cover, by its name; left unsaid where it cannot be read.
+  coverage?: (name: string, details: ContainerDetails) => Promise<MountCoverage[]>;
 }
 
 /** Reads a container's settings for a person who asked, once its host lets them reach inside it. */
@@ -194,7 +196,15 @@ export class SettingsReader {
           current.Image === undefined ? [] : docker.imageHistory(current.Image).catch(() => []),
           docker.networks().catch(() => []),
         ]);
-        return { error: null, settings: null, details: detailsOf(current, processes, history, networks) };
+        const coverage = await this.dependencies.coverage?.(request.containerName, current).catch(() => undefined);
+        return {
+          error: null,
+          settings: null,
+          details: {
+            ...detailsOf(current, processes, history, networks),
+            ...(coverage === undefined ? {} : { coverage }),
+          },
+        };
       }
       const image = details.Image === undefined ? null : await docker.inspectImage(details.Image);
       return { error: null, settings: settingsOf(details, image?.Config ?? {}) };

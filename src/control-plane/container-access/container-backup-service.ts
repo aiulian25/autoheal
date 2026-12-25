@@ -3,7 +3,16 @@ import { generateX25519Identity, identityToRecipient } from "age-encryption";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { API_ERRORS } from "../../shared/api.js";
-import { AUDIT_ACTIONS, JOB_ACTION, JOB_STATUS, SETTING_KEYS, TARGET_INTEGRATION } from "../../shared/constants.js";
+import {
+  ACTOR_HOST,
+  AUDIT_ACTIONS,
+  JOB_ACTION,
+  JOB_STATUS,
+  SETTING_KEYS,
+  TARGET_CONTAINER,
+  TARGET_HOST,
+  TARGET_INTEGRATION,
+} from "../../shared/constants.js";
 import {
   BACKUP_SETTINGS_DEFAULT,
   CONTAINER_BACKUP,
@@ -21,9 +30,10 @@ import { manifestSealMatches } from "../../runner/backup-manifest-seal.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import { decryptBackup, encryptBackup } from "../backups/backup-crypto.js";
 import type { DatabaseHandle } from "../database/connection.js";
-import { jobs } from "../database/schema.js";
+import { hosts, jobs } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import type { HostRow } from "../hosts/hosts-service.js";
+import type { JobRow } from "../jobs/job-views.js";
 import type { JobsService } from "../jobs/jobs-service.js";
 import type { SettingsStore } from "../settings/settings-store.js";
 import type { ContainerAccessService } from "./container-access-service.js";
@@ -41,6 +51,12 @@ function hostBoundKeyIn(opened: string) {
   } catch {
     return null;
   }
+}
+
+// What a backup job was about, as it was asked for: a container, or a stack.
+function backupTargetOf(job: JobRow) {
+  if (job.backupJson === null) return null;
+  return backupJobSchema.safeParse(JSON.parse(job.backupJson)).data?.target ?? null;
 }
 
 // The identity in an opened key, where this host may have it: a key from before keys named their host names none.
@@ -63,7 +79,7 @@ export class ContainerBackupService {
     runners: Pick<WaitingRunners, "wake">,
     private readonly jobsService: Pick<JobsService, "request">,
     private readonly store: SettingsStore,
-    private readonly auditLog: Pick<AuditLog, "recordUserAction">,
+    private readonly auditLog: Pick<AuditLog, "recordUserAction" | "record">,
     private readonly passphrase: string,
   ) {
     this.relay = new RunnerRelay(runners);
@@ -167,6 +183,33 @@ export class ContainerBackupService {
       manifest !== undefined && manifest.id === details?.restoreId && manifestSealMatches(manifest, identity);
     if (!ofThisRestore) throw refused();
     return { identity };
+  }
+
+  /**
+   * A backup or a restore as it ended, into the audit log as its host's word: what it did to a container's data, each
+   * step after the time since it began, and how it went. Its key is no part of it.
+   */
+  recordEnd(job: JobRow) {
+    if (!BACKUP_ACTIONS.has(job.action)) return;
+    const host = this.handle.database.select({ label: hosts.label }).from(hosts).where(eq(hosts.id, job.hostId)).get();
+    const restored = job.action === JOB_ACTION.restoreContainer;
+    const aboutHost = job.containerName === "";
+    this.auditLog.record({
+      actorKind: ACTOR_HOST,
+      actorId: job.hostId,
+      actorLabel: host?.label ?? job.hostId,
+      action: restored ? AUDIT_ACTIONS.containerRestoreFinished : AUDIT_ACTIONS.containerBackupFinished,
+      targetKind: aboutHost ? TARGET_HOST : TARGET_CONTAINER,
+      targetId: aboutHost ? job.hostId : `${job.hostId}/${job.containerName}`,
+      details: {
+        target: backupTargetOf(job),
+        status: job.status,
+        outcome: job.outcome,
+        steps: job.output === null ? [] : job.output.split("\n"),
+        // The safety copy Undo goes back to, by name.
+        ...(restored ? { safetyCopy: job.recoveryBackupId } : {}),
+      },
+    });
   }
 
   take(host: Pick<HostRow, "id">) {

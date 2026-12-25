@@ -162,6 +162,9 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   runner_cannot_change_tags: `This host cannot change a tag: its .env turns off container access, installs or the data kept aside before an update (${ENV_UPDATE_CHECKPOINT_LIMIT_GB}=0), it is in dry-run, or its runner needs updating.`,
   container_not_found: "That container is not on the host any more.",
   restart_reset_unsupported: "This host's runner is too old to reset Autoheal's restarts: update it first.",
+  checkpoint_exception_limit:
+    "That's as many mounts as one container can have left out of copies: cover one again first.",
+  checkpoint_exception_not_found: "That mount is covered by copies already.",
   job_unavailable: "This container's label turns updates off.",
   hands_off:
     "Autoheal can't change this container: its host protects it, its runner is in dry-run, or an update keeps it aside for rolling back.",

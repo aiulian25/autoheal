@@ -200,6 +200,9 @@ export function useLiveUpdates(): number | null {
           readAgain({ queryKey: ["jobs", hostId] });
           readAgain({ queryKey: hostPackagesQuery(hostId).queryKey });
           if (output === true) return;
+          // A clean-up that settles changes what its host's page says was last done, and what is left unused.
+          readAgain({ queryKey: ["host-control", hostId] });
+          readAgain({ queryKey: ["host-images", hostId] });
           readAgain({ queryKey: ["update-run", hostId] });
           readAgain({ queryKey: ["board"] });
         }),

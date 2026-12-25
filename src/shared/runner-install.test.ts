@@ -141,6 +141,22 @@ describe.each(["bash", "sh"])("the install command, pasted into %s", (shell) => 
   });
 });
 
+describe("the host's own files, as a runner is given them", () => {
+  const HOST_MOUNT = /^\s*- \/:\/host\/root:(\S+)$/m;
+
+  it.each([
+    ["the main host's docker-compose.yml", () => readFileSync("docker-compose.yml", "utf8")],
+    ["docker-compose.runner.yml", () => readFileSync("docker-compose.runner.yml", "utf8")],
+    ["a generated runner's", () => RUNNER_COMPOSE("autoheal:test")],
+  ])("are read-only and follow a disk the host mounts later, in %s", (_name, compose) => {
+    expect(HOST_MOUNT.exec(compose())?.[1]).toBe("ro,rslave");
+  });
+
+  it("are not given to a containers-only runner at all", () => {
+    expect(HOST_MOUNT.test(RUNNER_COMPOSE("autoheal:test", false))).toBe(false);
+  });
+});
+
 describe("how long Docker lets Autoheal finish before killing it", () => {
   const graceIn = (compose: string) => {
     const [, seconds] = /^\s*stop_grace_period: (\d+)s$/m.exec(compose) ?? [];

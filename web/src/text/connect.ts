@@ -121,6 +121,8 @@ export const CONNECT_TEXT = {
     runnerBehind: (runner: string, autoheal: string) =>
       `Its runner runs ${runner}, and Autoheal ${autoheal}. Update it to Autoheal's release, from here or from whatever manages that host's containers.`,
     updateRunner: "Update runner",
+    updateRunnerConfirm: (host: string) =>
+      `Update the runner on ${host}? It replaces itself with the newest image behind its tag, and ${host} reports nothing for about a minute.`,
     updateRunnerAsked:
       "Asked. The runner pulls Autoheal's release and is replaced in a moment, keeping its settings; it is put back if the new one does not come back healthy. This goes once it reports the new release.",
     orOnHost: "Or run this on that host, in the runner's folder:",

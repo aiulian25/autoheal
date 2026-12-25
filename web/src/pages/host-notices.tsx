@@ -68,6 +68,19 @@ export function ReportTrimmed({ host }: { host: HostView }) {
   );
 }
 
+/** Disks its host mounted after its runner started, which that runner cannot see: nothing of them is watched. */
+export function DisksNotInView({ host }: { host: HostView }) {
+  const paths = host.health?.disksNotInView ?? [];
+  if (paths.length === 0) {
+    return null;
+  }
+  return (
+    <p className="notice warning small" role="status">
+      {TEXT.hosts.disksNotInView(paths)}
+    </p>
+  );
+}
+
 /** The disks the tasks count as almost full, fullest first, in one sentence above everything else. */
 export function DiskWarning({ host }: { host: HostView }) {
   const queryClient = useQueryClient();

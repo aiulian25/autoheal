@@ -1,14 +1,22 @@
 import { JOB_ACTION, type JobAction } from "../../src/shared/constants.js";
-import { ASK_FIRST_ON, ASK_FIRST_STORAGE_KEY, TEXT } from "./constants.js";
-import { listSeparator } from "./format.js";
+import { ASK_FIRST_ON, ASK_FIRST_STORAGE_KEY } from "./constants.js";
 
-// What asks first: the two that leave a container down until someone acts again.
-const QUESTIONS: Partial<Record<JobAction, (containers: string) => string>> = {
-  [JOB_ACTION.stop]: TEXT.actions.confirmStop,
-  [JOB_ACTION.remove]: TEXT.actions.confirmRemove,
-};
-// Nothing brings a removed container back: it asks in every browser, chosen or not.
-const ALWAYS_ASKED: ReadonlySet<JobAction> = new Set([JOB_ACTION.remove]);
+/** What can wait for a yes before it is done to a container. */
+export const ASKED_ACTIONS = [
+  JOB_ACTION.remove,
+  JOB_ACTION.stop,
+  JOB_ACTION.restart,
+  JOB_ACTION.pause,
+  JOB_ACTION.rollBack,
+  JOB_ACTION.recreate,
+] as const;
+export type AskedAction = (typeof ASKED_ACTIONS)[number];
+
+// Nothing brings a removed container or rolled-back data back, and a recreation takes the container away first: these
+// ask in every browser, chosen or not.
+const ALWAYS_ASKED: ReadonlySet<JobAction> = new Set([JOB_ACTION.remove, JOB_ACTION.rollBack, JOB_ACTION.recreate]);
+// One click interrupts one container; the same click on several ticked ones asks first.
+const ASKED_FOR_SEVERAL: ReadonlySet<JobAction> = new Set([JOB_ACTION.restart, JOB_ACTION.pause]);
 
 /** Whether this browser asks before a stop: only once chosen here, and never while storage is off. */
 export function asksFirst(): boolean {
@@ -32,13 +40,9 @@ export function chooseAskFirst(on: boolean) {
   }
 }
 
-/** What a removal of these containers asks once first, and a stop where this browser chose that; null goes ahead. */
-export function askFirstQuestion(action: JobAction, names: readonly string[]): string | null {
-  const question = QUESTIONS[action];
-  const asks = ALWAYS_ASKED.has(action) || asksFirst();
-  if (question === undefined || !asks) {
-    return null;
-  }
-  const said = names.map((name, index) => `${listSeparator(index, names.length)}${name}`).join("");
-  return question(said);
+/** Whether this action on that many containers waits for a yes; a stop only where this browser chose that. */
+export function waitsForYes(action: JobAction, count: number): action is AskedAction {
+  if (ALWAYS_ASKED.has(action)) return true;
+  if (action === JOB_ACTION.stop) return asksFirst();
+  return count > 1 && ASKED_FOR_SEVERAL.has(action);
 }

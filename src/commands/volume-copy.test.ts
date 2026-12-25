@@ -17,7 +17,8 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runVolumeCopy } from "./volume-copy.js";
+import { CHECKPOINT } from "../shared/constants.js";
+import { runVolumeCopy, scanMount } from "./volume-copy.js";
 
 const MODE_BITS = 0o7777;
 const KEPT_AT = new Date(Date.UTC(2026, 9, 24, 3, 12));
@@ -190,6 +191,190 @@ describe("volume-copy", () => {
     execFileSync("mkfifo", [at("from", "1", "pipe")]);
     expect((await run(["keep", "10000"])).code).toBe(1);
     expect(readdirSync(at("to", "0"))).toEqual([]);
+  });
+
+  describe("a look at what a copy would read, while its service still runs", () => {
+    const survey = async () => JSON.parse((await run(["survey"])).printed) as Record<string, unknown>;
+    // Everything under what would be read, as it is: a look changes none of it.
+    const everything = () =>
+      execFileSync("find", [at("from"), "-printf", "%y %p %s %T@\n"])
+        .toString()
+        .split("\n")
+        .toSorted();
+
+    it("finds nothing in the way of ordinary files, folders and links, and passes over plumbing mounted on its own", async () => {
+      mkdirSync(at("from", "0", "config"), { recursive: true });
+      writeFileSync(at("from", "0", "state.db"), "v1");
+      symlinkSync("state.db", at("from", "0", "current"));
+      execFileSync("mkfifo", [at("from", "1")]);
+      const before = everything();
+
+      expect(await survey()).toMatchObject({ outcome: "clear", reason: null });
+      // Nothing to write to was even given, and nothing was changed.
+      expect(readdirSync(at("to"))).toEqual([]);
+      expect(everything()).toEqual(before);
+    });
+
+    it("names the mount that holds a socket, pipe or device among its files, in fixed words and no file's name", async () => {
+      for (const place of ["0", "1", "2", "10"]) mkdirSync(at("from", place));
+      writeFileSync(at("from", "0", "state"), "old");
+      mkdirSync(at("from", "10", "private-app", "run"), { recursive: true });
+      execFileSync("mkfifo", [at("from", "10", "private-app", "run", "secret-name.sock")]);
+
+      const found = await run(["survey"]);
+
+      // A finding is an answer, not a failure of the helper; the tenth mount is told from the first by its number.
+      expect(found.code).toBe(0);
+      expect(JSON.parse(found.printed)).toEqual({
+        outcome: "blocked",
+        bytes: 0,
+        availableBytes: 0,
+        reason: "it holds a socket or a named pipe among its files, which a copy leaves out only once reviewed",
+        mount: 10,
+      });
+      expect(found.printed).not.toContain("secret-name");
+      expect(found.printed).not.toContain("private-app");
+
+      // With two in the way, the one mounted first is the one named.
+      execFileSync("mkfifo", [at("from", "2", "pipe")]);
+      expect(await survey()).toMatchObject({ outcome: "blocked", mount: 2 });
+    });
+
+    it("names the mount with more entries than a copy takes, and none with exactly as many", async () => {
+      mkdirSync(at("from", "0"));
+      mkdirSync(at("from", "1"));
+      // The mount's own folder counts as one: one short of the limit in files fills it exactly.
+      for (let index = 1; index < CHECKPOINT.entryLimit; index += 1) writeFileSync(at("from", "1", `f${index}`), "");
+      expect(await survey()).toMatchObject({ outcome: "clear" });
+
+      writeFileSync(at("from", "1", "one-too-many"), "");
+      expect(await survey()).toEqual({
+        outcome: "blocked",
+        bytes: 0,
+        availableBytes: 0,
+        reason: "it holds more than 100,000 files and folders in one mount: the copy's limit on entries",
+        mount: 1,
+      });
+    }, 120_000);
+
+    it("does not judge hard links that reach outside a mount: a copy settles those once the service is stopped", async () => {
+      mkdirSync(at("from", "0"));
+      writeFileSync(at("from", "0", "state"), "old");
+      linkSync(at("from", "0", "state"), at("outside"));
+      expect(await survey()).toMatchObject({ outcome: "clear" });
+      // The copy itself still refuses them.
+      mkdirSync(at("to", "0"));
+      expect((await run(["keep", "10000"])).code).toBe(1);
+    });
+  });
+
+  describe("the bounds a look at a mount keeps to", () => {
+    const SMALL = { entryLimit: 50, linkLimit: 2, pendingFolderCharacters: 10_000, folderBatch: 4 };
+    const tree = () => at("from", "0");
+    beforeEach(() => mkdirSync(tree()));
+
+    it("reads a folder a few names at a time and still finds every file in it, however deep", async () => {
+      // More names in one folder than it holds at once, and a chain of folders deeper than it would keep open.
+      for (let index = 0; index < 20; index += 1) writeFileSync(join(tree(), `f${index}`), "12345");
+      // Their paths add up to far more than it keeps track of at once: only those still waiting count.
+      const deep = join(
+        tree(),
+        ...Array.from({ length: 40 }, (_unused, level) => `a-folder-some-way-down-level-${level}`),
+      );
+      mkdirSync(deep, { recursive: true });
+      writeFileSync(join(deep, "bottom"), "1234567");
+      expect(await scanMount(tree(), Infinity, { limits: { ...SMALL, entryLimit: 100 } })).toBe(20 * 5 + 7);
+    });
+
+    it("stops at its entry limit without reading the rest of the folder, and says that bound", async () => {
+      for (let index = 0; index < 60; index += 1) writeFileSync(join(tree(), `f${index}`), "");
+      await expect(scanMount(tree(), Infinity, { limits: SMALL })).rejects.toThrow(/the copy's limit on entries$/);
+      // The mount's own folder and forty-nine files fill it exactly.
+      for (let index = 49; index < 60; index += 1) rmSync(join(tree(), `f${index}`));
+      expect(await scanMount(tree(), Infinity, { limits: SMALL })).toBe(0);
+    });
+
+    it("stops at its limit on files with several names, and says that bound", async () => {
+      for (const name of ["a", "b", "c"]) {
+        writeFileSync(join(tree(), name), "x");
+        linkSync(join(tree(), name), join(tree(), `${name}-again`));
+      }
+      await expect(scanMount(tree(), Infinity, { limits: SMALL })).rejects.toThrow(/the copy's limit on hard links$/);
+      expect(await scanMount(tree(), Infinity, { limits: { ...SMALL, linkLimit: 3 } })).toBe(3);
+    });
+
+    it("stops when the folders waiting to be read are more than it keeps track of, and says that bound", async () => {
+      for (let index = 0; index < 30; index += 1) mkdirSync(join(tree(), `a-folder-with-a-long-enough-name-${index}`));
+      const limits = { ...SMALL, pendingFolderCharacters: 600 };
+      await expect(scanMount(tree(), Infinity, { limits })).rejects.toThrow(
+        /the copy's limit on memory while reading$/,
+      );
+      expect(await scanMount(tree(), Infinity, { limits: SMALL })).toBe(0);
+    });
+
+    it("says the storage bound through its own outcome, with how much there is and how much room", async () => {
+      mkdirSync(at("to", "0"));
+      writeFileSync(join(tree(), "big"), "x".repeat(2000));
+      const tooBig = JSON.parse((await run(["keep", "1000"])).printed);
+      expect(tooBig).toMatchObject({ outcome: "too_big", bytes: 2000 });
+      expect(tooBig.availableBytes).toBeGreaterThan(0);
+    });
+  });
+
+  describe("sockets and named pipes among an app's files", () => {
+    const REVIEWED = "leave-runtime-objects=0";
+    beforeEach(() => {
+      for (const side of ["from", "to"]) for (const place of ["0", "1"]) mkdirSync(at(side, place));
+      mkdirSync(at("from", "0", "run"));
+      writeFileSync(at("from", "0", "state.db"), "v1");
+      execFileSync("mkfifo", [at("from", "0", "run", "health.sock")]);
+      writeFileSync(at("from", "1", "other"), "kept whole");
+    });
+
+    it("stop a copy of a mount nobody reviewed, with nothing copied", async () => {
+      const kept = await run(["keep", "10000"]);
+      expect(kept.code).toBe(1);
+      expect(JSON.parse(kept.printed).reason).toBe(
+        "it holds a socket or a named pipe among its files, which a copy leaves out only once reviewed",
+      );
+      expect(readdirSync(at("to", "0"))).toEqual([]);
+    });
+
+    it("are left out of a reviewed mount alone, counted, with every file, folder and link beside them copied", async () => {
+      symlinkSync("state.db", at("from", "0", "current"));
+      const kept = await run(["keep", "10000", REVIEWED]);
+
+      expect(kept.code).toBe(0);
+      expect(JSON.parse(kept.printed)).toMatchObject({ outcome: "kept", runtimeObjects: 1 });
+      expect(readFileSync(at("to", "0", "state.db"), "utf8")).toBe("v1");
+      expect(readdirSync(at("to", "0")).toSorted()).toEqual(["current", "run", "state.db"]);
+      expect(readdirSync(at("to", "0", "run"))).toEqual([]);
+      expect(readFileSync(at("to", "1", "other"), "utf8")).toBe("kept whole");
+      // A look at it while it runs finds nothing in the way either.
+      expect(JSON.parse((await run(["survey", REVIEWED])).printed)).toMatchObject({ outcome: "clear" });
+
+      // The review is for that mount alone: the same in another still stops the copy.
+      execFileSync("mkfifo", [at("from", "1", "pipe")]);
+      expect((await run(["keep", "10000", REVIEWED])).code).toBe(1);
+      expect(JSON.parse((await run(["survey", REVIEWED])).printed)).toMatchObject({ outcome: "blocked", mount: 1 });
+    });
+
+    it("are passed over when the copy goes back: the files return, and a socket the stopped app left is gone", async () => {
+      await run(["keep", "10000", REVIEWED]);
+      // The new version changed its data, and left its own socket behind when it was stopped.
+      writeFileSync(at("from", "0", "state.db"), "v2 migrated");
+      const roots = { from: at("to"), to: at("from") };
+
+      // Unreviewed, a put-back refuses rather than guess, and changes nothing.
+      expect((await run(["restore"], roots)).code).toBe(1);
+      expect(readFileSync(at("from", "0", "state.db"), "utf8")).toBe("v2 migrated");
+
+      const back = await run(["restore", REVIEWED], roots);
+      expect(back.code).toBe(0);
+      expect(readFileSync(at("from", "0", "state.db"), "utf8")).toBe("v1");
+      expect(readdirSync(at("from", "0", "run"))).toEqual([]);
+      expect(readFileSync(at("from", "1", "other"), "utf8")).toBe("kept whole");
+    });
   });
 
   it("leaves out a mount that is itself a socket, pipe or link, the host's plumbing, keeping the rest", async () => {
@@ -395,6 +580,26 @@ exit 23`,
     expect(JSON.parse(result.printed).reason).toBe(
       "the copy failed: some files or their attributes could not be copied (rsync code 23), its errors saying permission denied",
     );
+  });
+
+  it("says a folder the file system will not open by its code, never by its path", async (context) => {
+    if (process.getuid?.() === 0) context.skip("Root opens any folder, so none here is closed to it.");
+    mkdirSync(at("from", "0", "private-folder-secret"), { recursive: true });
+    mkdirSync(at("to", "0"));
+    chmodSync(at("from", "0", "private-folder-secret"), 0o000);
+
+    const looked = await run(["survey"]);
+    expect(JSON.parse(looked.printed)).toMatchObject({
+      outcome: "blocked",
+      reason: "the file system would not let some of it be read (EACCES)",
+      mount: 0,
+    });
+    const kept = await run(["keep", "10000"]);
+    expect(JSON.parse(kept.printed).reason).toBe("the file system would not let some of it be read (EACCES)");
+    for (const said of [looked.printed, kept.printed]) {
+      expect(said).not.toContain("private-folder-secret");
+      expect(said).not.toContain(root);
+    }
   });
 
   it("says what the check after the copy found still different, by kind and count, without a name", async () => {

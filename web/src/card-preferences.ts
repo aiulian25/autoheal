@@ -1,4 +1,4 @@
-import { CARD_STORAGE_KEY_PREFIX, type CardPage } from "./constants.js";
+import { CARD_PAGES, CARD_STORAGE_KEY_PREFIX, type CardPage } from "./constants.js";
 
 /** What a person chose for a page's cards in this browser: the ones pinned first, the latest pinned first, and the hidden. */
 export interface CardArrangement {
@@ -15,17 +15,18 @@ export interface PlacedCard {
 
 export const NO_ARRANGEMENT: CardArrangement = { pinned: [], hidden: [] };
 
-// A page drawn for one host keeps each host's arrangement apart; a page of its own keeps one.
-const keyOf = (page: CardPage, owner?: string) =>
-  owner === undefined ? `${CARD_STORAGE_KEY_PREFIX}${page}` : `${CARD_STORAGE_KEY_PREFIX}${page}-${owner}`;
+// A page of its own keeps one arrangement in this browser. A host's page keeps none here: its key would hold the host's
+// id, which would outlive signing out, so each host's arrangement is kept with the person's account.
+const keyOf = (page: CardPage) => `${CARD_STORAGE_KEY_PREFIX}${page}`;
+// What earlier versions kept per host: the host's id follows this.
+const LEGACY_HOST_KEY_PREFIX = `${keyOf(CARD_PAGES.host)}-`;
 
 const idsIn = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
 
-/** The page's arrangement as this browser keeps it; none when it keeps none, keeps something else, or storage is off. */
-export function storedArrangement(page: CardPage, owner?: string): CardArrangement {
+function arrangementAt(key: string): CardArrangement {
   try {
-    const stored: unknown = JSON.parse(window.localStorage.getItem(keyOf(page, owner)) ?? "null");
+    const stored: unknown = JSON.parse(window.localStorage.getItem(key) ?? "null");
     if (typeof stored !== "object" || stored === null) {
       return NO_ARRANGEMENT;
     }
@@ -36,14 +37,63 @@ export function storedArrangement(page: CardPage, owner?: string): CardArrangeme
   }
 }
 
+/** The page's arrangement as this browser keeps it; none when it keeps none, keeps something else, or storage is off. */
+export const storedArrangement = (page: CardPage): CardArrangement => arrangementAt(keyOf(page));
+
+function legacyHostKeys(): string[] {
+  try {
+    const keys = Array.from({ length: window.localStorage.length }, (_unused, index) => window.localStorage.key(index));
+    return keys.filter((key): key is string => key !== null && key.startsWith(LEGACY_HOST_KEY_PREFIX));
+  } catch {
+    return [];
+  }
+}
+
+/** The per-host arrangements an earlier version left in this browser, each with the host it was for. */
+export const legacyHostArrangements = () =>
+  legacyHostKeys().map((key) => ({
+    hostId: key.slice(LEGACY_HOST_KEY_PREFIX.length),
+    arrangement: arrangementAt(key),
+  }));
+
+// Where earlier versions kept the domain typed into Add a container: it tells how a person names their services.
+const LEGACY_INSTALL_DOMAIN_KEY = "autoheal.install.domain";
+
+/** The domain an earlier version left in this browser; null when it left none. */
+export function legacyInstallDomain(): string | null {
+  try {
+    return window.localStorage.getItem(LEGACY_INSTALL_DOMAIN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Removes it, and nothing else this browser keeps. */
+export function forgetLegacyInstallDomain() {
+  try {
+    window.localStorage.removeItem(LEGACY_INSTALL_DOMAIN_KEY);
+  } catch {
+    // Storage is off: nothing was kept.
+  }
+}
+
+/** Removes them, and nothing else this browser keeps: the theme, the other pages' cards and the rest stay. */
+export function forgetLegacyHostArrangements() {
+  try {
+    for (const key of legacyHostKeys()) window.localStorage.removeItem(key);
+  } catch {
+    // Storage is off: nothing was kept.
+  }
+}
+
 /** Keeps it for the next visit, and nothing at all once nothing is pinned or hidden. */
-export function keepArrangement(page: CardPage, arrangement: CardArrangement, owner?: string) {
+export function keepArrangement(page: CardPage, arrangement: CardArrangement) {
   const nothingChosen = arrangement.pinned.length === 0 && arrangement.hidden.length === 0;
   try {
     if (nothingChosen) {
-      window.localStorage.removeItem(keyOf(page, owner));
+      window.localStorage.removeItem(keyOf(page));
     } else {
-      window.localStorage.setItem(keyOf(page, owner), JSON.stringify(arrangement));
+      window.localStorage.setItem(keyOf(page), JSON.stringify(arrangement));
     }
   } catch {
     // Storage can be off (a private window): the arrangement then holds until the page reloads.

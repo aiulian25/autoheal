@@ -130,9 +130,18 @@
   padding-top: 1.5px;
 }
 
-.host-updates > h2,
+.host-updates h2,
 .host-control > h2 {
   font-size: var(--text-heading);
+}
+
+/* Updates, and how many wait, at the two ends of one line. */
+.updates-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-5);
 }
 
 .update-cards {
@@ -147,38 +156,219 @@
   }
 }
 
-/* What a card lists above, what to do about it in a bar along its foot. */
+/* A card of updates: its head, the tick for all, its rows, a note, what folds away, and its foot along the bottom.
+   Each card has its colour: the images' is the accent, the packages' the warm one once any wait. */
 .update-card {
+  --card-tone: var(--accent);
+  --card-tint: var(--tab-pill);
   gap: 0;
   padding: 0;
   overflow: hidden;
 }
 
-.update-card-body {
+.update-card.packages.waiting {
+  --card-tone: var(--warning);
+  --card-tint: var(--warning-surface);
+  border-color: var(--warning-ring);
+}
+
+/* The packages' ticks take the card's warm colour while any wait. */
+.update-card.packages.waiting input[type="checkbox"]:checked {
+  border-color: var(--warning);
+  background-color: var(--warning);
+}
+
+/* Some ticked and some not: a bar across the one tick for all. */
+.update-card input[type="checkbox"]:indeterminate {
+  border-color: var(--card-tone);
+  background: linear-gradient(var(--card-tone), var(--card-tone)) no-repeat center / 10px 2px;
+}
+
+.update-card-head {
   display: flex;
-  flex-direction: column;
-  flex: 1;
-  padding: 17px 20px 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-5);
+  padding: 18px 20px;
+  border-bottom: var(--border-width) solid var(--divider);
+}
+
+.update-card.packages.waiting .update-card-head {
+  background: var(--warning-wash);
+  border-bottom-color: var(--warning-ring);
+}
+
+.update-tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  color: var(--card-tone);
+  background: var(--card-tint);
+  border: var(--border-width) solid color-mix(in srgb, var(--card-tone) 45%, transparent);
+  border-radius: var(--radius-large);
+}
+
+.update-card-title {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.update-card-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
 }
 
 .update-card h3 {
   font-size: var(--text-large);
 }
 
-.update-card-line {
-  margin-top: 4px;
+.count-pill {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
   font-size: var(--text-small);
-  line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--card-tone);
+  background: var(--card-tint);
+  border-radius: var(--radius-pill);
 }
 
-.update-card .update-rows {
-  margin: 8.5px -20px 0;
+.update-card .security-count {
+  color: var(--text-soft);
+}
+
+/* A card's one button, with the arrow that says a look comes first. */
+.update-card button.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.update-card.packages.waiting button.primary {
+  color: var(--on-warning);
+  background: var(--warning);
+  border-color: var(--warning);
+}
+
+/* Notices, a run as it goes, and what a card says when it has nothing to list: padded as its rows are. */
+.update-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 0 20px;
+}
+
+.update-card-body:not(:empty) {
+  padding-block: 12px;
+}
+
+/* Rows and folds inside it reach the card's edges, as the ones outside it do. */
+.update-card-body > :is(.update-rows, .update-fold) {
+  margin-inline: -20px;
+}
+
+.update-select-all {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  min-height: 44px;
+  padding: 0 20px;
+  font-size: var(--text-small);
+  color: var(--text-muted);
+  border-bottom: var(--border-width) solid var(--divider);
+}
+
+.update-select-all label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-5);
+  color: var(--text-soft);
 }
 
 .update-card .update-row {
-  min-height: 60px;
-  gap: 21px;
+  min-height: 62px;
+  gap: var(--space-5);
+}
+
+.update-card .update-what strong {
+  font-weight: var(--weight-strong);
+}
+
+.update-what .update-versions {
+  font-size: var(--text-small);
+  color: var(--text-muted);
+}
+
+/* What a row says at its end: a container's state, or a package's kind, a security fix in the warm colour. */
+.update-kind {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-muted);
+}
+
+.update-kind.security {
+  color: var(--warning);
+}
+
+.update-kind.text-good {
+  --tone: var(--good);
+  color: var(--good);
+}
+
+.update-note,
+.update-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 52px;
+  padding: var(--space-3) 20px;
+  font-size: var(--text-small);
+  color: var(--text-soft);
+  border-top: var(--border-width) solid var(--divider);
+}
+
+.update-note > .icon,
+.update-fold > summary > .icon {
+  flex: none;
+  color: var(--card-tone);
+}
+
+.update-fold > summary > .icon {
+  color: var(--text-muted);
+}
+
+/* The fold's chevron, the same one as everywhere, at the end of its line as drawn: down, and up once open. */
+.update-fold > summary::before {
+  order: 2;
+  margin-left: auto;
+  rotate: 0deg;
+}
+
+.update-fold[open] > summary::before {
+  rotate: 180deg;
+}
+
+.update-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 0 0 var(--space-4);
+}
+
+.update-fold-body > :not(.update-rows) {
+  margin-inline: 20px;
+}
+
+.update-fold-body > button {
+  align-self: flex-start;
 }
 
 .tick-space {
@@ -186,9 +376,10 @@
   width: 18px;
 }
 
-.update-what .link.mono {
+.update-what .link {
   align-self: flex-start;
   font-size: var(--text-body);
+  font-weight: var(--weight-strong);
   color: var(--text);
 }
 
@@ -203,16 +394,26 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   margin-top: auto;
   padding: 14px 20px;
-  background: var(--surface-muted);
-  border-top: var(--border-width) solid var(--border);
+  border-top: var(--border-width) solid var(--divider);
 }
 
 .update-card-foot button.link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
   font-size: var(--text-small);
-  text-decoration: underline;
+  font-weight: var(--weight-strong);
+}
+
+.update-selected {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
 }
 
 .update-row .badge {

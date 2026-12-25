@@ -1394,6 +1394,87 @@ describe("detectors", () => {
     expect((await tasks()).map((task) => task.title)).toEqual(["CPU on Alder above 90% for 10 minutes"]);
   });
 
+  describe("a host that is swapping, waiting on its disks or losing CPU to its hypervisor", () => {
+    const STEP = 30 * METRICS_INTERVAL_MILLISECONDS;
+    const send = (metrics: ReturnType<typeof hostMetrics>) =>
+      controlPlane.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.metrics,
+        payload: { host: metrics, containers: [] },
+        headers: { authorization: `Bearer ${token}` },
+      });
+    // The same reading for so many minutes, up to now.
+    const readFor = async (minutes: number, metrics: ReturnType<typeof hostMetrics>) => {
+      for (let elapsed = 0; elapsed <= minutes * MINUTE; elapsed += STEP) {
+        await send(metrics);
+        await report([running]);
+        later(STEP);
+      }
+      controlPlane.clock.now -= STEP;
+    };
+    const titles = async () => (await tasks()).map((task) => task.title);
+    const cpu = (change: Partial<ReturnType<typeof hostMetrics>["cpu"]>) =>
+      hostMetrics({ cpu: { ...hostMetrics().cpu, ...change } });
+    const swap = (usedGibibytes: number, totalGibibytes = 4) =>
+      hostMetrics({
+        memory: {
+          ...hostMetrics().memory,
+          swapTotalBytes: totalGibibytes * BYTES_PER_GIBIBYTE,
+          swapUsedBytes: usedGibibytes * BYTES_PER_GIBIBYTE,
+        },
+      });
+
+    it("opens a medium task after 10 minutes of waiting on its disks, with where to look, and closes it after", async () => {
+      await report([running]);
+      await readFor(9, cpu({ ioWaitPercent: 45, busyPercent: 2 }));
+      await detector.run();
+      expect(await titles()).toEqual([]);
+
+      later(STEP);
+      await readFor(1, cpu({ ioWaitPercent: 45, busyPercent: 2 }));
+      await detector.run();
+      expect(await titles()).toEqual(["Alder is waiting on its disks"]);
+      const [task] = await tasks();
+      expect(task).toMatchObject({ priority: "medium" });
+      expect((await detail(task!.id)).description).toContain("drives' health");
+
+      later(STEP);
+      await readFor(0, cpu({ ioWaitPercent: 3 }));
+      await detector.run();
+      expect(await titles()).toEqual([]);
+    });
+
+    it("opens one for swap more than half used, never on a host with no swap", async () => {
+      await report([running]);
+      await readFor(11, swap(1.9));
+      await detector.run();
+      expect(await titles()).toEqual([]);
+
+      later(STEP);
+      await readFor(11, swap(2));
+      await detector.run();
+      expect(await titles()).toEqual(["Alder is swapping"]);
+
+      later(STEP);
+      await readFor(11, swap(0, 0));
+      await detector.run();
+      expect(await titles()).toEqual([]);
+    });
+
+    it("opens one for CPU its hypervisor takes, from a fifth of it", async () => {
+      await report([running]);
+      await readFor(11, cpu({ stealPercent: 19 }));
+      await detector.run();
+      expect(await titles()).toEqual([]);
+
+      later(STEP);
+      await readFor(11, cpu({ stealPercent: 20 }));
+      await detector.run();
+      expect(await titles()).toEqual(["Alder is losing CPU to its hypervisor"]);
+      expect((await detail((await tasks())[0]!.id)).description).toContain("same hypervisor");
+    });
+  });
+
   it("closes a revoked host's tasks: its problems are nobody's any more", async () => {
     await report([crashed], { eventStreamConnected: false });
     await detector.run();

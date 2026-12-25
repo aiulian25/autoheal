@@ -5,24 +5,6 @@ import { bytes } from "../../format.js";
 
 const text = TEXT.addContainer;
 
-const DOMAIN_MEMORY = "autoheal.install.domain";
-
-export function rememberedDomain() {
-  try {
-    return localStorage.getItem(DOMAIN_MEMORY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function rememberDomain(domain: string) {
-  try {
-    localStorage.setItem(DOMAIN_MEMORY, domain);
-  } catch {
-    // ponytail: only a convenience; asked again next time.
-  }
-}
-
 export const PUBLISH = "publish a port";
 
 export const lastPart = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;

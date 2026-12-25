@@ -9,7 +9,7 @@ import {
 } from "../../../src/shared/availability-groups.js";
 import { AVAILABILITY_GROUPS } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { useConfirmBand } from "./confirm-band.js";
 import { ErrorNotice, Loading } from "./common.js";
 import { TEXT } from "../constants.js";
 import { availabilityGroupsQuery, containersQuery, hostsQuery } from "../queries.js";
@@ -51,7 +51,7 @@ function Standing({ standing, hosts }: { standing: MemberStanding; hosts: readon
  */
 export function AvailabilityGroups() {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const groups = useQuery(availabilityGroupsQuery);
   const hosts = useQuery(hostsQuery);
   const containers = useQuery(containersQuery);
@@ -118,18 +118,20 @@ export function AvailabilityGroups() {
               type="button"
               aria-label={text.removeFor(group.name)}
               onClick={() => {
-                asking.confirm(text.removeConfirm(group.name), () => remove.mutate(group.id));
+                asking.ask(text.removeConfirm(group.name), text.removeFor(group.name), () => remove.mutate(group.id), {
+                  at: group.id,
+                });
               }}
             >
               {text.remove}
             </button>
           </div>
+          {asking.bandAt(group.id)}
           {group.standings.map((standing) => (
             <Standing key={`${standing.hostId}/${standing.containerName}`} standing={standing} hosts={fleet} />
           ))}
         </div>
       ))}
-      {asking.question}
       <ErrorNotice error={add.error ?? remove.error} />
       <form className="step-form" onSubmit={submit} aria-label={text.add}>
         <h4>{text.add}</h4>

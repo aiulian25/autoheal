@@ -113,6 +113,18 @@ export class FakeDockerEngine {
   // What each container publishes, as Docker's listing gives it.
   readonly ports = new Map<string, ContainerSummary["Ports"]>();
   readonly images: ImageSummary[] = [];
+
+  // As Docker answers: a name comes off, and the image itself goes only once no name is left on it.
+  private removeImage(reference: string, json: (status: number, body: unknown) => void) {
+    const image = this.images.find(({ Id, RepoTags }) => Id === reference || (RepoTags ?? []).includes(reference));
+    if (image === undefined) return json(404, { message: `No such image: ${reference}` });
+    const byName = image.Id !== reference;
+    image.RepoTags = (image.RepoTags ?? []).filter((name) => name !== reference);
+    const untagged = byName ? [{ Untagged: reference }] : [];
+    if (image.RepoTags.length > 0) return json(200, untagged);
+    this.images.splice(this.images.indexOf(image), 1);
+    return json(200, [...untagged, { Deleted: image.Id }]);
+  }
   // Each image's labels by its id, as `docker image inspect` gives them, and every image inspected.
   readonly imageLabels = new Map<string, Record<string, string>>();
   readonly imagesInspected: string[] = [];
@@ -391,6 +403,10 @@ export class FakeDockerEngine {
       this.streams.add(response);
       response.on("close", () => this.streams.delete(response));
       return;
+    }
+    const removedImage = /^\/images\/(.+)$/.exec(pathname);
+    if (removedImage !== null && method === "DELETE") {
+      return this.removeImage(decodeURIComponent(removedImage[1]!), json);
     }
     if (pathname === "/images/json") {
       return json(200, this.images);

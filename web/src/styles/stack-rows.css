@@ -150,8 +150,7 @@ button.container-name {
   font-size: var(--text-small);
 }
 
-.bulk-bar button,
-.update-actions button {
+.bulk-bar button {
   min-height: var(--compact-choice-height);
   padding: 0 10px;
   font-size: var(--text-small);
@@ -167,37 +166,6 @@ button.container-name {
   padding-inline: var(--action-bar-inset);
   background: var(--action-bar-surface);
   box-shadow: 0 var(--border-width) 0 var(--action-bar-border);
-}
-
-.update-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  min-height: var(--compact-head-height);
-  font-size: var(--text-small);
-}
-
-.update-actions:not(:has(.action-group)) {
-  display: none;
-}
-
-.update-actions > span {
-  display: contents;
-}
-
-.action-group {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-}
-
-@media (min-width: 48rem) {
-  .update-actions > :first-child:has(.action-group) + :has(.action-group) > .action-group {
-    padding-left: 12px;
-    border-left: var(--border-width) solid var(--action-bar-border);
-  }
 }
 
 .bulk-progress {

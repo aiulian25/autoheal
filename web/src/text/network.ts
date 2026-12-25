@@ -234,6 +234,7 @@ export const NETWORK_TEXT = {
       contractUp: "Upload, Mb",
       change: "Change",
       remove: "Remove",
+      removeNamed: "Stop reading the router",
       removeConfirm: "Stop reading this router? What was recorded stays.",
     },
     card: {

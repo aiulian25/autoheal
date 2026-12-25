@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { DENIED_BIND_SOURCES, RESTART_POLICIES, RESTART_POLICY_UNLESS_STOPPED } from "./constants.js";
+import {
+  DENIED_BIND_SOURCES,
+  PROJECT_FORGES,
+  RESTART_POLICIES,
+  RESTART_POLICY_UNLESS_STOPPED,
+  type ProjectForgeId,
+} from "./constants.js";
 import { ownCheckSchema, ownRunSchema, type OwnCheckRun } from "./own-compose.js";
 import type { HostProfile } from "./protocol.js";
 
@@ -336,7 +342,11 @@ const TIME_ZONE_VARIABLE = "TZ";
 const NUMERIC_USER = /^\d+(:\d+)?$/;
 const lastFolder = (path: string) => path.split("/").filter(Boolean).at(-1) ?? "data";
 
-const PROJECT_ADDRESS = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i;
+const WEB_ADDRESS = /^https?:$/;
+const ADDRESS_PART = /^[\w.-]+$/;
+// GitLab keeps a project's own pages after this part of its address: nothing from it on names the project.
+const GITLAB_PAGES = "-";
+const OWNER_AND_NAME = 2;
 const HUB_ADDRESS = /^https?:\/\/hub\.docker\.com\/r\/([\w.-]+\/[\w.-]+)(?:[/?#].*)?$/i;
 const GHCR_PACKAGE = /^https?:\/\/github\.com\/([\w.-]+)\/[\w.-]+\/pkgs\/container\/([\w.-]+)(?:[/?#].*)?$/i;
 const REGISTRY_ADDRESS = /^https?:\/\/((?:ghcr\.io|quay\.io|lscr\.io)\/[\w./-]+?(?::[\w.-]+)?)\/?$/i;
@@ -353,10 +363,37 @@ export function imageFromAddress(address: string): string | null {
   return registry === null ? null : (registry[1] ?? null);
 }
 
-/** The GitHub project an address points at. */
-export function projectOf(address: string): { owner: string; name: string } | null {
-  const match = PROJECT_ADDRESS.exec(address.trim());
-  return match === null ? null : { owner: match[1]!, name: match[2]! };
+/** A project on one of the sites Autoheal reads, as its address names it. */
+export interface ProjectSource {
+  forge: ProjectForgeId;
+  owner: string;
+  name: string;
+}
+
+function webAddress(address: string): URL | null {
+  try {
+    const url = new URL(address.trim());
+    return WEB_ADDRESS.test(url.protocol) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The project an address points at, on a site Autoheal reads; null for any other site. */
+export function projectOf(address: string): ProjectSource | null {
+  const url = webAddress(address);
+  if (url === null) return null;
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  const forge = (Object.keys(PROJECT_FORGES) as ProjectForgeId[]).find((id) => PROJECT_FORGES[id].host === host);
+  if (forge === undefined) return null;
+  const parts = url.pathname.split("/").filter((part) => part !== "");
+  const pagesAt = parts.indexOf(GITLAB_PAGES);
+  const ofProject = pagesAt < 0 ? parts : parts.slice(0, pagesAt);
+  const named = PROJECT_FORGES[forge].nestedOwners ? ofProject : ofProject.slice(0, OWNER_AND_NAME);
+  const name = (named.at(-1) ?? "").replace(/\.git$/i, "");
+  const owner = named.slice(0, -1);
+  const isProject = owner.length > 0 && [...owner, name].every((part) => ADDRESS_PART.test(part));
+  return isProject ? { forge, owner: owner.join("/"), name } : null;
 }
 
 /** What a project's README says to run. Data only: each piece is checked, and none of it is ever run. */
@@ -377,7 +414,7 @@ export type ProjectPage =
   | { kind: "composeTooLarge" }
   // The Compose file a person chose is not in the project now: no other is taken in its place.
   | { kind: "variantGone"; file: string }
-  | { kind: "compose"; text: string; files: string[]; file: string; folder: string; owner: string; name: string }
+  | ({ kind: "compose"; text: string; files: string[]; file: string; folder: string } & ProjectSource)
   | { kind: "severalImages"; images: string[] }
   | { kind: "unknownSite" };
 

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CopyCoverage } from "./copy-coverage.js";
 import { useEffect, useState, type ReactNode } from "react";
 import { API_ROUTES, apiPath, type ContainerView, type JobView } from "../../../src/shared/api.js";
 import {
@@ -12,6 +13,7 @@ import type { ContainerDetailsView, SettingsAnswer } from "../../../src/shared/p
 import { api } from "../api-client.js";
 import { CONTAINER_DETAILS_REFRESH_MILLISECONDS, SECRET_NAME_PATTERN, TEXT } from "../constants.js";
 import { ErrorNotice, Loading, PlainText, TimeAgo } from "./common.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE } from "./confirm-band.js";
 import { jobsQuery } from "./container-actions.js";
 import { ContainerFiles } from "./container-files.js";
 import { ContainerTimeline } from "./container-timeline.js";
@@ -179,6 +181,7 @@ function Processes({ details }: { details: ContainerDetailsView }) {
 // Each network the host offers: a click joins it, another leaves it, live.
 function NetworkChoices({ container, details }: { container: ContainerView; details: ContainerDetailsView }) {
   const queryClient = useQueryClient();
+  const [leaving, setLeaving] = useState<string | null>(null);
   const change = useMutation({
     mutationFn: (network: { name: string; joined: boolean }) =>
       api<SettingsAnswer>(
@@ -193,6 +196,9 @@ function NetworkChoices({ container, details }: { container: ContainerView; deta
     },
   });
   const joined = new Set(details.networks.map((network) => network.name));
+  // Leaving one it is on waits for a yes, as it cuts what reaches it there; joining goes at once.
+  const asked = leaving !== null && joined.has(leaving) ? leaving : null;
+  const staysOn = [...joined].filter((name) => name !== asked);
   const available = details.availableNetworks;
   if (available === undefined) return <p className="small muted">{text.olderRunner}</p>;
   if (available.length === 0) return <p className="small muted">{text.fixedNetwork(details.networkMode ?? "")}</p>;
@@ -206,12 +212,29 @@ function NetworkChoices({ container, details }: { container: ContainerView; deta
             className="install-choice"
             aria-pressed={joined.has(name)}
             disabled={change.isPending}
-            onClick={() => change.mutate({ name, joined: !joined.has(name) })}
+            onClick={() => (joined.has(name) ? setLeaving(name) : change.mutate({ name, joined: true }))}
           >
             {name}
           </button>
         ))}
       </div>
+      {asked !== null && (
+        <ConfirmBand
+          key={asked}
+          title={TEXT.hostNetworks.ask.disconnect(container.name, asked)}
+          tone={BAND_TONE.warning}
+          icon="x"
+          facts={staysOn.length > 0 ? [{ tone: FACT_TONE.kept, fact: TEXT.hostNetworks.ask.staysOn(staysOn) }] : []}
+          {...(staysOn.length === 0 ? { warning: TEXT.hostNetworks.ask.onlyNetwork(container.name) } : {})}
+          confirmLabel={TEXT.hostNetworks.ask.disconnectButton}
+          busy={change.isPending}
+          onCancel={() => setLeaving(null)}
+          onConfirm={() => {
+            setLeaving(null);
+            change.mutate({ name: asked, joined: false });
+          }}
+        />
+      )}
       {change.data?.error != null && (
         <p className="notice warning small" role="alert">
           {change.data.error}
@@ -489,7 +512,13 @@ export function ContainerDetailTabs({
         {tab === "layers" && needsDetails((loaded) => <Layers details={loaded} />)}
         {tab === "processes" && needsDetails((loaded) => <Processes details={loaded} />)}
         {tab === "network" && needsDetails((loaded) => <Network container={container} details={loaded} />)}
-        {tab === "mounts" && needsDetails((loaded) => <Mounts details={loaded} />)}
+        {tab === "mounts" &&
+          needsDetails((loaded) => (
+            <>
+              <Mounts details={loaded} />
+              <CopyCoverage container={container} coverage={loaded.coverage ?? []} />
+            </>
+          ))}
         {tab === "files" && (
           <ContainerFiles hostId={container.hostId} containerName={container.name} onClose={() => onTab("overview")} />
         )}

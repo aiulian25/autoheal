@@ -615,12 +615,17 @@ function sustainedProblems(inputs: DetectorInputs, host: HostView, judged: Set<s
   const points = inputs.history(host.id);
   const memoryPercent = (point: HostMetricsView) =>
     (point.memory.usedBytes / Math.max(1, point.memory.totalBytes)) * PERCENT;
+  // A host with no swap has none in use, however the division would read.
+  const swapPercent = (point: HostMetricsView) =>
+    point.memory.swapTotalBytes === 0 ? 0 : (point.memory.swapUsedBytes / point.memory.swapTotalBytes) * PERCENT;
   const checks: {
     kind: string;
     window: number;
     holds: (point: HostMetricsView) => boolean;
     title: string;
     priority: TaskPriority;
+    // Where to look, when it is not the containers that use the most.
+    description?: string;
   }[] = [
     {
       kind: DETECTOR_KEYS.memory,
@@ -635,6 +640,31 @@ function sustainedProblems(inputs: DetectorInputs, host: HostView, judged: Set<s
       holds: (point) => point.cpu.busyPercent >= DETECTOR_THRESHOLDS.cpuPercent,
       title: TASK_TEXT.cpu(host.label),
       priority: TASK_PRIORITY.medium,
+    },
+    {
+      kind: DETECTOR_KEYS.swap,
+      window: DETECTOR_GRACE_MILLISECONDS.swap,
+      holds: (point) => swapPercent(point) >= DETECTOR_THRESHOLDS.swapPercent,
+      title: TASK_TEXT.swap(host.label),
+      priority: TASK_PRIORITY.medium,
+      description: TASK_TEXT.swapDetails,
+    },
+    // Time spent waiting for disks is not counted as busy: a host stuck on a failing drive reads as idle.
+    {
+      kind: DETECTOR_KEYS.ioWait,
+      window: DETECTOR_GRACE_MILLISECONDS.ioWait,
+      holds: (point) => point.cpu.ioWaitPercent >= DETECTOR_THRESHOLDS.ioWaitPercent,
+      title: TASK_TEXT.ioWait(host.label),
+      priority: TASK_PRIORITY.medium,
+      description: TASK_TEXT.ioWaitDetails,
+    },
+    {
+      kind: DETECTOR_KEYS.steal,
+      window: DETECTOR_GRACE_MILLISECONDS.steal,
+      holds: (point) => point.cpu.stealPercent >= DETECTOR_THRESHOLDS.stealPercent,
+      title: TASK_TEXT.steal(host.label),
+      priority: TASK_PRIORITY.medium,
+      description: TASK_TEXT.stealDetails,
     },
     {
       kind: DETECTOR_KEYS.temperature,
@@ -656,7 +686,7 @@ function sustainedProblems(inputs: DetectorInputs, host: HostView, judged: Set<s
         finding(inputs, {
           key,
           title: check.title,
-          description: TASK_TEXT.sustainedDetails,
+          description: check.description ?? TASK_TEXT.sustainedDetails,
           priority: check.priority,
           hostId: host.id,
           resource: { kind: TASK_RESOURCE.host, id: host.id, label: host.label },

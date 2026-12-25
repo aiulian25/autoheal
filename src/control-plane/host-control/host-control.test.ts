@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { OldImageView } from "../../shared/api.js";
-import { cleansOn, controlOf, imagesPastKeeping, isDatabaseImage, nextCleanupAt, policyOf } from "./host-control.js";
+import {
+  cleansOn,
+  cleanupWindowAt,
+  controlOf,
+  imagesPastKeeping,
+  isDatabaseImage,
+  lastClosedCleanupWindow,
+  nextCleanupAt,
+  policyOf,
+} from "./host-control.js";
 
 const WINDOW = { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" };
 const LONDON = "Europe/Lisbon";
@@ -150,6 +159,46 @@ describe("when unused images are removed", () => {
       FIRST_OF_NOVEMBER_OPENS,
     );
     expect(nextCleanupAt("off", null, LONDON, WINDOW, THURSDAY)).toBeNull();
+  });
+
+  it("counts a window by the day it opens, so one that runs past midnight cleans on Sunday night, not Saturday's", () => {
+    const LATE = { securityInWindow: true, windowStart: "23:00", windowEnd: "02:00" };
+    const UTC = "UTC";
+    const saturdayOpens = Date.UTC(2026, 9, 24, 23, 0);
+    const sundayOpens = Date.UTC(2026, 9, 25, 23, 0);
+    const HOUR = 60 * 60 * 1000;
+    // Sunday 00:30 is inside the window that opened on Saturday: not the schedule's, which opens that evening.
+    const earlySunday = Date.UTC(2026, 9, 25, 0, 30);
+    expect(cleanupWindowAt("weekly", null, UTC, LATE, earlySunday)).toEqual({
+      opensAt: sundayOpens,
+      closesAt: sundayOpens + 3 * HOUR,
+    });
+    expect(nextCleanupAt("weekly", null, UTC, LATE, earlySunday)).toBe(sundayOpens);
+    // Monday 00:30 is still Sunday's window: open now.
+    const earlyMonday = Date.UTC(2026, 9, 26, 0, 30);
+    expect(cleanupWindowAt("weekly", null, UTC, LATE, earlyMonday)?.opensAt).toBe(sundayOpens);
+    expect(nextCleanupAt("weekly", null, UTC, LATE, earlyMonday)).toBe(earlyMonday);
+    // Once it has closed, the last closed one is Sunday's, and never Saturday's.
+    expect(lastClosedCleanupWindow("weekly", UTC, LATE, earlyMonday)?.opensAt).toBe(sundayOpens - 7 * DAY);
+    expect(lastClosedCleanupWindow("weekly", UTC, LATE, earlyMonday + 2 * HOUR)?.opensAt).toBe(sundayOpens);
+    expect(saturdayOpens).toBeLessThan(earlySunday);
+  });
+
+  it("keeps to the host's own clock across the change to summer time, and has no window while off", () => {
+    // The last Sunday of March 2027: 03:00 in Lisbon is 02:00 UTC from that night on.
+    const beforeChange = Date.UTC(2027, 2, 25, 12, 0);
+    expect(nextCleanupAt("weekly", null, LONDON, WINDOW, beforeChange)).toBe(Date.UTC(2027, 2, 28, 2, 0));
+    expect(cleanupWindowAt("off", null, LONDON, WINDOW, THURSDAY)).toBeNull();
+    expect(lastClosedCleanupWindow("off", LONDON, WINDOW, THURSDAY)).toBeNull();
+  });
+
+  it("does not let a clean-up that never finished use up the week: only one done does", () => {
+    const duringWindow = SUNDAY_OPENS + 30 * 60 * 1000;
+    // An attempt that failed leaves the last one done where it was, a week back: the window is still this one.
+    expect(cleanupWindowAt("weekly", SUNDAY_OPENS - 7 * DAY, LONDON, WINDOW, duringWindow)?.opensAt).toBe(SUNDAY_OPENS);
+    expect(cleanupWindowAt("weekly", SUNDAY_OPENS + 60_000, LONDON, WINDOW, duringWindow)?.opensAt).toBe(
+      FIRST_OF_NOVEMBER_OPENS,
+    );
   });
 
   it("is now while its window is open and nothing ran yet, and next week once it has", () => {

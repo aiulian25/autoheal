@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { openBand, sayYesToBand } from "../test-support/confirm-band.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES } from "../../../src/shared/api.js";
 import { TEXT } from "../constants.js";
@@ -48,6 +49,7 @@ describe("the settings page", () => {
     expect(notice.textContent).toContain("verified configuration backup");
     const card = await fold("Trusted proxies");
     fireEvent.click(within(card).getByRole("button", { name: `Trust ${RELAY}` }));
+    sayYesToBand();
     await waitFor(() => expect(screen.queryByText(/Saved settings for trusted proxies/)).toBeNull());
     expect(repaired).toBe(true);
   });
@@ -157,7 +159,7 @@ describe("the settings page", () => {
     const card = await fold("Ollama");
     expect(await within(card).findByText("Chosen here; the .env's is the fallback.")).toBeTruthy();
     fireEvent.click(within(card).getByRole("button", { name: "Use the .env's" }));
-    fireEvent.click(within(card).getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     await waitFor(() =>
       expect(chosen).toHaveBeenCalledWith(API_ROUTES.ollamaSettings, expect.objectContaining({ method: "DELETE" })),
     );
@@ -179,6 +181,7 @@ describe("the settings page", () => {
     const card = await fold("Trusted proxies");
 
     fireEvent.click(within(card).getByRole("button", { name: `Trust ${RELAY}` }));
+    sayYesToBand();
     expect(
       await within(card).findByText(
         `Your request came through ${RELAY}, a trusted proxy, so Autoheal counts it as from ${BROWSER}.`,
@@ -190,6 +193,13 @@ describe("the settings page", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Add" }));
     expect(await within(card).findByText("10.0.0.0/24")).toBeTruthy();
     fireEvent.click(within(card).getAllByRole("button", { name: "Remove" })[0]!);
+    // Beside the address it is about, saying what stops being believed.
+    const removing = openBand();
+    expect(removing.getAttribute("aria-label")).toMatch(/^Stop trusting .+\?$/);
+    expect(removing.previousElementSibling?.textContent).toContain(
+      removing.getAttribute("aria-label")!.slice("Stop trusting ".length, -1),
+    );
+    sayYesToBand();
 
     await waitFor(() =>
       expect(sent(fetch, "PUT", API_ROUTES.trustedProxies)).toEqual([

@@ -82,6 +82,7 @@ const story: ContainerTimelineEntry[] = [
       outcome: "Stopped paperless.",
       output: null,
       recoveryBackupId: null,
+      tagChange: null,
       packages: [],
       progress: null,
       stack: null,

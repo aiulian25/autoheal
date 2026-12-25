@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +12,7 @@ import {
   type SessionView,
 } from "../../../src/shared/api.js";
 import { HTTP_STATUS } from "../../../src/shared/constants.js";
-import { PATHS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
+import { PATHS, SESSION_QUERY_KEY } from "../constants.js";
 import { AccountPage } from "./account-page.js";
 import { LoginPage } from "./auth-pages.js";
 
@@ -109,7 +110,7 @@ describe("passkeys", () => {
 
   it("adds one after a current code: the browser's prompt, and it names itself", async () => {
     browser.startRegistration.mockResolvedValue(MADE);
-    const fetch = serve({ usable: true, offered: false }, []);
+    const fetch = serve({ usable: true }, []);
     renderAt(PATHS.account, true);
 
     expect(await screen.findByText("No passkeys yet.")).toBeTruthy();
@@ -132,7 +133,7 @@ describe("passkeys", () => {
     browser.startRegistration.mockRejectedValueOnce(
       Object.assign(new Error("previously registered"), { code: "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED" }),
     );
-    serve({ usable: true, offered: false }, []);
+    serve({ usable: true }, []);
     renderAt(PATHS.account, true);
 
     fireEvent.click(await screen.findByRole("button", { name: "Add a passkey" }));
@@ -144,7 +145,7 @@ describe("passkeys", () => {
   });
 
   it("lists each with its manager's name, and renames or removes it in place", async () => {
-    const fetch = serve({ usable: true, offered: true }, [PHONE]);
+    const fetch = serve({ usable: true }, [PHONE]);
     renderAt(PATHS.account, true);
     const passkey = apiPath(API_ROUTES.accountPasskey, { passkeyId: PHONE.id });
 
@@ -161,21 +162,21 @@ describe("passkeys", () => {
 
     fireEvent.click(section.getByRole("button", { name: "Remove" }));
     expect(sentTo(fetch, "DELETE", passkey)).toEqual([]);
-    fireEvent.click(section.getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     await waitFor(() => expect(sentTo(fetch, "DELETE", passkey)).toEqual([null]));
   });
 
   it("explains that an IP address can have none, and offers no way to add one there", async () => {
-    serve({ usable: false, offered: false }, []);
+    serve({ usable: false }, []);
     renderAt(PATHS.account, true);
 
     expect(await screen.findByText(/browsers don't allow them at an IP address/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Add a passkey" })).toBeNull();
   });
 
-  it("signs in with a passkey alone from the sign-in page, once someone has one", async () => {
+  it("signs in with a passkey alone from the sign-in page", async () => {
     browser.startAuthentication.mockResolvedValue(ANSWERED);
-    const fetch = serve({ usable: true, offered: true }, []);
+    const fetch = serve({ usable: true }, []);
     renderAt(PATHS.login, false);
 
     fireEvent.click(await screen.findByRole("button", { name: "Passkey" }));
@@ -185,8 +186,24 @@ describe("passkeys", () => {
     expect(sentTo(fetch, "POST", API_ROUTES.passkeySignIn)).toEqual([{ response: ANSWERED }]);
   });
 
-  it("offers no passkey on the sign-in page while nobody has one", async () => {
-    serve({ usable: true, offered: false }, []);
+  it("offers the passkey whether or not anyone has one, and says plainly when the browser has none to give", async () => {
+    // Nobody has one here: the browser finds nothing for this site and stops.
+    browser.startAuthentication.mockRejectedValueOnce(
+      new DOMException("The operation either timed out or was not allowed.", "NotAllowedError"),
+    );
+    const fetch = serve({ usable: true }, []);
+    renderAt(PATHS.login, false);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Passkey" }));
+    expect(await screen.findByText(/The browser stopped without a passkey/)).toBeTruthy();
+    // Nothing was sent as an answer, and the password is still there to use.
+    expect(sentTo(fetch, "POST", API_ROUTES.passkeySignIn)).toEqual([]);
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Passkey" })).toBeTruthy();
+  });
+
+  it("offers no passkey on the sign-in page where none can work: at an IP address", async () => {
+    serve({ usable: false }, []);
     renderAt(PATHS.login, false);
 
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();

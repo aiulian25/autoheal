@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
@@ -94,12 +95,12 @@ it("asks before it stops trusting a publisher or drops a rule", async () => {
 
   fireEvent.click(await screen.findByRole("button", { name: text.removeRuleFor("ghcr.io/example/app") }));
   expect(sent).toHaveLength(0);
-  fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+  sayYesToBand();
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toMatchObject({ url: apiPath(API_ROUTES.imageTrustRule, { ruleId: "r1" }), method: "DELETE" });
 
   fireEvent.click(screen.getByRole("button", { name: text.removePublisherFor("example") }));
-  fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+  sayYesToBand();
   await waitFor(() => expect(sent).toHaveLength(2));
   expect(sent[1]).toMatchObject({
     url: apiPath(API_ROUTES.imageTrustPublisher, { name: "example" }),

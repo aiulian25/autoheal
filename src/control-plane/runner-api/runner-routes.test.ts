@@ -79,6 +79,7 @@ describe("host enrolment and the runner API", () => {
         undoFailedUpdates: [],
         clearBuildCache: false,
         restartsResetAt: {},
+        checkpointExceptions: {},
       },
     });
     expect(await listedHost("HP")).toMatchObject({

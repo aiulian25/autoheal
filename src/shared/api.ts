@@ -1,4 +1,5 @@
 import type { JarvisAnswerHow } from "./jarvis.js";
+import type { CheckpointExceptionKind } from "./constants.js";
 import type { ImageProvenance } from "./image-provenance.js";
 import type { VolumeReport } from "./volumes.js";
 import type { NetworkReport } from "./networks.js";
@@ -45,6 +46,7 @@ import {
   type SecretSource,
   type SettingKey,
   type JobStatus,
+  type TagChangeEnding,
   type ReplayStatus,
   type RestartChoice,
   type RESTORE_SOURCE,
@@ -122,6 +124,8 @@ export const API_ROUTES = {
   accountSavedViews: "/api/account/view-preferences/views",
   accountSavedView: "/api/account/view-preferences/views/:viewId",
   accountBoardArrangement: "/api/account/view-preferences/board",
+  accountHostCards: "/api/account/view-preferences/host-cards/:hostId",
+  accountInstallDomain: "/api/account/view-preferences/install-domain",
   accountSession: "/api/account/sessions/:sessionId",
   accountOtherSessions: "/api/account/sessions/others",
   // The signed-in person's own passkeys: listed, added once a code says it is them, renamed, removed.
@@ -198,6 +202,7 @@ export const API_ROUTES = {
   containerControls: "/api/inventory/hosts/:hostId/containers/control",
   // An admin clears a container's restarts this hour and Autoheal's wait on it.
   restartsReset: "/api/inventory/hosts/:hostId/containers/:containerName/restarts/reset",
+  checkpointExceptions: "/api/inventory/hosts/:hostId/containers/:containerName/checkpoint-exceptions",
   // Several containers' new images, one at a time: the rest wait if one does not come back healthy.
   containerUpdates: "/api/inventory/hosts/:hostId/containers/updates",
   // A Compose stack's containers restarted one at a time, those the others depend on first.
@@ -459,6 +464,8 @@ export const API_ERRORS = {
   runnerCannotChangeTags: "runner_cannot_change_tags",
   containerNotFound: "container_not_found",
   restartResetUnsupported: "restart_reset_unsupported",
+  checkpointExceptionLimit: "checkpoint_exception_limit",
+  checkpointExceptionNotFound: "checkpoint_exception_not_found",
   resultConflict: "result_conflict",
   jobNotFound: "job_not_found",
   jobUnavailable: "job_unavailable",
@@ -670,6 +677,8 @@ export interface HostHealthView {
   drives?: DriveHealth[];
   dockerVersion?: string | null;
   imageStore?: string | null;
+  // Disks its host has mounted that its runner cannot see; absent from older runners.
+  disksNotInView?: string[];
   address?: string | null;
   gpuNotGiven?: boolean;
   cpuTemperatures?: { label: string; celsius: number }[];
@@ -895,7 +904,40 @@ export interface HostControlView {
   nextCleanupAt: number | null;
   // The host's own time zone, so that time shows as the host's clock does.
   timeZone: string;
-  lastCleanup: JobView | null;
+  cleanups: HostCleanupsView;
+  // The last window that should have cleaned and closed without a finished clean-up; null when none was missed.
+  missedCleanup: MissedCleanupView | null;
+}
+
+export interface MissedCleanupView {
+  // When that window opened.
+  opensAt: number;
+  // How many times the clean-up was tried in it, and what the last try said; none when the host could not act.
+  attempts: number;
+  lastOutcome: string | null;
+}
+
+/**
+ * What Autoheal's own clean-ups last did on a host, each kind apart so none hides another: the schedule's run, the
+ * nightly removal of images updates replaced, the networks apps left behind, and a run at once for a full disk.
+ */
+export interface HostCleanupsView {
+  scheduled: JobView | null;
+  nightly: JobView | null;
+  networks: JobView | null;
+  fullDisk: JobView | null;
+  // The latest of them all, newest first, for looking back further than the last of each.
+  recent: JobView[];
+}
+
+/** A mount a person said to leave out of the copies made before a change, and who reviewed it when. */
+export interface CheckpointExceptionView {
+  target: string;
+  source: string;
+  // The whole directory, or only the sockets and named pipes among its files.
+  kind: CheckpointExceptionKind;
+  reviewedBy: string;
+  reviewedAt: number;
 }
 
 export interface HostControlChange {
@@ -906,12 +948,13 @@ export interface HostControlChange {
   clearLeftNetworks?: boolean;
 }
 
-/** Whether passkeys work here, and whether the sign-in page offers one. */
+/**
+ * Whether passkeys work here. Anyone may ask, signed in or not, so it says nothing of whether a passkey was ever made:
+ * the answer is the same for a dashboard with none and one with many.
+ */
 export interface PasskeyStatusView {
   // False while the dashboard is reached at an IP address: browsers keep passkeys to names.
   usable: boolean;
-  // Someone has a passkey for this address.
-  offered: boolean;
 }
 
 export interface PasskeyView {
@@ -952,6 +995,9 @@ export interface ResourceAdviceView {
   limitBytes?: number | null;
   // Times it ran out of memory within the window.
   oomKills: number;
+  // Its CPU limit, how much of the last quarter of an hour that held it back, and a step up to try; null while the
+  // limit is not holding it back, or it has none.
+  cpu: { limitCores: number; throttledPercent: number; suggestedCores: number } | null;
 }
 
 export interface TimelineTaskView {
@@ -1719,6 +1765,11 @@ export interface TaskActivityView {
   createdAt: number;
 }
 
+export interface TagChangeView {
+  tag: string;
+  ending: TagChangeEnding | null;
+}
+
 export interface JobView {
   id: string;
   hostId: string;
@@ -1737,6 +1788,9 @@ export interface JobView {
   packages: string[];
   // The safety copy this restore made, which Undo goes back to; null for every other job and for older results.
   recoveryBackupId: string | null;
+  // A change of tag: the version asked for, and how it ended once it has, where its runner says. Null for every
+  // other job.
+  tagChange: TagChangeView | null;
   // An update or a recreate on its way: what it is doing now, the new image's layers as they come.
   progress: UpdateProgress | null;
   // The Compose project a stack job works on, whose containers its rows show at work; null for every other job.

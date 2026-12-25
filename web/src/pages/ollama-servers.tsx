@@ -16,7 +16,7 @@ import {
   sizeText,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { ErrorNotice, Loading } from "../components/common.js";
 import { Icon } from "../components/icons.js";
 import { TEXT } from "../constants.js";
@@ -237,7 +237,7 @@ function ServerRow({
   defaultLabel: string;
 }) {
   const refresh = useServersRefresh();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const [changing, setChanging] = useState(false);
   const fields = { name: server.name, url: server.url, model: server.model, contextTokens: server.contextTokens };
   const answering = server.status.reachable;
@@ -259,7 +259,9 @@ function ServerRow({
   });
   const labelsOn = hosts.filter(({ id }) => server.hostIds.includes(id)).map(({ label }) => label);
   const confirmRemove = () => {
-    asking.confirm(text.removeServerConfirm(server.name, labelsOn), () => remove.mutate());
+    asking.ask(text.removeServerConfirm(server.name, labelsOn), text.removeServerNamed(server.name), () =>
+      remove.mutate(),
+    );
   };
   const toggleHost = (hostId: string) =>
     setHosts.mutate(
@@ -349,7 +351,7 @@ function ServerRow({
           </button>
         </div>
       )}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={pickModel.error ?? setHosts.error ?? remove.error} />
     </section>
   );

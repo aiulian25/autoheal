@@ -1,15 +1,18 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent } from "react";
+import { Fragment, type FormEvent } from "react";
 import { API_ROUTES, type SettingsView, type TrustedProxiesView } from "../../../../src/shared/api.js";
 import { INTEGRATION_SOURCES } from "../../../../src/shared/constants.js";
 import { api } from "../../api-client.js";
 import { ErrorNotice } from "../../components/common.js";
+import { BAND_TONE, useConfirmBand } from "../../components/confirm-band.js";
 import { TEXT } from "../../constants.js";
 import { settingsQuery } from "../../queries.js";
 import { refreshSettingsNotice } from "./refresh-settings-notice.js";
 import { countState, SettingsFold } from "./settings-fold.js";
 
 const text = TEXT.settingsPage;
+// Where the question about the proxy this request came through is drawn: no address is called this.
+const OFFERED = "offered";
 
 // How the person's own request came in: straight from their browser, through a proxy Autoheal does not
 // trust yet, or through one it trusts.
@@ -45,6 +48,7 @@ export function TrustedProxiesCard({ view }: { view: TrustedProxiesView }) {
     },
   });
   const proxies = text.proxies;
+  const asking = useConfirmBand();
   const fixed = view.source === INTEGRATION_SOURCES.environment;
   const offered = fixed ? null : untrustedProxyOf(view);
   const add = (event: FormEvent<HTMLFormElement>) => {
@@ -65,26 +69,44 @@ export function TrustedProxiesCard({ view }: { view: TrustedProxiesView }) {
           <button
             type="button"
             disabled={save.isPending}
-            onClick={() => save.mutate((addresses) => [...addresses, offered])}
+            onClick={() =>
+              asking.ask(
+                proxies.trustConfirm(offered, view.forwardedFor ?? offered),
+                proxies.trust(offered),
+                () => save.mutate((addresses) => [...addresses, offered]),
+                { at: OFFERED, tone: BAND_TONE.warning, icon: "lock" },
+              )
+            }
           >
             {proxies.trust(offered)}
           </button>
         )}
       </div>
+      {asking.bandAt(OFFERED)}
       {view.addresses.map((address) => (
-        <div key={address} className="key-row">
-          <span className="mono">{address}</span>
-          {!fixed && (
-            <button
-              className="quiet danger"
-              type="button"
-              disabled={save.isPending}
-              onClick={() => save.mutate((addresses) => addresses.filter((other) => other !== address))}
-            >
-              {proxies.remove}
-            </button>
-          )}
-        </div>
+        <Fragment key={address}>
+          <div className="key-row">
+            <span className="mono">{address}</span>
+            {!fixed && (
+              <button
+                className="quiet danger"
+                type="button"
+                disabled={save.isPending}
+                onClick={() =>
+                  asking.ask(
+                    proxies.removeConfirm(address),
+                    proxies.removeNamed(address),
+                    () => save.mutate((addresses) => addresses.filter((other) => other !== address)),
+                    { at: address },
+                  )
+                }
+              >
+                {proxies.remove}
+              </button>
+            )}
+          </div>
+          {asking.bandAt(address)}
+        </Fragment>
       ))}
       {fixed ? (
         <p className="key-form small muted">{proxies.fromEnvironment}</p>

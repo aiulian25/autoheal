@@ -50,7 +50,15 @@ const registryAuthHeader = (access: RegistryAccess) =>
   ).toString("base64url");
 import { LocalDockerConnection } from "./local-docker-connection.js";
 
-export class DockerError extends Error {}
+export class DockerError extends Error {
+  // The HTTP status Docker answered with, where the error is its answer: what tells a refusal from a thing gone.
+  constructor(
+    message: string,
+    readonly status: number | null = null,
+  ) {
+    super(message);
+  }
+}
 
 export interface StreamCommandOptions {
   input?: Readable;
@@ -141,6 +149,12 @@ export interface DockerInfo {
 }
 
 /** What Docker's list of networks says of each. */
+/** What Docker says one image removal did: names taken off, and images and layers deleted. */
+export interface ImageRemovalSteps {
+  untagged: string[];
+  deleted: string[];
+}
+
 export interface DockerNetwork {
   Name: string;
   Id?: string;
@@ -781,10 +795,18 @@ export class DockerClient {
     this.assertOk(status, body);
   }
 
-  /** Never forced: Docker refuses an image a container still uses, or one with other names. */
-  async removeImage(reference: string): Promise<void> {
+  /**
+   * Never forced: Docker refuses an image a container still uses, or one with other names. Answers what Docker did:
+   * the names it took off, and the images and layers it deleted. Taking a name off deletes nothing by itself.
+   */
+  async removeImage(reference: string): Promise<ImageRemovalSteps> {
     const { status, body } = await this.request("DELETE", path(DOCKER_PATHS.removeImage, reference));
     this.assertOk(status, body);
+    const steps = JSON.parse(body.toString() || "[]") as { Untagged?: string; Deleted?: string }[];
+    return {
+      untagged: steps.flatMap((step) => (step.Untagged === undefined ? [] : [step.Untagged])),
+      deleted: steps.flatMap((step) => (step.Deleted === undefined ? [] : [step.Deleted])),
+    };
   }
 
   /** Where the engine keeps what it stores, and how: what `docker info` says of its storage. */
@@ -919,7 +941,7 @@ export class DockerClient {
 
   private assertOk(status: number, body: Buffer) {
     if (isFailure(status)) {
-      throw new DockerError(RUNNER_MESSAGES.dockerError(status, body.toString()));
+      throw new DockerError(RUNNER_MESSAGES.dockerError(status, body.toString()), status);
     }
   }
 

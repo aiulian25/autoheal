@@ -1,3 +1,4 @@
+import { useLegacyBrowserPreferences } from "./legacy-browser-preferences.js";
 import { lazy, Suspense, type ComponentType, type ReactNode } from "react";
 import { Navigate, Outlet, createBrowserRouter, type RouteObject } from "react-router";
 import { ErrorNotice, Loading } from "./components/common.js";
@@ -64,6 +65,7 @@ function Step({ path, children }: { path: string; children: ReactNode }) {
 export function SignedInApp() {
   const session = useSession().data ?? null;
   const next = requiredStep(session);
+  useLegacyBrowserPreferences(next === null);
   return next === null ? <Layout session={session!} /> : <Navigate to={next} replace />;
 }
 

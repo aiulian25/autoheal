@@ -169,9 +169,9 @@ export class Installs {
     const { docker, files, hostRoot, hostScript, settings, fetchImplementation } = this.dependencies;
     if (/^\s*(include|extends)\s*:/m.test(text)) return refused(COMPOSE_IMPORT.unsafe);
     const source =
-      page.owner === undefined || page.name === undefined
+      page.forge === undefined || page.owner === undefined || page.name === undefined
         ? null
-        : { owner: page.owner, name: page.name, folder: page.folder ?? "" };
+        : { forge: page.forge, owner: page.owner, name: page.name, folder: page.folder ?? "" };
     const projectSettings = source === null ? null : await readProjectSettings(source, fetchImplementation, deadline);
     if (projectSettings === PROJECT_FILE_TOO_LARGE) return refused(COMPOSE_IMPORT.settingsTooLarge);
     const read = await hostScript(parseComposeScript(text, projectSettings), CHECK_TIMEOUT_MILLISECONDS);

@@ -264,6 +264,7 @@ class InMemoryDocker {
       throw new Error(`Conflict: ${reference} is in use or still has a name`);
     }
     this.images.delete(reference);
+    return { untagged: [reference], deleted: [reference] };
   }
 }
 

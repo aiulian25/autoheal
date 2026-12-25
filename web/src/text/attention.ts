@@ -10,6 +10,7 @@ import {
   wordsOf,
 } from "../../../src/shared/constants.js";
 import type { ATTENTION_PLACE, AttentionPlaceKind } from "../constants.js";
+import { TAG_CHANGE_ENDED, tagChangeEndedKind } from "./stacks.js";
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 const things = (count: number) => plural(count, "thing", "things");
@@ -179,6 +180,14 @@ export const ATTENTION_TEXT = {
     leave: "Leave it stopped",
     stopIt: "Stop it",
     stopWatching: "Stop watching this container",
+    stopWatchingAsk: {
+      title: (name: string) => `Stop watching ${name}?`,
+      ignored: "from now on: its failures are neither handled nor told",
+      dismissed: "now: this incident is dismissed",
+      kept: "kept: the container, as it is",
+      means: "Its recovery is set to Ignore. Set it back in the container's settings.",
+      button: "Stop watching",
+    },
     seeWhy: "See why",
     open: (where: string) => `Open ${where}`,
     done: "Done",
@@ -307,7 +316,11 @@ export const ATTENTION_TEXT = {
         `saw it come back (${String(data.occurrences)} times) and reopened it`,
       incident_linked: () => "linked the incident",
       job_requested: (data: Record<string, unknown>) => `asked to ${wordsOf(String(data.action))}`,
-      job_finished: (data: Record<string, unknown>) => String(data.outcome),
+      // A change of tag that failed says first which kind of end it was, for the version asked for.
+      job_finished: (data: Record<string, unknown>) =>
+        data.succeeded === false && typeof data.tag === "string"
+          ? `${TAG_CHANGE_ENDED[tagChangeEndedKind(data.ending)](data.tag)} ${String(data.outcome)}`
+          : String(data.outcome),
       assessed: (data: Record<string, unknown>) =>
         data.decision === null
           ? `could not ask Ollama (${String(data.reason)})`

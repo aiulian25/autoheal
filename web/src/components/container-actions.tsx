@@ -20,8 +20,8 @@ import {
   type ContainerAction as AnyContainerAction,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { askFirstQuestion } from "../ask-first.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { waitsForYes, type AskedAction } from "../ask-first.js";
+import { AskBand } from "./ask-band.js";
 import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { releaseNotesLink } from "../release-links.js";
 import { Badge, ErrorNotice, FollowedLog, PlainText, TimeAgo } from "./common.js";
@@ -133,7 +133,7 @@ export function ContainerActions({
   tools?: ReactNode;
 }) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const [asked, setAsked] = useState<AskedAction | null>(null);
   const inPanel = tools !== undefined;
   const actions = inPanel ? panelActionsFor(container, parked) : actionsFor(container, parked);
   const [reviewing, setReviewing] = useState<typeof JOB_ACTION.update | typeof JOB_ACTION.rollBack | null>(null);
@@ -158,17 +158,10 @@ export function ContainerActions({
     else run.mutate({ action });
   };
   // Rolling back puts the container's data back as it was, and what changed since is lost: asked first. So is a
-  // removal, and a stop where this browser chose that.
+  // removal, a recreation, and a stop where this browser chose that.
   const ask = (action: ContainerAction) => {
-    const question =
-      action === JOB_ACTION.rollBack
-        ? TEXT.actions.confirmRollBack(container.name)
-        : askFirstQuestion(action, [container.name]);
-    if (question === null) {
-      proceed(action);
-      return;
-    }
-    asking.confirm(question, () => proceed(action));
+    if (waitsForYes(action, 1)) setAsked(action);
+    else proceed(action);
   };
   const latest = inPanel ? jobs.data?.find((job) => job.action !== JOB_ACTION.logs) : jobs.data?.[0];
   return (
@@ -229,7 +222,17 @@ export function ContainerActions({
           }}
         />
       )}
-      {asking.question}
+      {asked !== null && (
+        <AskBand
+          key={asked}
+          asked={{ action: asked, targets: [container] }}
+          onCancel={() => setAsked(null)}
+          onConfirm={() => {
+            setAsked(null);
+            proceed(asked);
+          }}
+        />
+      )}
       <ErrorNotice error={run.error ?? jobs.error} />
     </div>
   );

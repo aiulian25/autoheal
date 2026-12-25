@@ -1,6 +1,20 @@
 import { ENV_DRY_RUN, type LayerState, type UpdatePhase } from "../../../src/shared/constants.js";
 import type { LineAction } from "../container-motion.js";
 
+// What a failed move to a newer version came to, before its host's words why: nothing was changed; everything was put
+// back; or something is not as it was and waits for a person. Unsaid for a host whose runner does not say which.
+export const TAG_CHANGE_ENDED = {
+  blocked: (tag: string) => `Not moved to ${tag}, nothing changed.`,
+  recovered: (tag: string) => `Not moved to ${tag}, put back as it was.`,
+  needs_you: (tag: string) => `Not moved to ${tag}, and it needs you.`,
+  unsaid: (tag: string) => `Not moved to ${tag}.`,
+} as const;
+export type TagChangeEndedKind = keyof typeof TAG_CHANGE_ENDED;
+export const tagChangeEndedKind = (ending: unknown): TagChangeEndedKind =>
+  typeof ending === "string" && ending !== "unsaid" && ending in TAG_CHANGE_ENDED
+    ? (ending as TagChangeEndedKind)
+    : "unsaid";
+
 /** Stacks, container backups, updates, images and where they come from. */
 export const STACKS_TEXT = {
   containerBackup: {
@@ -53,6 +67,9 @@ export const STACKS_TEXT = {
     undoTo: (when: string) => `Undo goes back to the copy this restore made first, at ${when}.`,
     whatIsLost: (name: string) =>
       `Whatever ${name} changed since then is lost. A safety backup of it as it is now is taken first.`,
+    restoreStopsItself: "It is stopped while this is put back, then started again.",
+    restoreStopsThese: (names: string) => `Stops ${names} while this is put back, then starts them again.`,
+    steps: "What it did",
     olderImageCompose: (image: string) =>
       `This was made with ${image}, and a different image runs now. Its Compose file comes back too, and goes back to that version if it names one. A tag such as latest cannot go back, and its data may not suit the newer image.`,
     olderImageAlone: (image: string) =>
@@ -181,6 +198,7 @@ export const STACKS_TEXT = {
     rotate: "Replace",
     rotateFor: (scope: string) => `Replace the credential for ${scope}`,
     remove: "Remove",
+    removeFor: (scope: string) => `Remove the credential for ${scope}`,
     removeConfirm: (scope: string) =>
       `Remove the credential for ${scope}? Images under it go back to being read anonymously, which private ones refuse.`,
     test: "Try it",
@@ -281,6 +299,35 @@ export const STACKS_TEXT = {
       compose: (stack: string) => `Compose file of ${stack}`,
       remove: (stack: string) => `Remove stack ${stack}`,
       tick: (stack: string) => `Tick every container of ${stack}`,
+    },
+    // Asked in a band directly under the stack's header, or above the Compose panel's own buttons.
+    ask: {
+      restart: (stack: string) => `Restart stack ${stack}?`,
+      stop: (stack: string) => `Stop stack ${stack}?`,
+      restartButton: "Restart stack",
+      stopButton: "Stop stack",
+      onHost: (host: string) => `on ${host}`,
+      restarts: (names: readonly string[]) => `restarts ${names.length}: ${names.join(", ")}`,
+      stops: (names: readonly string[]) => `stops ${names.length}: ${names.join(", ")}`,
+      leftAlone: (names: readonly string[]) => `left alone: ${names.join(", ")}`,
+      restartMeans: "Each is down for a moment as it restarts, those the others need first.",
+      stopMeans: "They stay down until the stack is started again.",
+      discard: "Discard your edits?",
+      discardGoes: (files: readonly string[]) => `goes: your edits to ${files.join(", ")}`,
+      discardKept: "kept: the files on the host, as they are",
+      discardButton: "Discard edits",
+      putBack: (stack: string) => `Put the last files of ${stack} back?`,
+      putBackGoes: (files: readonly string[]) => `replaced by their last copy: ${files.join(", ")}`,
+      putBackMeans: "The files as they are now are replaced. No container changes until the stack is recreated.",
+      putBackButton: "Put the last files back",
+      rebuild: (stack: string) => `Rebuild ${stack}?`,
+      rebuildMeans: "Its images are built again and its containers recreated: each is down while that runs.",
+      rebuildButton: "Rebuild",
+      recreate: (stack: string) => `Recreate ${stack}?`,
+      saveAndRecreate: (stack: string) => `Save and recreate ${stack}?`,
+      saves: (files: readonly string[]) => `saves ${files.join(", ")}`,
+      recreateMeans: "Each container it recreates is down while that runs.",
+      nothingChanges: "By Compose's own check this changes no container.",
     },
     readOnly: "Read only: this host keeps one of its containers to itself.",
     noCompose: "This container was started without Compose, so it has no Compose file to show.",
@@ -416,10 +463,8 @@ export const STACKS_TEXT = {
   containerImages: {
     heading: "Updates",
     title: "Container images",
-    actionsLabel: "Apply the ticked updates",
-    line: (hours: number) =>
-      `Checked every ${hours === 1 ? "hour" : `${hours} hours`}, for a new image behind each tag and a newer version ` +
-      "than it. Applied by recreating the container with its settings and volumes.",
+    status: "Status",
+    recreates: "Updating recreates the selected containers with their settings and volumes.",
     // Followed by how long ago its oldest check was.
     allCurrent: "Every image here was up to date at its last check, the oldest",
     noContainers: "No containers here to check.",
@@ -443,6 +488,8 @@ export const STACKS_TEXT = {
     // Its line while it moves: the step its host reports, and before the first, this.
     tagChangeOf: (name: string) => `How the move of ${name} to its new version goes`,
     aboutToStart: "about to start",
+    // The last try at the version a row offers, while it is the last: how it ended, and why.
+    lastTryOf: (name: string) => `How the last move of ${name} to its new version ended`,
     handTicked: (count: number) => `Hand ${count} to Ollama`,
     handed: (count: number) => `Handed ${count} to Ollama.`,
     tickOne: (name: string) => `Tick the new version of ${name}`,
@@ -455,7 +502,7 @@ export const STACKS_TEXT = {
     ignoreTicked: (count: number) => `Ignore ${count}`,
     ignoreTickedThis: (count: number) => `Ignore the version out now for the ${count} ticked`,
     ignoreTickedEvery: (count: number) => `Ignore every new version of the ${count} ticked`,
-    ignoredTitle: "Ignored",
+    ignored: (count: number) => `Ignored (${count})`,
     ignoredEvery: "every new version",
     stopIgnoring: "Stop ignoring",
     stopIgnoringOf: (name: string) => `Stop ignoring new versions of ${name}`,
@@ -464,7 +511,7 @@ export const STACKS_TEXT = {
     watching: (count: number) =>
       `${count} new ${count === 1 ? "image is" : "images are"} out, but this host only watches. Set ${ENV_DRY_RUN}=0 on it to update from here.`,
     selectOne: (name: string) => `Update ${name}`,
-    update: (count: number) => `Update ${count} ${count === 1 ? "container" : "containers"}`,
+    review: (count: number) => `Review ${count} ${count === 1 ? "container" : "containers"}`,
     states: {
       queued: "next in line",
       current: "updating now…",

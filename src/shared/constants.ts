@@ -1610,7 +1610,6 @@ export const COMPOSE_IMPORT = {
   fileName: /(^|\/)[^/]*compose[^/]*\.ya?ml$/i,
   simplestFirst: ["sqlite", "postgres"],
   filesOffered: 8,
-  treeUrl: (owner: string, name: string) => `https://api.github.com/repos/${owner}/${name}/git/trees/HEAD?recursive=1`,
 } as const;
 export const COMMAND_NOT_FOUND = "ENOENT";
 // cgroup v2 calls the page cache "file", v1 "cache".
@@ -1813,6 +1812,9 @@ export const DETECTOR_GRACE_MILLISECONDS = {
   ollama: 3 * 60 * 1000,
   memory: 10 * 60 * 1000,
   cpu: 10 * 60 * 1000,
+  swap: 10 * 60 * 1000,
+  ioWait: 10 * 60 * 1000,
+  steal: 10 * 60 * 1000,
   temperature: 5 * 60 * 1000,
   // Docker restarting drops the runner's event stream for seconds; only one that stays down is news.
   healingPaused: 2 * 60 * 1000,
@@ -1832,6 +1834,10 @@ export const DETECTOR_THRESHOLDS = {
   diskCriticalPercent: 95,
   memoryPercent: 90,
   cpuPercent: 90,
+  // Of its swap in use; of its CPU time spent waiting for its disks; of it taken by its hypervisor for other machines.
+  swapPercent: 50,
+  ioWaitPercent: 30,
+  stealPercent: 20,
   temperatureCelsius: 85,
   batteryCriticalPercent: 10,
   // This many Zigbee devices unavailable at once is the network, not the devices.
@@ -1863,6 +1869,9 @@ export const DETECTOR_KEYS = {
   gpuTemperature: "gpu-temperature",
   memory: "memory",
   cpu: "cpu",
+  swap: "swap",
+  ioWait: "io-wait",
+  steal: "steal",
   temperature: "temperature",
   reboot: "reboot",
   osUpdates: "os-updates",
@@ -1884,6 +1893,7 @@ export const DETECTOR_KEYS = {
   newerVersion: "newer-version",
   homeAssistantUpdates: "ha-updates",
   oomLoop: "oom-loop",
+  cpuLimit: "cpu-limit",
 } as const;
 export const DETECTOR_KEY_SEPARATOR = ":";
 // What a detector opened a task about, where a page draws that kind of task its own way.
@@ -2013,6 +2023,12 @@ export const TASK_TEXT = {
     `CPU on ${host} above ${DETECTOR_THRESHOLDS.cpuPercent}% for ${minutesOf(DETECTOR_GRACE_MILLISECONDS.cpu)} minutes`,
   temperature: (host: string, celsius: number) => `The CPU of ${host} is at ${celsius} °C`,
   sustainedDetails: "Its host page shows which containers use the most.",
+  swap: (host: string) => `${host} is swapping`,
+  ioWait: (host: string) => `${host} is waiting on its disks`,
+  steal: (host: string) => `${host} is losing CPU to its hypervisor`,
+  swapDetails: `More than ${DETECTOR_THRESHOLDS.swapPercent}% of its swap has been in use for ${minutesOf(DETECTOR_GRACE_MILLISECONDS.swap)} minutes, which slows everything on it. Its host page shows which containers use the most memory.`,
+  ioWaitDetails: `Its CPU has spent more than ${DETECTOR_THRESHOLDS.ioWaitPercent}% of its time waiting for its disks for ${minutesOf(DETECTOR_GRACE_MILLISECONDS.ioWait)} minutes. Its drives' health and what reads and writes the most are on its host page.`,
+  stealDetails: `For ${minutesOf(DETECTOR_GRACE_MILLISECONDS.steal)} minutes more than ${DETECTOR_THRESHOLDS.stealPercent}% of its CPU time went to other machines on the same hypervisor. Nothing on this host causes that: look at the machine it runs on, or ask its provider.`,
   lifecycleEnding: (release: string, host: string, until: string) =>
     `${release} on ${host} gets security fixes until ${dayOf(until)}`,
   lifecycleExtended: (release: string, host: string) =>
@@ -2343,8 +2359,22 @@ export const STACK_OUTCOMES = {
   tagChangedStopped: (names: readonly string[], tag: string, where: string) =>
     `Changed ${where} to ${tag}; ${names.join(", ")} ${names.length === 1 ? "stays" : "stay"} stopped, as before.`,
   tagNotChanged: (reason: string) => `The tag was not changed: ${reason}.`,
+  // Nothing was changed, yet what was stopped on the way is not back as it was: said, never passed over.
+  tagNotChangedNotBack: (reason: string, problem: string) =>
+    `The tag was not changed: ${reason}. What was stopped for it did not come back (${problem}): it needs you.`,
+  // Compose said it was done, and the container is not on the version asked for: no success, whatever its health.
+  tagStillOn: (name: string, runs: string, wanted: string) => `${name} still runs ${runs}, not ${wanted}`,
+  tagGone: (name: string) => `${name} is no longer there`,
   tagMoreThanTag: "Compose read the edited files as changing more than the tag, so they were put back",
   tagNoCopy: (outcome: string) => `Its data could not be copied aside first, so nothing was changed.${outcome}`,
+  // Found before anything stopped: the services ran throughout and the files were never touched.
+  tagBlocked: (reason: string, notes: readonly string[]) =>
+    `Its data cannot be copied aside first (${[reason, ...notes].join("; ")}), so nothing was stopped and nothing was changed.`,
+  // Found only once it was stopped: whether what was stopped is back as it was is checked, and said.
+  tagNoCopyBack: (outcome: string) =>
+    `Its data could not be copied aside first, so nothing was changed, and what was stopped for it is back as it was.${outcome}`,
+  tagNoCopyNotBack: (outcome: string, problem: string) =>
+    `Its data could not be copied aside first, so nothing was changed, but what was stopped for it did not come back (${problem}): it needs you.${outcome}`,
   notPulled: (reference: string, reason: string) =>
     `${reference} could not be fetched to check who published it (${reason})`,
   tagPutBack: (names: readonly string[], tag: string, problem: string) =>
@@ -2381,6 +2411,11 @@ export const NETWORK_OUTCOMES = {
   locked: (name: string) => `${name} belongs to Docker or Autoheal, so it stayed.`,
   neededByStopped: (name: string, containers: readonly string[]) =>
     `Kept ${name}: ${containers.join(", ")} would not start again without it.`,
+  // The clean-up chose it a moment ago; by the time it is removed it is another network, or in use again.
+  replaced: (name: string) => `Kept ${name}: another network has taken its name since the clean-up chose it.`,
+  appBack: (name: string, project: string) => `Kept ${name}: ${project} has a container here again.`,
+  joined: (name: string, containers: readonly string[]) => `Kept ${name}: ${containers.join(", ")} is on it now.`,
+  notLeftBehind: (name: string) => `Kept ${name}: it is no longer a network an app left behind.`,
   created: (name: string) => `Created ${name}.`,
   createdWith: (name: string, containers: readonly string[]) => `Created ${name}, with ${containers.join(", ")} on it.`,
   notJoined: (container: string, reason: string) => `Could not put ${container} on it. ${reason}`,
@@ -2419,6 +2454,17 @@ export const JOB_STATUS = {
   expired: "expired",
 } as const;
 export const JOB_STATUSES = Object.values(JOB_STATUS);
+// How a change of tag ended, said by the runner that made it: a failed one is one of three things, and which decides
+// what a person does next. Blocked: nothing was changed, and what ran still runs as before. Recovered: the new
+// version did not hold and everything was put back. Needs you: something is not as it was, and is left for a person.
+export const TAG_CHANGE_ENDING = {
+  moved: "moved",
+  blocked: "blocked",
+  recovered: "recovered",
+  needsYou: "needs_you",
+} as const;
+export type TagChangeEnding = (typeof TAG_CHANGE_ENDING)[keyof typeof TAG_CHANGE_ENDING];
+export const TAG_CHANGE_ENDINGS = Object.values(TAG_CHANGE_ENDING) as [TagChangeEnding, ...TagChangeEnding[]];
 export type JobStatus = (typeof JOB_STATUS)[keyof typeof JOB_STATUS];
 // Not collected by then means the runner is away; the moment the person asked has passed.
 export const JOB_EXPIRY_MILLISECONDS = 10 * 60 * 1000;
@@ -2541,6 +2587,11 @@ export const JOB_OUTCOMES = {
   nothingToRollBack: (parked: string) => `There is no ${parked} to roll back to.`,
   checkpointTaken: (mounts: number, size: string) =>
     ` Its data (${mounts} ${mounts === 1 ? "mount" : "mounts"}, ${size}) was kept first: rolling back restores it.`,
+  // A shared directory a person reviewed is not copied and never put back; the app's own data is.
+  checkpointLeftOut: (targets: readonly string[]) => ` Left out of the copy, as reviewed: ${targets.join(", ")}.`,
+  // Sockets and named pipes in a mount a person reviewed: the app makes them anew, so they are not copied.
+  checkpointRuntimeLeftOut: (count: number) =>
+    ` ${count} ${count === 1 ? "socket or named pipe was" : "sockets and named pipes were"} left out, as reviewed.`,
   checkpointSkipped: (reason: string) =>
     ` Its data was not kept (${reason}). Rolling back is blocked without a complete checkpoint; recover its data manually before downgrading.`,
   checkpointRequired: "a complete data checkpoint is required before an update with automatic undo",
@@ -2635,21 +2686,102 @@ export function sizeText(count: number): string {
   return `${Math.ceil(count / BYTES_PER_KILOBYTE)} kB`;
 }
 const imagesText = (count: number) => `${count} ${count === 1 ? "image" : "images"}`;
-const removedText = (images: number, imageBytes: number) => `Removed ${imagesText(images)} (${sizeText(imageBytes)}).`;
+// The size is what Docker lists for each image, added up: layers shared with images still here stay on disk, so it
+// is never said to be what was freed.
+const listedText = (imageBytes: number) => `listed at ${sizeText(imageBytes)}`;
+const removedText = (images: number, imageBytes: number) =>
+  `Removed ${imagesText(images)} (${listedText(imageBytes)}).`;
+// A cleanup's reasons for what it could not remove, kept with its job: this many, each this long.
+export const PRUNE_REPORT = { reasons: 10, reasonCharacters: 200 } as const;
+/** What one cleanup did, image by image: what it found, and how each removal went. */
+export interface PruneCounts {
+  // Unused and not kept for going back: what it set out to remove.
+  eligible: number;
+  // Kept for going back by hand, so left alone; null where a person chose the images themself.
+  kept: number | null;
+  removed: number;
+  removedBytes: number;
+  // Gone before its turn came: someone, or another cleanup, removed it.
+  absent: number;
+  // Docker said no: a container uses it again, or another image is built on it.
+  refused: number;
+  // Docker could not be asked, or answered anything else.
+  failed: number;
+  // Docker took the request, yet the image is still on the host when its list is read again, or that list could
+  // not be read: never counted as removed.
+  unconfirmed: number;
+  // What Docker itself said it did across the run: names taken off, and images and layers deleted.
+  docker: { untagged: number; deleted: number };
+  // The build cache: not asked for, how much went, or that it could not be cleared.
+  cache: { bytes: number } | { error: string } | null;
+}
+const cacheFailed = (counts: PruneCounts) => counts.cache !== null && "error" in counts.cache;
+const cacheCleared = (counts: PruneCounts) => counts.cache !== null && "bytes" in counts.cache;
+const problemsOf = (counts: PruneCounts) =>
+  counts.refused + counts.failed + counts.unconfirmed + (cacheFailed(counts) ? 1 : 0);
+/** Whether a cleanup did all it set out to do: one refusal or failure and it did not. */
+export const pruneComplete = (counts: PruneCounts) => problemsOf(counts) === 0;
+// Some of it done and some not, or none of it: said first, so nobody reads a list of successes as the whole story.
+function pruneStanding(counts: PruneCounts): string {
+  if (pruneComplete(counts)) return "";
+  return counts.removed > 0 || cacheCleared(counts) ? "Partly done." : "Not done.";
+}
+function removedSentence(counts: PruneCounts): string {
+  if (counts.eligible === 0) return "No image was unused.";
+  if (counts.removed === counts.eligible) return removedText(counts.removed, counts.removedBytes);
+  return `Removed ${counts.removed} of ${imagesText(counts.eligible)} that were unused (${listedText(counts.removedBytes)}).`;
+}
+function cacheSentence(cache: PruneCounts["cache"]): string {
+  if (cache === null) return "";
+  return "bytes" in cache
+    ? `Cleared ${sizeText(cache.bytes)} of build cache.`
+    : "The build cache could not be cleared.";
+}
+const wereText = (count: number) => (count === 1 ? "was" : "were");
+export const PRUNE_SIZE_NOTE =
+  "Sizes are what Docker lists for each image: layers shared with images still here stay on disk, so this is not the space freed.";
 export const PRUNE_OUTCOMES = {
-  pruned: (images: number, imageBytes: number, cacheBytes: number | null) =>
+  // What a cleanup did, each step it finished kept, and each it could not finish said beside it.
+  cleaned: (counts: PruneCounts) =>
     [
-      images === 0 ? "No image was unused." : removedText(images, imageBytes),
-      cacheBytes === null ? "" : `Cleared ${sizeText(cacheBytes)} of build cache.`,
+      pruneStanding(counts),
+      removedSentence(counts),
+      counts.absent > 0 ? `${imagesText(counts.absent)} ${wereText(counts.absent)} gone already.` : "",
+      counts.refused > 0 ? `Docker refused ${imagesText(counts.refused)}: in use again, or needed by another.` : "",
+      counts.failed > 0 ? `${imagesText(counts.failed)} could not be removed.` : "",
+      counts.unconfirmed > 0
+        ? `${imagesText(counts.unconfirmed)} ${wereText(counts.unconfirmed)} not confirmed gone: still on the host after Docker took the request.`
+        : "",
+      cacheSentence(counts.cache),
     ]
       .filter((sentence) => sentence !== "")
       .join(" "),
+  // Why one Docker took a removal for is not counted as removed.
+  stillHere: (name: string, untagged: number, deleted: number) =>
+    `not confirmed ${name}: still on the host; Docker took off ${untagged} ${untagged === 1 ? "name" : "names"} and deleted ${deleted}`,
+  unchecked: (name: string, reason: string) =>
+    `not confirmed ${name}: the host's images could not be read again (${reason})`,
+  // The same in numbers, kept with the job: every count, and why Docker refused or failed, a line each.
+  counted: (counts: PruneCounts, reasons: readonly string[]) =>
+    [
+      [
+        `unused ${counts.eligible}`,
+        ...(counts.kept === null ? [] : [`kept for going back ${counts.kept}`]),
+        `removed ${counts.removed}`,
+        `gone already ${counts.absent}`,
+        `refused ${counts.refused}`,
+        `failed ${counts.failed}`,
+        `not confirmed ${counts.unconfirmed}`,
+      ].join(" · "),
+      `Docker took off ${counts.docker.untagged} ${counts.docker.untagged === 1 ? "name" : "names"} and deleted ${counts.docker.deleted} images and layers.`,
+      PRUNE_SIZE_NOTE,
+      ...(counts.cache !== null && "error" in counts.cache ? [`build cache: ${counts.cache.error}`] : []),
+      ...reasons.slice(0, PRUNE_REPORT.reasons).map((reason) => reason.slice(0, PRUNE_REPORT.reasonCharacters)),
+      ...(reasons.length > PRUNE_REPORT.reasons ? [`and ${reasons.length - PRUNE_REPORT.reasons} more`] : []),
+    ].join("\n"),
   dryRun: (images: number, imageBytes: number, cache: boolean) =>
-    `DRY RUN: would remove ${imagesText(images)} (${sizeText(imageBytes)})${cache ? " and clear the build cache" : ""}.`,
-  // Docker refused some, as one more container now uses them: the rest went.
-  refused: (count: number) => ` ${imagesText(count)} could not be removed.`,
+    `DRY RUN: would remove ${imagesText(images)} (${listedText(imageBytes)})${cache ? " and clear the build cache" : ""}.`,
   // The ones a person ticked: a container may have taken one into use since, or someone removed it already.
-  removed: removedText,
   stayed: (count: number) => ` ${imagesText(count)} stayed: in use again, or gone already.`,
 } as const;
 export const UPDATE_VERIFY = {
@@ -2806,10 +2938,17 @@ export const IMAGE_CLEANUP_GAP_DAYS: Record<Exclude<ImageCleanup, typeof IMAGE_C
 export const FIRST_WEEK_LAST_DAY = 7;
 // How far ahead the host's page looks for the next clean-up.
 export const IMAGE_CLEANUP_LOOKAHEAD_DAYS = 70;
+// How far back it looks for the last window that should have cleaned: past a monthly schedule's longest gap.
+export const IMAGE_CLEANUP_LOOKBACK_DAYS = 35;
+// A scheduled clean-up that did not finish is tried again inside the same window: this many times in all, each this
+// long after the last ended. Past that, or once the window closes, it waits for the next one.
+export const CLEANUP_ATTEMPTS = { perWindow: 3, gapMilliseconds: 20 * 60 * 1000 } as const;
 // On a host that cleans up by itself, the image an update replaced stays this long for going back to it by hand, then
 // goes on the next night. It does not wait for the schedule's day: an app updated shortly before each of those would
 // always have one too young to go.
 export const KEPT_IMAGE_DAYS = 3;
+// How many of a host's own clean-ups its page looks back over.
+export const CLEANUP_HISTORY_JOBS = 12;
 // At least this long between two removals of such images, so that a night asks once, not every minute.
 export const KEPT_IMAGES_GAP_MILLISECONDS = 12 * 60 * 60 * 1000;
 export const UPDATE_STATUS = { current: "current", available: "available", unknown: "unknown" } as const;
@@ -3675,6 +3814,9 @@ export const AUDIT_ACTIONS = {
   taskChanged: "task.changed",
   taskCommented: "task.commented",
   containerActionRequested: "container.action_requested",
+  // A container backup or restore as it ended, with each step it took and when.
+  containerBackupFinished: "container.backup_finished",
+  containerRestoreFinished: "container.restore_finished",
   updateRunStarted: "container.update_run_started",
   stackRestartStarted: "container.stack_restart_started",
   hostActionRequested: "host.action_requested",
@@ -3696,6 +3838,8 @@ export const AUDIT_ACTIONS = {
   containerControlSaved: "container.control_saved",
   versionsIgnored: "container.versions_ignored",
   restartsReset: "container.restarts_reset",
+  checkpointExceptionReviewed: "container.checkpoint_exception_reviewed",
+  checkpointExceptionWithdrawn: "container.checkpoint_exception_withdrawn",
   widgetKeyCreated: "widget_key.created",
   widgetKeyRevoked: "widget_key.revoked",
   accountRenamed: "account.renamed",
@@ -4188,8 +4332,9 @@ export const FIRST_LABEL_COPY = 2;
 // docker-compose.runner.yml in the repository is this with DEFAULT_AUTOHEAL_IMAGE; a test keeps them equal.
 // The host's own files for its stats and packages; a containers-only runner (a Synology) goes without them.
 const RUNNER_HOST_ROOT_MOUNT = `
-      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait.
-      - /:/host/root:ro`;
+      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait. "rslave" follows a
+      # disk the host mounts later.
+      - /:/host/root:ro,rslave`;
 export const RUNNER_COMPOSE = (
   image: string,
   withHostRoot = true,
@@ -4418,9 +4563,52 @@ export const HOST_DEPLOY_REFUSALS = {
   accessOff: "Refused: this host's .env keeps people out of its containers.",
   dryRun: "Refused: this host's runner is in dry-run, so it only watches.",
 } as const;
+/**
+ * The sites a pasted project address may be on, and where each keeps a project's files and their list. A fixed list
+ * on purpose: the runner fetches these addresses, and a host taken from what was pasted would let an address make a
+ * runner call any machine on its network.
+ *
+ * `HEAD` is the default branch on each, checked against the live sites on 2026-12-25: Codeberg answers
+ * `raw/branch/HEAD` itself, so its default branch need not be asked for first. GitLab lists 100 entries a page and
+ * Codeberg 1,000, so on those a Compose file may be past what is listed (`listsInPages`): the usual names are then
+ * tried, as when a list cannot be read at all.
+ */
+export const PROJECT_FORGES = {
+  github: {
+    host: "github.com",
+    nestedOwners: false,
+    listing: "tree",
+    listsInPages: false,
+    raw: (owner: string, name: string, file: string) =>
+      `https://raw.githubusercontent.com/${owner}/${name}/HEAD/${file}`,
+    tree: (owner: string, name: string) => `https://api.github.com/repos/${owner}/${name}/git/trees/HEAD?recursive=1`,
+    imageGuesses: (owner: string, name: string) => [`ghcr.io/${owner}/${name}:latest`, `${owner}/${name}:latest`],
+  },
+  gitlab: {
+    host: "gitlab.com",
+    // A project may sit in a group within a group: its owner is then several parts of the address.
+    nestedOwners: true,
+    listing: "entries",
+    listsInPages: true,
+    raw: (owner: string, name: string, file: string) => `https://gitlab.com/${owner}/${name}/-/raw/HEAD/${file}`,
+    tree: (owner: string, name: string) =>
+      `https://gitlab.com/api/v4/projects/${encodeURIComponent(`${owner}/${name}`)}/repository/tree?recursive=true&per_page=100`,
+    imageGuesses: (owner: string, name: string) => [`registry.gitlab.com/${owner}/${name}:latest`],
+  },
+  codeberg: {
+    host: "codeberg.org",
+    nestedOwners: false,
+    listing: "tree",
+    listsInPages: true,
+    raw: (owner: string, name: string, file: string) => `https://codeberg.org/${owner}/${name}/raw/branch/HEAD/${file}`,
+    tree: (owner: string, name: string) =>
+      `https://codeberg.org/api/v1/repos/${owner}/${name}/git/trees/HEAD?recursive=true`,
+    imageGuesses: (owner: string, name: string) => [`codeberg.org/${owner}/${name}:latest`],
+  },
+} as const;
+export type ProjectForgeId = keyof typeof PROJECT_FORGES;
 // What is read of a project's page when someone pastes its address instead of an image.
 export const PROJECT_PAGE = {
-  rawBase: "https://raw.githubusercontent.com",
   readmeFiles: ["README.md", "readme.md", "Readme.md"],
   composeFiles: [
     "compose.yaml",
@@ -4488,7 +4676,8 @@ export const DOCKER_RUN_FLAGS = [
 ] as const;
 export const INSTALL_TEXT = {
   nothingAsked: "Say which image or app to install.",
-  unknownSite: "Autoheal can read GitHub projects and image pages so far. Paste the image name from that page.",
+  unknownSite:
+    "Autoheal can read GitHub, GitLab and Codeberg projects and image pages so far. Paste the image name from that page.",
   severalImages: (images: string) =>
     `This project's README names several images (${images}). Paste its whole Compose file, or the one image you want.`,
   composeOnly:
@@ -5010,7 +5199,16 @@ export const CHECKPOINT = {
   ],
   copyProgram: "/app/checkpoint-tool/rsync",
   copyOutputBytes: 64 * 1024,
+  // The bounds a look at a mount keeps to, each its own and each said by name when it is reached. A folder is read a
+  // few names at a time and never whole: one folder of a million files, listed at once, takes more than twice the
+  // helper's memory, and the helper would be killed before it could say so.
   entryLimit: 100_000,
+  // The files with more than one name that are kept track of: each takes memory until the whole mount is read.
+  linkLimit: 100_000,
+  // The folders still to be read are kept by their paths: this many characters of them at once, and no more.
+  pendingFolderCharacters: 16 * 1024 * 1024,
+  // How many names of a folder are held at a time.
+  folderBatch: 64,
   volumePrefix: "autoheal-checkpoint-",
   ofLabel: "autoheal.checkpoint.of",
   // The container the data was kept from: only a roll back to that one restores it.
@@ -5035,8 +5233,25 @@ export const CHECKPOINT = {
   fileEntry: "file",
 } as const;
 export const COMMAND_VOLUME_COPY = "volume-copy";
-export const VOLUME_COPY_VERB = { keep: "keep", restore: "restore" } as const;
+// survey only looks: it reads what would be copied and says whether a copy could be made, changing nothing.
+// What is said of a mount's coverage: this many of the containers it is shared with are named, and one container may
+// have this many mounts reviewed, each path this long.
+export const CHECKPOINT_COVERAGE = { namedContainers: 20, exceptions: 20, pathCharacters: 512 } as const;
+// What a person may say to leave out of copies, one reviewed mount at a time, and nothing else: a directory that holds
+// other apps' data, whole; or the sockets and named pipes among an app's own files, which it makes anew as it starts.
+export const CHECKPOINT_EXCEPTION = { sharedDirectory: "shared_directory", runtimeObjects: "runtime_objects" } as const;
+export const CHECKPOINT_EXCEPTIONS = [
+  CHECKPOINT_EXCEPTION.sharedDirectory,
+  CHECKPOINT_EXCEPTION.runtimeObjects,
+] as const;
+export type CheckpointExceptionKind = (typeof CHECKPOINT_EXCEPTION)[keyof typeof CHECKPOINT_EXCEPTION];
+export const VOLUME_COPY_VERB = { keep: "keep", restore: "restore", survey: "survey" } as const;
+// After the verb: the mounts, by their place, whose sockets and named pipes a person said to leave out.
+export const VOLUME_COPY_LEAVE_RUNTIME_OBJECTS = "leave-runtime-objects=";
 export const VOLUME_COPY_OUTCOME = {
+  // A survey found nothing in the way; or something that would stop a copy, in one mount.
+  clear: "clear",
+  blocked: "blocked",
   kept: "kept",
   tooBig: "too_big",
   noRoom: "no_room",
@@ -5046,15 +5261,37 @@ export const VOLUME_COPY_OUTCOME = {
 export const VOLUME_COPY_OUTCOMES = Object.values(VOLUME_COPY_OUTCOME);
 export type VolumeCopyOutcome = (typeof VOLUME_COPY_OUTCOME)[keyof typeof VOLUME_COPY_OUTCOME];
 export const VOLUME_COPY_MESSAGES = {
-  usage: `Usage: main.js ${COMMAND_VOLUME_COPY} ${VOLUME_COPY_VERB.keep} <limit in bytes> | ${VOLUME_COPY_VERB.restore}`,
+  usage: `Usage: main.js ${COMMAND_VOLUME_COPY} ${VOLUME_COPY_VERB.keep} <limit in bytes> | ${VOLUME_COPY_VERB.restore} | ${VOLUME_COPY_VERB.survey}`,
+  // Where in the container the mount that stops a copy sits: its destination, never a file's name.
+  inMount: (reason: string, target: string) => `${reason}, in what it mounts at ${target}`,
+  // A directory other apps keep their data in: a copy of it, put back, would overwrite theirs. Refused until a person
+  // has looked at it and said to leave it out.
+  sharedUnreviewed: (target: string, count: number, names: readonly string[]) =>
+    `what it mounts at ${target} also holds the data of ${count === 1 ? "another container" : `${count} other containers`} (${names.join(", ")}${count > names.length ? ", and more" : ""}), which a copy put back would overwrite: review it on this container's Mounts tab`,
+  // Where a person may allow it: said with the reason, so the refusal is not a dead end.
+  reviewOnMounts: "review it on this container's Mounts tab",
+  // What else is true of that mount, said with the reason so the person sees why it holds more than the app's own.
+  insideAnother: (target: string, outer: string) => `${target} lies inside what it also mounts at ${outer}`,
+  otherWriters: (names: readonly string[]) =>
+    `${names.length === 1 ? "another container writes" : `${names.length} other containers write`} there too (${names.join(", ")})`,
   mismatch: "the mounts to copy from and to do not pair up",
-  didNotFinish: "the copy did not finish within half an hour",
+  didNotFinish: "the copy did not finish within half an hour: the copy's limit on time",
   noReport: "the copy said nothing of how it went",
+  // The file system's own refusal, by its code alone: its words name the file, and a file's name is the owner's.
+  fileSystem: (code: string) => `the file system would not let some of it be read (${code})`,
   incomplete: "a complete, matching data checkpoint is missing or invalid",
   metadataUnavailable: "the required hard-link/ACL/xattr copy capability is unavailable",
   specialFile: "checkpoint fidelity does not support sockets, pipes, devices or symbolic-link mount roots",
+  // A socket or a named pipe among an app's files is made anew when the app starts: a copy leaves them out only
+  // where a person reviewed that mount. A device never is.
+  runtimeObjects: "it holds a socket or a named pipe among its files, which a copy leaves out only once reviewed",
   externalLinks: "a hard-link group extends outside one checkpoint mount",
-  entryLimit: "checkpoint metadata exceeds the supported entry limit",
+  // Each bound a copy keeps to, said by name: which one was reached is what tells a person what to do about it.
+  entryLimit: `it holds more than ${CHECKPOINT.entryLimit.toLocaleString("en")} files and folders in one mount: the copy's limit on entries`,
+  linkLimit: `it holds more than ${CHECKPOINT.linkLimit.toLocaleString("en")} files with more than one name in one mount: the copy's limit on hard links`,
+  pendingFolders:
+    "its folders' paths are longer in all than the copy keeps track of at once: the copy's limit on memory while reading",
+  outOfMemory: `the copy ran out of the ${CHECKPOINT.memoryBytes / (1024 * 1024)} MiB of memory it is allowed: the copy's limit on memory`,
   targetGone: (target: string) => `the container no longer mounts ${target}`,
   // What went wrong, in fixed words only: what rsync prints can name private files, so none of it is passed on.
   failed: (step: string, how: string, errors: readonly string[]) =>
@@ -5714,8 +5951,18 @@ export const RESOURCE_ADVICE = {
   headroom: 1.25,
   roundingBytes: 64 * BYTES_PER_MEBIBYTE,
   oomKills: 3,
+  // A CPU limit holding a container back: throttled this share of the time, on average, for this long. Readings must
+  // reach back over most of that time, so a container just started is not judged on its first minutes.
+  throttle: {
+    percent: 25,
+    windowMilliseconds: 15 * MILLISECONDS_PER_MINUTE,
+    coverage: 0.8,
+    headroom: 1.5,
+    roundingCores: 0.25,
+  },
 } as const;
 const ADVICE_DAYS = RESOURCE_ADVICE.windowMilliseconds / MILLISECONDS_PER_DAY;
+const THROTTLE_MINUTES = RESOURCE_ADVICE.throttle.windowMilliseconds / MILLISECONDS_PER_MINUTE;
 export const RESOURCE_ADVICE_TEXT = {
   // The limit also as compose takes it, in mebibytes: the rounding keeps it whole.
   memory: (percentile: string, suggested: string, mebibytes: number) =>
@@ -5736,6 +5983,14 @@ export const RESOURCE_ADVICE_TEXT = {
   oomKills: (kills: number) => `It ran out of memory ${kills} times in ${ADVICE_DAYS} days.`,
   taskTitle: (name: string, kills: number, host: string) =>
     `${name} ran out of memory ${kills} times in ${ADVICE_DAYS} days on ${host}`,
+  // How much it wanted beyond its limit cannot be read, so the step up is said as one.
+  throttled: (limit: number, percent: number, suggested: number) =>
+    `For the last ${THROTTLE_MINUTES} minutes its limit of ${limit} CPUs held it back ${percent}% of the time. ` +
+    `Try ${suggested} CPUs (cpus: ${suggested}): a limit hides how much more it wanted, so this is a step up, not a measurement.`,
+  throttledTitle: (name: string, host: string) => `${name} on ${host} is held back by its CPU limit`,
+  throttledDetails: (advice: string) =>
+    `${advice} Raise it where the container is defined, such as its compose file. This closes by itself once the ` +
+    `limit holds it back less than ${RESOURCE_ADVICE.throttle.percent}% of the time, or the container is gone.`,
   taskDetails: (advice: string) =>
     "Each time, the kernel stopped it for using more memory than it may. Give it more room where it is defined, " +
     `such as its compose file. ${advice} This closes by itself once it has run out of memory fewer than ` +

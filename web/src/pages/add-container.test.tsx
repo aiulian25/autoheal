@@ -76,7 +76,7 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
-      if (init?.method === "POST") sent.push({ url, body: JSON.parse(String(init.body)) });
+      if (init?.method === "POST" || init?.method === "PUT") sent.push({ url, body: JSON.parse(String(init.body)) });
       const body = url.startsWith("/api/jobs") ? jobs : (answers[url] ?? []);
       return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
     }),
@@ -85,6 +85,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  window.localStorage.clear();
 });
 
 const show = () =>
@@ -312,6 +313,70 @@ it("checks again after a change, in place, and holds Install back while somethin
   expect(screen.getByRole("button", { name: "/srv/x" })).toBeTruthy();
   expect((sent.at(-1)?.body as { spec: { folder: string } }).spec.folder).toBe("/srv/x");
   expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+// An app whose own address goes into a setting: the page asks for the domain it is served under.
+const DOMAIN = "Your domain, such as example.com";
+const PREFERENCES = API_ROUTES.accountViewPreferences;
+const withBaseUrl = () => {
+  answers[DRAFT] = { error: null, draft: { ...draft, baseUrlVariable: "BASE_URL" }, checks: [...okChecks] };
+};
+const preferences = (installDomain: string | null) => ({ views: [], board: null, hostCards: {}, installDomain });
+const typeDomain = (domain: string) => {
+  let cell = screen.getByText("Reach it").nextElementSibling;
+  while (cell !== null && !cell.classList.contains("install-change")) cell = cell.nextElementSibling;
+  fireEvent.click(within(cell as HTMLElement).getByRole("button", { name: "Change" }));
+  const box = screen.getByRole("textbox", { name: DOMAIN });
+  fireEvent.change(box, { target: { value: domain } });
+  fireEvent.submit(box.closest("form")!);
+};
+const domainsKept = () => sent.filter(({ url }) => url === API_ROUTES.accountInstallDomain).map(({ body }) => body);
+const inBrowser = () =>
+  [window.localStorage, window.sessionStorage].flatMap((storage) =>
+    Array.from({ length: storage.length }, (_unused, index) => storage.getItem(storage.key(index)!)),
+  );
+
+it("keeps a typed domain nowhere when the install is abandoned: not in the browser, not with the account", async () => {
+  withBaseUrl();
+  answers[PREFERENCES] = preferences(null);
+  await toReady();
+  typeDomain("apps.example.test");
+  await waitFor(() => expect(JSON.stringify(sent.at(-1)?.body)).toContain("https://new.apps.example.test"));
+
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(domainsKept()).toEqual([]);
+  expect(inBrowser().filter((value) => value?.includes("example.test"))).toEqual([]);
+});
+
+it("remembers the domain with the account once the install is asked for, and never in the browser", async () => {
+  withBaseUrl();
+  answers[PREFERENCES] = preferences(null);
+  await toReady();
+  typeDomain("apps.example.test");
+  // The change is checked first; Install waits for that.
+  await waitFor(() => expect(JSON.stringify(sent.at(-1)?.body)).toContain("https://new.apps.example.test"));
+  const install = screen.getByRole<HTMLButtonElement>("button", { name: "Install" });
+  await waitFor(() => expect(install.disabled).toBe(false));
+  expect(domainsKept()).toEqual([]);
+  fireEvent.click(install);
+
+  await waitFor(() => expect(domainsKept()).toEqual([{ domain: "apps.example.test" }]));
+  expect(inBrowser().filter((value) => value?.includes("example.test"))).toEqual([]);
+  const asked = sent.find(({ url }) => url === INSTALL)!.body as { spec: { environment: object[] } };
+  expect(asked.spec.environment).toContainEqual({ name: "BASE_URL", value: "https://new.apps.example.test" });
+});
+
+it("offers the domain the account remembers, asks to keep nothing again, and ignores what an old version left in the browser", async () => {
+  withBaseUrl();
+  answers[PREFERENCES] = preferences("lab.example.test");
+  window.localStorage.setItem("autoheal.install.domain", "old.example.test");
+  await toReady();
+  await waitFor(() => expect(JSON.stringify(sent.at(-1)?.body)).toContain("https://new.lab.example.test"));
+  expect(JSON.stringify(sent)).not.toContain("old.example.test");
+
+  fireEvent.click(screen.getByRole("button", { name: "Install" }));
+  await screen.findByText(/You can close this/);
+  expect(domainsKept()).toEqual([]);
 });
 
 it("sends no secret values when it installs, then follows the job to done", async () => {

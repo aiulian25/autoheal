@@ -14,7 +14,7 @@ import { DETECTOR_THRESHOLDS, HOST_STATE, JOB_ACTION, TASK_ABOUT } from "../../.
 import { packageItem, updateHandable, updateItem, type Selection } from "../../agent-dispatch.js";
 import type { NeedsYouPlace, UpdateGroupFacts } from "../../attention-places.js";
 import { containerOf } from "../../board.js";
-import { useAskInPlace } from "../../components/ask-in-place.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE } from "../../components/confirm-band.js";
 import { ErrorNotice } from "../../components/common.js";
 import { Icon } from "../../components/icons.js";
 import { SnoozeMenu } from "../../components/snooze-menu.js";
@@ -27,7 +27,13 @@ import { healingPaused, hostStateText } from "../fleet-page.js";
 import { ReleaseNotes } from "../home-assistant-system.js";
 import { diskUsedPercent, fullestDisk } from "../host-dial-values.js";
 import { isWaiting } from "../host-package-rows.js";
-import { mayChangePackages, NEEDED_REBOOT, useHostPackageBusy, useHostPackageJob } from "../host-packages.js";
+import {
+  mayChangePackages,
+  NEEDED_REBOOT,
+  RebootBand,
+  useHostPackageBusy,
+  useHostPackageJob,
+} from "../host-packages.js";
 import { type HandOver, placeLink, placeName, useTaskChange } from "./attention-parts.js";
 import { DecisionRow } from "./decision-row.js";
 import { FixRow } from "./fix-row.js";
@@ -83,7 +89,7 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const change = useTaskChange(task.id);
   const packages = useQuery(hostPackagesQuery(host.id));
   const run = useHostPackageJob(host.id);
-  const asking = useAskInPlace();
+  const [asking, setAsking] = useState(false);
   const busy = useHostPackageBusy(host.id, packages.data, packages.isError);
   const view = packages.data;
   const text = TEXT.hostPackages;
@@ -93,7 +99,6 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
     (job) => job.action === JOB_ACTION.reboot && job.createdAt >= (view.checkedAt ?? 0),
   );
   const rebootLine = isWaiting(lastReboot ?? null) ? text.running : lastReboot?.outcome;
-  const reboot = () => asking.confirm(text.confirmReboot(host.label), () => run.mutate(NEEDED_REBOOT));
   return (
     <li className="update-row place-row tone-warning">
       <UpdateTile icon="power" tone="warning" />
@@ -103,12 +108,21 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
         </div>
         {view !== undefined && <p className="row-detail">{rebootReason(view)}</p>}
         {rebootLine !== undefined && rebootLine !== null && <p className="row-detail">{rebootLine}</p>}
-        {needed && asking.question}
+        {needed && asking && (
+          <RebootBand
+            hostLabel={host.label}
+            onCancel={() => setAsking(false)}
+            onConfirm={() => {
+              setAsking(false);
+              run.mutate(NEEDED_REBOOT);
+            }}
+          />
+        )}
         <ErrorNotice error={run.error ?? change.error} />
       </div>
       <span className="row-actions">
         {view !== undefined && needed && mayChangePackages(view) && (
-          <button type="button" disabled={busy} onClick={reboot}>
+          <button type="button" disabled={busy} onClick={() => setAsking(true)}>
             {text.rebootNow}
           </button>
         )}
@@ -134,6 +148,7 @@ function PackageSummaryRows({
   const window = useQuery(hostUpdatesQuery).data;
   const run = useHostPackageJob(host.id);
   const busy = useHostPackageBusy(host.id, view, false);
+  const [asking, setAsking] = useState(false);
   const [opened, setOpened] = useState(false);
   // Nothing ticked is out of sight: the list stays open while one of its packages is ticked.
   const ticked = view.packages.some((item) => selection.selected.has(packageItem(host.id, item.name)));
@@ -142,6 +157,7 @@ function PackageSummaryRows({
   const security = view.packages.filter((item) => item.security).length;
   const automatic = names.filter((name) => view.automatic.includes(name)).length;
   const text = TEXT.attention;
+  const ask = TEXT.hostPackages.ask;
   const tonight = automatic > 0 && window !== undefined ? text.goesInTonight(window.windowStart, window.windowEnd) : "";
   const forYou = names.length - automatic;
   const install = automatic === names.length ? TEXT.hostPackages.installNowInstead : TEXT.hostPackages.installNow;
@@ -157,6 +173,24 @@ function PackageSummaryRows({
           <p className="row-detail">
             {[tonight, forYou > 0 ? text.waitForYou(forYou) : ""].filter(Boolean).join(TEXT.separator)}
           </p>
+          {asking && names.length > 0 && (
+            <ConfirmBand
+              title={ask.installAll(names.length, host.label)}
+              tone={BAND_TONE.warning}
+              icon="download"
+              facts={[
+                { tone: FACT_TONE.now, fact: ask.everyOne },
+                ...(security > 0 ? [{ tone: FACT_TONE.now, fact: ask.security(security) }] : []),
+              ]}
+              {...(open ? {} : { warning: ask.notOpened })}
+              confirmLabel={ask.installAllButton(names.length)}
+              onCancel={() => setAsking(false)}
+              onConfirm={() => {
+                setAsking(false);
+                run.mutate({ action: JOB_ACTION.upgradePackages, names });
+              }}
+            />
+          )}
           <ErrorNotice error={run.error} />
         </div>
         <span className="row-actions">
@@ -164,11 +198,7 @@ function PackageSummaryRows({
             {open ? text.hideList : text.reviewCount(names.length)}
           </button>
           {mayChangePackages(view) && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => run.mutate({ action: JOB_ACTION.upgradePackages, names })}
-            >
+            <button type="button" disabled={busy} onClick={() => setAsking(true)}>
               {install}
             </button>
           )}

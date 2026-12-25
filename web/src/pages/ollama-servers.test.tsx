@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type OllamaServersView } from "../../../src/shared/api.js";
@@ -148,9 +149,10 @@ describe("the servers in the Ollama card", () => {
     show();
     await screen.findByRole("checkbox", { name: "Alder" });
     fireEvent.click(await screen.findByRole("button", { name: text.removeServer }));
-    expect(screen.getByRole("group", { name: "Remove Orion2480? Alder will go back to the default." })).toBeTruthy();
+    const question = screen.getByRole("group", { name: "Remove Orion2480?" });
+    expect(within(question).getByRole("note").textContent).toBe("Alder will go back to the default.");
     expect(sent.some(({ method }) => method === "DELETE")).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     await waitFor(() => expect(sent.at(-1)?.method).toBe("DELETE"));
   });
 

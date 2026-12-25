@@ -28,6 +28,9 @@ import {
   RESTART_POLICIES,
   RUNNER_UPDATE_REPORT,
   SETTINGS_LIMITS,
+  CHECKPOINT_COVERAGE,
+  CHECKPOINT_EXCEPTION,
+  CHECKPOINT_EXCEPTIONS,
   VOLUME_NAME_PATTERN,
   type FileOperation,
   PACKAGE_NAME_CHARACTERS,
@@ -55,6 +58,7 @@ import {
   METRICS_DEVICE_LIMIT,
   OS_RELEASE_VALUE_CHARACTERS,
   OUTCOME_TEXT_LIMIT,
+  TAG_CHANGE_ENDINGS,
   PACKAGE_ORIGIN_CHARACTERS,
   PACKAGE_ORIGINS_PER_PACKAGE,
   PACKAGE_SUMMARY_CHARACTERS,
@@ -348,6 +352,9 @@ export const hostHealthSchema = z.object({
     )
     .max(HOST_DISK_LIMIT)
     .optional(),
+  // Disks in the host's mount table that its runner cannot see: mounted after the runner started, into a view of the
+  // host that does not follow later mounts. Absent from runners from before it.
+  disksNotInView: z.array(z.string().max(HOST_TEXT_LIMIT)).max(HOST_DISK_LIMIT).optional(),
   // Each drive's health as smartd last read it; none on a host without smartd.
   drives: z.array(driveHealthSchema).max(HOST_DISK_LIMIT).optional(),
   dockerVersion: z.string().max(HOST_TEXT_LIMIT).nullable().optional(),
@@ -525,8 +532,37 @@ export type Heartbeat = z.infer<typeof heartbeatSchema>;
  * The control plane's answer to every heartbeat: where Ollama is, for deciding alone while the
  * control plane is away, and the dashboard's address, for links. A runner needs neither in its .env.
  */
+/** A mount a person reviewed and said to leave out of copies: by where it is mounted, and from where on the host. */
+export const checkpointExceptionSchema = z
+  .object({
+    target: z.string().min(1).max(CHECKPOINT_COVERAGE.pathCharacters),
+    source: z.string().min(1).max(CHECKPOINT_COVERAGE.pathCharacters),
+    // What of it is left out: the whole directory, where it holds other apps' data, or only its sockets and pipes.
+    kind: z.enum(CHECKPOINT_EXCEPTIONS).default(CHECKPOINT_EXCEPTION.sharedDirectory),
+  })
+  .strict();
+export type CheckpointException = z.infer<typeof checkpointExceptionSchema>;
+
+/** What a copy of a container's data would cover, one writable mount at a time. */
+export const mountCoverageSchema = z.object({
+  target: z.string().max(CHECKPOINT_COVERAGE.pathCharacters),
+  source: z.string().max(CHECKPOINT_COVERAGE.pathCharacters),
+  // The containers of other apps whose data lies inside it, the first of them by name, and how many in all.
+  sharedWith: z.array(z.string().max(REPORT_LIMITS.nameCharacters)).max(CHECKPOINT_COVERAGE.namedContainers),
+  sharedWithCount: z.number().int().min(0),
+  // Its own other mounts that lie inside it: covered on their own whatever is decided of this one.
+  holdsOwn: z.array(z.string().max(CHECKPOINT_COVERAGE.pathCharacters)).max(SETTINGS_LIMITS.entries),
+  // Reviewed by a person and still a shared directory: neither copied nor put back.
+  leftOut: z.boolean(),
+  // Reviewed by a person: copied but for the sockets and named pipes among its files. Absent from runners before it.
+  leavesRuntimeObjects: z.boolean().optional(),
+});
+export type MountCoverage = z.infer<typeof mountCoverageSchema>;
+
 /** What the host's page lets Autoheal do there on its own; absent from control planes before it. */
 export interface HostControl {
+  // The mounts a person reviewed and said to leave out of copies, by container. Absent from control planes before it.
+  checkpointExceptions?: Record<string, CheckpointException[]>;
   maintenance?: MaintenancePolicy;
   // Whether a failed container is restarted without asking a person first; one not named takes the default.
   restartByDefault: boolean;
@@ -1085,6 +1121,8 @@ export const containerDetailsSchema = z.object({
   layers: z
     .array(z.object({ sizeBytes: z.number().nonnegative(), createdAt: z.number().nonnegative(), step: detailText }))
     .max(CONTAINER_DETAILS.layers),
+  // What a copy of its data before a change would cover. Absent from runners before it.
+  coverage: z.array(mountCoverageSchema).max(SETTINGS_LIMITS.entries).optional(),
 });
 export type ContainerDetailsView = z.infer<typeof containerDetailsSchema>;
 
@@ -1185,6 +1223,8 @@ export const jobResultSchema = z.object({
   packages: packageCheckSchema.optional(),
   // A restore's safety copy of what was there, by name: what going back from it means. Absent when there is none.
   recoveryBackupId: z.string().regex(BACKUP_ID).optional(),
+  // How a change of tag ended; absent for every other job, and from a runner older than this.
+  tagEnding: z.enum(TAG_CHANGE_ENDINGS).optional(),
 });
 
 export type JobResult = z.infer<typeof jobResultSchema>;

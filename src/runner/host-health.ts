@@ -89,7 +89,8 @@ async function processCount(procDirectory: string, files: HostFiles): Promise<nu
 
 const deviceOf = async (path: string, files: HostFiles) => (await files.filesystem(path))?.device ?? null;
 
-// A disk the host mounted after the runner started is not in its view: its path still shows the disk under it.
+// A disk the host mounted after the runner started is not in its view, unless the view follows the host's mounts
+// (rslave): its path still shows the disk under it.
 async function inView(paths: readonly string[], host: (file: string) => string, files: HostFiles): Promise<string[]> {
   const rootDevice = await deviceOf(host(ROOT_FILESYSTEM), files);
   const devices = await Promise.all(paths.map((path) => deviceOf(host(path), files)));
@@ -98,18 +99,27 @@ async function inView(paths: readonly string[], host: (file: string) => string, 
   );
 }
 
+interface HostFilesystems {
+  // The disks to report.
+  paths: readonly string[];
+  // Local disks the host has mounted that this runner cannot see, so it reports nothing of them.
+  notInView: string[];
+}
+
 // The ones HOST_FILESYSTEMS lists; else every local disk in the host's mount table, or / without one.
 async function filesystemsOf(
   settings: HostHealthSettings,
   host: (file: string) => string,
   files: HostFiles,
-): Promise<readonly string[]> {
+): Promise<HostFilesystems> {
   if (settings.filesystems.length > 0) {
-    return settings.filesystems.slice(0, HOST_DISK_LIMIT);
+    return { paths: settings.filesystems.slice(0, HOST_DISK_LIMIT), notInView: [] };
   }
   const mountTable = await files.readText(host(HOST_FILES.mountTable));
-  const found = mountTable === null ? [] : await inView(localFilesystems(mountTable), host, files);
-  return found.length > 0 ? found : [ROOT_FILESYSTEM];
+  const mounted = mountTable === null ? [] : localFilesystems(mountTable);
+  const found = await inView(mounted, host, files);
+  const notInView = mounted.filter((path) => !found.includes(path)).map((path) => path.slice(0, HOST_TEXT_LIMIT));
+  return { paths: found.length > 0 ? found : [ROOT_FILESYSTEM], notInView };
 }
 
 // Whether a time service keeps the host's clock: one among the units systemd runs now; null where it lists none.
@@ -151,8 +161,10 @@ export async function readHostHealth(settings: HostHealthSettings): Promise<Host
   const hostMounted = await files.exists(settings.hostRoot);
   const host = (file: string) => join(settings.hostRoot, file);
   const sysRoot = settings.sysRoot ?? SYS_ROOT;
-  const filesystems = hostMounted ? await filesystemsOf(settings, host, files) : [];
-  const disks = await Promise.all(filesystems.map((path) => diskUsage(settings.hostRoot, path, files)));
+  const filesystems: HostFilesystems = hostMounted
+    ? await filesystemsOf(settings, host, files)
+    : { paths: [], notInView: [] };
+  const disks = await Promise.all(filesystems.paths.map((path) => diskUsage(settings.hostRoot, path, files)));
   const drives = await readDrives(sysRoot, hostMounted ? settings.hostRoot : null, files);
   return {
     cpuCount: system.cpuCount,
@@ -161,6 +173,7 @@ export async function readHostHealth(settings: HostHealthSettings): Promise<Host
     memoryAvailableBytes: meminfoBytes(meminfo, MEMINFO_KEYS.available),
     uptimeSeconds: Number(uptime.trim().split(/\s+/)[0]),
     disks: disks.filter((disk) => disk !== null),
+    disksNotInView: filesystems.notInView,
     rebootRequired: hostMounted ? await files.exists(host(HOST_FILES.rebootRequired)) : null,
     pendingUpdates: hostMounted ? pendingUpdatesOf(await files.readText(host(HOST_FILES.updatesAvailable))) : null,
     operatingSystem: hostMounted

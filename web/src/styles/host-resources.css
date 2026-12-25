@@ -187,3 +187,8 @@ button.network-chip .tab-count {
 .stack-head > input[type="checkbox"] {
   order: -1;
 }
+
+/* The container whose taking off waits for a yes in the band under its row. */
+.network-panel-row.asked-leaving {
+  background: var(--warning-wash);
+}

@@ -9,7 +9,6 @@ import { ComposePanel } from "./compose-panel.js";
 import { ContainerFiles } from "./container-files.js";
 import { ContainerSettingsEditor } from "./container-settings.js";
 import { type BackupDialogMode, BACKUP_DIALOG } from "../pages/container-backup.js";
-import { useAskInPlace } from "./ask-in-place.js";
 import type { Ask } from "./host-bulk-bar.js";
 
 // The terminal and xterm.js load when a shell first opens: most visits never need them.
@@ -139,7 +138,6 @@ export function RowActions({
   onReach: (reach: Reach) => void;
 }) {
   const text = TEXT.hostContainers;
-  const asking = useAskInPlace();
   // Read only where the host keeps it to itself, so unlike the others it stays open then.
   const composeRefusal = () => {
     if (container.composeProject === null) return TEXT.stacks.noCompose;
@@ -246,17 +244,9 @@ export function RowActions({
           action,
           icon,
           action === JOB_ACTION.rollBack ? container.handsOff === null : targetsOf(action, [container]).length > 0,
-          () => {
-            // Rolling back puts its data back as it was, and what changed since is lost: asked first.
-            if (action !== JOB_ACTION.rollBack) {
-              ask(action, [container]);
-              return;
-            }
-            asking.confirm(TEXT.actions.confirmRollBack(container.name), () => ask(action, [container]));
-          },
+          () => ask(action, [container]),
         ),
       )}
-      {asking.question}
     </span>
   );
 }

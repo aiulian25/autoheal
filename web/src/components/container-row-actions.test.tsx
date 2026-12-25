@@ -38,6 +38,7 @@ describe("a host's containers and what each does", () => {
       outcome: `${action} ${containerName}`,
       output: null,
       recoveryBackupId: null,
+      tagChange: null,
       packages: [],
       progress: null,
       stack: null,
@@ -87,8 +88,8 @@ describe("a host's containers and what each does", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Tick attic" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Tick nightly" }));
     fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
-    const question = screen.getByRole("group", { name: "Remove attic and nightly? Volumes are kept." });
-    fireEvent.click(within(question).getByRole("button", { name: TEXT.yes }));
+    const question = screen.getByRole("group", { name: "Remove 2 containers?" });
+    fireEvent.click(within(question).getByRole("button", { name: "Remove 2" }));
     await sent(fetch, actionPath("attic"), "POST", { action: "remove" });
     await sent(fetch, actionPath("nightly"), "POST", { action: "remove" });
 
@@ -145,10 +146,10 @@ describe("a host's containers and what each does", () => {
 
       // A no sends nothing; a yes stops it. A restart still goes on one click.
       fireEvent.click(within(attic).getByRole("button", { name: "Stop attic" }));
-      answer("Stop attic?", TEXT.no);
+      answer("Stop attic?", TEXT.actions.askBand.cancel);
       expect(fetch).not.toHaveBeenCalledWith(actionPath("attic"), stopped);
       fireEvent.click(within(attic).getByRole("button", { name: "Stop attic" }));
-      answer("Stop attic?", TEXT.yes);
+      answer("Stop attic?", "Stop attic");
       await sent(fetch, actionPath("attic"), "POST", { action: "stop" });
       const restart = within(attic).getByRole("button", { name: "Restart attic" }) as HTMLButtonElement;
       await waitFor(() => expect(restart.disabled).toBe(false));
@@ -163,7 +164,7 @@ describe("a host's containers and what each does", () => {
       const remove = within(bar).getByRole("button", { name: "Remove 2" }) as HTMLButtonElement;
       await waitFor(() => expect(remove.disabled).toBe(false));
       fireEvent.click(remove);
-      answer("Remove attic and nightly? Volumes are kept.", TEXT.yes);
+      answer("Remove 2 containers?", "Remove 2");
       await sent(fetch, actionPath("attic"), "POST", { action: "remove" });
       await sent(fetch, actionPath("nightly"), "POST", { action: "remove" });
       // The no sent nothing, then or later: one stop in all.
@@ -188,10 +189,10 @@ describe("a host's containers and what each does", () => {
 
     // Not set to ask in this browser: a removal asks all the same, and a no sends nothing.
     fireEvent.click(within(attic).getByRole("button", { name: "Remove attic" }));
-    answer("Remove attic? Volumes are kept.", TEXT.no);
+    answer("Remove attic?", TEXT.actions.askBand.cancel);
     expect(fetch).not.toHaveBeenCalledWith(actionPath("attic"), removed);
     fireEvent.click(within(attic).getByRole("button", { name: "Remove attic" }));
-    answer("Remove attic? Volumes are kept.", TEXT.yes);
+    answer("Remove attic?", "Remove attic");
     await sent(fetch, actionPath("attic"), "POST", { action: "remove" });
 
     const stop = within(attic).getByRole("button", { name: "Stop attic" }) as HTMLButtonElement;
@@ -206,7 +207,7 @@ describe("a host's containers and what each does", () => {
     await waitFor(() => expect(removeTicked.disabled).toBe(false));
     fireEvent.click(removeTicked);
     expect(fetch).not.toHaveBeenCalledWith(actionPath("nightly"), removed);
-    answer("Remove nightly? Volumes are kept.", TEXT.yes);
+    answer("Remove nightly?", "Remove nightly");
     await sent(fetch, actionPath("nightly"), "POST", { action: "remove" });
   });
   it("opens a shell under a row at once, where the host allows one", async () => {

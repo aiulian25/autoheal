@@ -196,11 +196,17 @@ const hostControlView: HostControlView = {
   clearLeftNetworks: false,
   nextCleanupAt: null,
   timeZone: "Europe/Lisbon",
-  lastCleanup: null,
+  cleanups: { scheduled: null, nightly: null, networks: null, fullDisk: null, recent: [] },
+  missedCleanup: null,
 };
 
 function serve(routes: Record<string, unknown>) {
-  const answers: Record<string, unknown> = { [API_ROUTES.session]: session, ...routes };
+  const answers: Record<string, unknown> = {
+    [API_ROUTES.session]: session,
+    // The person's account keeps no arrangement of any host's cards.
+    [API_ROUTES.accountViewPreferences]: { views: [], board: null, hostCards: {}, installDomain: null },
+    ...routes,
+  };
   const fetch = vi.fn(async (url: string) => {
     const path = url.split("?")[0]!;
     return json(path in answers ? answers[path] : []);

@@ -92,13 +92,18 @@ describe("reboot and shut down, on a host's page", () => {
   it("asks once, in place, then reboots; a shutdown says it stays off; a cancel asks nothing", async () => {
     const fetch = show(<PowerButtons host={host} />);
     fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.reboot }));
-    expect(screen.getByText(POWER_TEXT.confirm.reboot("OrionBx3", 33))).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.cancel }));
+    // In amber, naming the host, with what it means for its containers beside the answers.
+    const reboot = screen.getByRole("group", { name: "Reboot OrionBx3 now?" });
+    expect(reboot.className).toContain("ask-band-warning");
+    expect(within(reboot).getByRole("note").textContent).toBe(POWER_TEXT.confirm.rebootMeans(33));
+    fireEvent.click(within(reboot).getByRole("button", { name: POWER_TEXT.cancel }));
     expect(posted(fetch)).toEqual([]);
 
     fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.shutdown }));
-    expect(screen.getByText(POWER_TEXT.confirm.shutdown("OrionBx3"))).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.confirm.go.shutdown }));
+    const shutdown = screen.getByRole("group", { name: "Shut OrionBx3 down?" });
+    expect(shutdown.className).toContain("ask-band-danger");
+    expect(within(shutdown).getByRole("note").textContent).toBe(POWER_TEXT.confirm.shutdownMeans);
+    fireEvent.click(within(shutdown).getByRole("button", { name: POWER_TEXT.confirm.go.shutdown }));
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "shutdown" }]));
   });
 

@@ -17,7 +17,7 @@ import {
 } from "../../../src/shared/constants.js";
 import type { SshHostSettings } from "../../../src/shared/ssh-hosts.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { ErrorNotice, Loading } from "../components/common.js";
 import { HeldBack } from "../components/held-back.js";
 import { SSH_HOST_ANCHOR, SSH_SETUP, TEXT } from "../constants.js";
@@ -304,7 +304,7 @@ function settingsStateOf(settings: SshHostSettings): string {
 /** The password Autoheal runs root commands with: checked on the machine before it is kept, never shown back. */
 function RootPassword({ hostId, method }: { hostId: string; method: RootMethod | null }) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const refresh = () => queryClient.invalidateQueries({ queryKey: sshHostQuery(hostId).queryKey });
   const save = useMutation({
     mutationFn: (password: string) =>
@@ -322,7 +322,7 @@ function RootPassword({ hostId, method }: { hostId: string; method: RootMethod |
     form.reset();
   };
   const confirmRemove = () => {
-    asking.confirm(text.rootRemoveConfirm, () => remove.mutate());
+    asking.ask(text.rootRemoveConfirm, text.rootRemove, () => remove.mutate());
   };
   return (
     <div className="stack ssh-root">
@@ -335,6 +335,7 @@ function RootPassword({ hostId, method }: { hostId: string; method: RootMethod |
           </button>
         </p>
       )}
+      {asking.bandAt()}
       <form className="step-form" onSubmit={submit}>
         <label>
           {text.rootPassword}
@@ -350,7 +351,6 @@ function RootPassword({ hostId, method }: { hostId: string; method: RootMethod |
           {text.rootSave}
         </button>
       </form>
-      {asking.question}
       <ErrorNotice error={save.error ?? remove.error} />
     </div>
   );

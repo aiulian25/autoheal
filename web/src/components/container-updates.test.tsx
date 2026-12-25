@@ -85,10 +85,33 @@ describe("what the images card says of its last checks", () => {
     expect(await screen.findByText(TEXT.containerImages.noContainers)).toBeTruthy();
     expect(allCurrent()).toBeNull();
   });
+  it("draws what waits as rows to tick, each with its state, under one tick for all and over its review", async () => {
+    card([checked("attic", { status: "available" }), checked("wiki", { status: "available" })]);
+
+    const title = await screen.findByRole("heading", { name: TEXT.containerImages.title });
+    const head = title.closest("header")!;
+    // Once the host's containers are read.
+    expect((await within(head).findByText("2")).className).toBe("count-pill");
+    expect(head.textContent).toContain(TEXT.updateCard.checked);
+    expect(screen.getByText(TEXT.containerImages.recreates)).toBeTruthy();
+    expect(screen.getByText(TEXT.containerImages.status)).toBeTruthy();
+
+    const all = screen.getByRole<HTMLInputElement>("checkbox", { name: "Select all (2)" });
+    expect(screen.getByText("2 of 2 selected")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: TEXT.containerImages.selectOne("wiki") }));
+    expect(all.indeterminate).toBe(true);
+    expect(screen.getByRole("button", { name: "Review 1 container" })).toBeTruthy();
+    fireEvent.click(all);
+    expect(screen.getByRole("button", { name: "Review 2 containers" })).toBeTruthy();
+    fireEvent.click(all);
+    expect(screen.getByText("0 of 2 selected")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Review 0 containers" }).disabled).toBe(true);
+  });
+
   it("does not call images up to date while a new one is out", async () => {
     card([checked("attic", { status: "available" }), checked("wiki")]);
 
-    expect(await screen.findByText(TEXT.containerImages.update(1))).toBeTruthy();
+    expect(await screen.findByText(TEXT.containerImages.review(1))).toBeTruthy();
     expect(allCurrent()).toBeNull();
   });
 });
@@ -317,6 +340,7 @@ describe("a host's containers and what each does", () => {
       outcome: null,
       output: null,
       recoveryBackupId: null,
+      tagChange: null,
       packages: [],
       progress: null,
       stack: null,
@@ -390,6 +414,7 @@ it("shows a stack's recreate in one line under its stack, keeps its rows, then s
     outcome: null,
     output: null,
     recoveryBackupId: null,
+    tagChange: null,
     packages: [],
     progress: { phase: "recreating", layers: [], downloaded: 0, total: null, bytesPerSecond: null, log: [] },
     stack: "attic",
@@ -452,8 +477,8 @@ it("offers confirmed rollback recovery without a parked row and hides unsafe sta
   expect(screen.getByText(TEXT.actions.recovery("attic"))).toBeTruthy();
   fireEvent.click(resume);
   fireEvent.click(
-    within(screen.getByRole("group", { name: TEXT.actions.confirmRollBack("attic") })).getByRole("button", {
-      name: TEXT.yes,
+    within(screen.getByRole("group", { name: "Roll attic back?" })).getByRole("button", {
+      name: "Roll attic back",
     }),
   );
   fireEvent.click(await screen.findByRole("button", { name: "Confirm reviewed operation" }));

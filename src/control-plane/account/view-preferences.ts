@@ -7,11 +7,14 @@ import {
   VIEW_LIMITS,
   VIEW_PREFERENCES_VERSION,
   boardArrangementSchema,
+  cardArrangementSchema,
+  hostIdSchema,
   savedViewSchema,
   type BoardArrangement,
   type BoardColumnKey,
   type SavedView,
   type SavedViewBody,
+  type StoredCardArrangement,
   type ViewPreferences,
 } from "../../shared/view-preferences.js";
 import type { DatabaseHandle } from "../database/connection.js";
@@ -22,8 +25,10 @@ const storedSchema = z.object({
   version: z.literal(VIEW_PREFERENCES_VERSION),
   views: z.array(z.unknown()).catch([]),
   board: z.unknown().catch(null),
+  hostCards: z.record(z.string(), z.unknown()).catch({}),
+  installDomain: z.string().min(1).max(VIEW_LIMITS.domainCharacters).nullable().catch(null),
 });
-const NOTHING: ViewPreferences = { views: [], board: null };
+const NOTHING: ViewPreferences = { views: [], board: null, hostCards: {}, installDomain: null };
 const isColumn = (key: unknown): key is BoardColumnKey => (BOARD_COLUMN_KEYS as readonly unknown[]).includes(key);
 
 function parsed(text: string): unknown {
@@ -52,8 +57,24 @@ function preferencesFrom(text: string): ViewPreferences {
     const result = savedViewSchema.safeParse(view);
     return result.success ? [result.data] : [];
   });
-  return { views: views.slice(0, VIEW_LIMITS.views), board: boardFrom(stored.data.board) };
+  return {
+    views: views.slice(0, VIEW_LIMITS.views),
+    board: boardFrom(stored.data.board),
+    hostCards: hostCardsFrom(stored.data.hostCards),
+    installDomain: stored.data.installDomain,
+  };
 }
+
+// Only entries this version can read, and no more of them than it keeps.
+function hostCardsFrom(stored: Record<string, unknown>): Record<string, StoredCardArrangement> {
+  const kept = Object.entries(stored).flatMap(([hostId, arrangement]) => {
+    const result = cardArrangementSchema.safeParse(arrangement);
+    return hostIdSchema.safeParse(hostId).success && result.success ? [[hostId, result.data] as const] : [];
+  });
+  return Object.fromEntries(kept.slice(-VIEW_LIMITS.arrangedHosts));
+}
+
+const nothingArranged = ({ pinned, hidden }: StoredCardArrangement) => pinned.length === 0 && hidden.length === 0;
 
 /** A person's own views and board. Every call is about the signed-in person: no other's can be named. */
 export class ViewPreferencesService {
@@ -99,6 +120,22 @@ export class ViewPreferencesService {
     const views = current.views.filter(({ id }) => id !== viewId);
     if (views.length === current.views.length) throw new DomainError(API_ERRORS.savedViewNotFound);
     return this.save(userId, { ...current, views });
+  }
+
+  /**
+   * One host's page as arranged. Nothing pinned or hidden keeps no entry; past the limit the one arranged longest ago
+   * goes, so hosts long removed do not pile up.
+   */
+  arrangeHostCards(userId: string, hostId: string, arrangement: StoredCardArrangement): ViewPreferences {
+    const current = this.of(userId);
+    const others = Object.entries(current.hostCards).filter(([id]) => id !== hostId);
+    const entries = nothingArranged(arrangement) ? others : [...others, [hostId, arrangement] as const];
+    return this.save(userId, { ...current, hostCards: Object.fromEntries(entries.slice(-VIEW_LIMITS.arrangedHosts)) });
+  }
+
+  /** The domain an app was last installed under, to offer again; an empty one keeps none. */
+  rememberInstallDomain(userId: string, domain: string): ViewPreferences {
+    return this.save(userId, { ...this.of(userId), installDomain: domain === "" ? null : domain });
   }
 
   /** Null puts the board back as it comes, leaving saved views alone. */

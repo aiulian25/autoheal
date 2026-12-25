@@ -10,7 +10,7 @@ import { JOURNAL_OPERATION, REPLACING_JOB_ACTIONS, RUNNER_MESSAGES } from "../..
 import { api } from "../api-client.js";
 import { TEXT } from "../constants.js";
 import { boardQuery, hostsQuery } from "../queries.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { useConfirmBand } from "./confirm-band.js";
 import { ErrorNotice } from "./common.js";
 
 const text = TEXT.heldBack;
@@ -28,7 +28,7 @@ function adviceOf({ operation, target }: InterruptedOperationView): string {
 /** What holds a host's runner back, what to look at for each, and the way past it once they have. */
 export function HeldBack({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const clear = useMutation({
     mutationFn: () => api<string[]>("DELETE", apiPath(API_ROUTES.sshHostInterrupted, { hostId: host.id })),
     onSuccess: async () => {
@@ -55,12 +55,12 @@ export function HeldBack({ host }: { host: HostView }) {
           type="button"
           className="danger"
           disabled={clear.isPending}
-          onClick={() => asking.confirm(text.confirm, () => clear.mutate())}
+          onClick={() => asking.ask(text.confirm, text.clear, () => clear.mutate())}
         >
           {text.clear}
         </button>
       </p>
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={clear.error} />
     </div>
   );

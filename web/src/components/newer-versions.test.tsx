@@ -194,20 +194,103 @@ describe("newer versions on a host's page", () => {
     expect((await moveOf("immich-server")).words()).toBe(TEXT.containerImages.aboutToStart);
   });
 
-  it.each([
-    ["moved, still with Ollama until the next report", "succeeded", TEXT.updateStream.finished.change_tag, true],
-    ["not moved, offered again", "failed", TEXT.updateStream.didNotFinish, false],
-  ] as const)("says how a move that ended went: %s", async (_how, status, words, withOllama) => {
+  it("says a move that went well moved, still with Ollama until the next report", async () => {
     const answers = { jobs: [tagChange("j1", "delivered", "checking")] };
     serve(answers);
     const queryClient = show([APP]);
     const move = await moveOf("immich-server");
-    answers.jobs = [tagChange("j1", status)];
+    answers.jobs = [tagChange("j1", "succeeded")];
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
-    await waitFor(() => expect(move.words()).toBe(words));
+    await waitFor(() => expect(move.words()).toBe(TEXT.updateStream.finished.change_tag));
     expect(move.filled()).toBe("100%");
-    const offered = screen.queryByRole("button", { name: "Hand the new version of immich-server to Ollama" });
-    expect(offered === null).toBe(withOllama);
+    expect(screen.queryByRole("button", { name: "Hand the new version of immich-server to Ollama" })).toBeNull();
+  });
+
+  describe("a version whose last try did not move it", () => {
+    const LAST_TRY = { name: TEXT.containerImages.lastTryOf("immich-server") };
+    const ended = (ending: string | null, outcome: string | null, tag = "v3.4.0", id = "j1") =>
+      ({ ...tagChange(id, "failed"), outcome, tagChange: { tag, ending } }) as JobView;
+    const BLOCKED =
+      "Its data cannot be copied aside first (it holds more than 100,000 files and folders in one mount: the copy's " +
+      "limit on entries, in what it mounts at /srv), so nothing was stopped and nothing was changed.";
+
+    it.each([
+      ["blocked, with nothing changed", "blocked", BLOCKED, "Not moved to v3.4.0, nothing changed.", "text-warning"],
+      [
+        "recovered, with everything put back",
+        "recovered",
+        "immich-server did not come back well on the new version. The files, the data and the containers were put back on v3.3.6.",
+        "Not moved to v3.4.0, put back as it was.",
+        "text-warning",
+      ],
+      [
+        "left needing a person",
+        "needs_you",
+        "It did not come back well on the new version, and putting it back failed too. Look at it now.",
+        "Not moved to v3.4.0, and it needs you.",
+        "text-danger",
+      ],
+      [
+        "ended by a runner that does not say how",
+        null,
+        "The tag was not changed.",
+        "Not moved to v3.4.0.",
+        "text-warning",
+      ],
+    ] as const)(
+      "says it was %s, with the version asked for and its host's reason",
+      async (_kind, ending, outcome, label, tone) => {
+        serve({ jobs: [ended(ending, outcome)] });
+        show([APP, OTHER]);
+
+        const line = await screen.findByRole("group", LAST_TRY);
+        expect(line.textContent).toBe(`${label} ${outcome}`);
+        expect(within(line).getByText(label).className).toBe(tone);
+        // Offered again, and the others say nothing.
+        const again = screen.getByRole("button", { name: "Hand the new version of immich-server to Ollama" });
+        expect((again as HTMLButtonElement).disabled).toBe(false);
+        expect(screen.queryByRole("group", { name: TEXT.containerImages.lastTryOf("paperless") })).toBeNull();
+      },
+    );
+
+    it("shows it as it ends while the page watches, in place of the bar", async () => {
+      const answers = { jobs: [tagChange("j1", "delivered", "checking")] };
+      serve(answers);
+      const queryClient = show([APP]);
+      await moveOf("immich-server");
+      answers.jobs = [ended("blocked", BLOCKED)];
+      await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+
+      expect((await screen.findByRole("group", LAST_TRY)).textContent).toContain("the copy's limit on entries");
+      expect(screen.queryByRole("group", { name: TEXT.containerImages.tagChangeOf("immich-server") })).toBeNull();
+    });
+
+    it("says nothing of a try at another version, of one a later try followed, or of one with no reason kept", async () => {
+      const answers = { jobs: [ended("blocked", BLOCKED, "v3.3.9")] };
+      serve(answers);
+      const queryClient = show([APP]);
+      await waitFor(() => expect(queryClient.getQueryData(["jobs", "h1"])).toEqual(answers.jobs));
+      expect(screen.queryByRole("group", LAST_TRY)).toBeNull();
+
+      // One that went well since, seen on opening the page again: the failure before it is no longer the last.
+      const well = { ...tagChange("j3", "succeeded"), tagChange: { tag: "v3.4.0", ending: "moved" } };
+      answers.jobs = [well as JobView, ended("blocked", BLOCKED)];
+      await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      await waitFor(() => expect(queryClient.getQueryData(["jobs", "h1"])).toEqual(answers.jobs));
+      expect(screen.queryByRole("group", LAST_TRY)).toBeNull();
+
+      // The newest comes first: a try on its way hides the failure before it.
+      const later = { ...tagChange("j2", "delivered", "stopping"), tagChange: { tag: "v3.4.0", ending: null } };
+      answers.jobs = [later as JobView, ended("blocked", BLOCKED)];
+      await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      await moveOf("immich-server");
+      expect(screen.queryByRole("group", LAST_TRY)).toBeNull();
+
+      answers.jobs = [ended("needs_you", null)];
+      await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      const line = await screen.findByRole("group", LAST_TRY);
+      expect(line.textContent).toBe(`Not moved to v3.4.0, and it needs you. ${TEXT.updateStream.didNotFinish}`);
+    });
   });
 
   it("never offers a database's new major version, nor one its files do not hold, and says why", () => {
@@ -251,7 +334,7 @@ describe("newer versions on a host's page", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Ignore 18/ }));
     await sent(fetch, IGNORED, { changes: [{ container: "mealie-db", version: "18" }] });
 
-    expect(screen.getByRole("heading", { name: "Ignored" })).toBeTruthy();
+    expect(screen.getByText("Ignored (1)").closest("summary")).not.toBeNull();
     expect(screen.getByText("every new version")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Stop ignoring new versions of cache" }));
     await sent(fetch, IGNORED, { changes: [{ container: "cache", version: null }] });

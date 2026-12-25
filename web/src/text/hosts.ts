@@ -244,6 +244,9 @@ export const HOSTS_TEXT = {
     // Its latest report left these out to fit: they are shown as it last reported them.
     reportTrimmed: (parts: readonly TrimmableHeartbeatPart[]) =>
       `This host's report is too large to send whole, so for ${new Intl.ListFormat("en").format(parts.map((part) => REPORT_PARTS[part]))} you see what it reported last.`,
+    // Its runner's view of the host does not follow mounts made after it started (an install from before 1.7.3).
+    disksNotInView: (paths: readonly string[]) =>
+      `Mounted after its runner started, so its runner cannot see ${paths.length === 1 ? "it" : "them"}: ${new Intl.ListFormat("en").format(paths)}. Nothing is reported of ${paths.length === 1 ? "it" : "them"}, a full disk included. Add ",rslave" to the /:/host/root:ro line of its Compose file and recreate the runner, or restart the runner.`,
     noReport: "No report yet",
     rename: "Rename",
     renaming: (label: string) => `Rename ${label}`,
@@ -275,8 +278,19 @@ export const HOSTS_TEXT = {
     notFound: "This host is not enrolled.",
     hostRootHint: `No disks reported: its runner reads only its containers. For its disks too, mount the host's / read-only at ${DEFAULT_HOST_ROOT}, as the full runner's compose file does.`,
   },
+  // What both cards of a host's updates say alike.
+  updateCard: {
+    available: (count: number) => `${count} ${count === 1 ? "update" : "updates"} available`,
+    selectAll: (count: number) => `Select all (${count})`,
+    selected: (ticked: number, total: number) => `${ticked} of ${total} selected`,
+    checked: "Checked",
+  },
   hostPackages: {
     title: "Host packages",
+    review: (count: number) => `Review ${count} ${count === 1 ? "package" : "packages"}`,
+    type: "Type",
+    standard: "Standard",
+    securityFixes: (count: number) => `${count} security ${count === 1 ? "fix" : "fixes"}`,
     inWindow: (start: string, end: string) =>
       `Installed in the nightly window, ${start} to ${end}. Security fixes go in on their own.`,
     someWaitForYou: (start: string, end: string) =>
@@ -313,15 +327,10 @@ export const HOSTS_TEXT = {
     alwaysAsks: "Every update here waits for you.",
     notChecked: "Not checked yet.",
     firstCheck: "Checking this host's packages for the first time…",
-    checked: "Checked",
     notRefreshed: (problem: string) =>
       `The package lists could not be refreshed (${problem}): this is from the old ones.`,
     needsRepair: "dpkg was left half-done: nothing installs until it is repaired.",
-    available: (count: number) =>
-      count === 1 ? "1 package update is available." : `${count} package updates are available.`,
     upToDate: "All installed packages are up to date.",
-    newVersion: (version: string) => `New version ${version}`,
-    installedVersion: (version: string) => `installed ${version}`,
     kindAndWho: (kind: string, who: string) => `${kind} · ${who}`,
     selectOne: (name: string) => `Select ${name}`,
     whoNames: {
@@ -337,19 +346,42 @@ export const HOSTS_TEXT = {
       kernel: "kernel",
       routine: "routine",
     },
-    security: "security",
+    security: "Security",
     held: "held for you",
-    keptBack: (count: number) =>
-      `Not offered yet (${count}): they need a package added or removed, or are phased in slowly.`,
+    keptBack: (count: number) => `Not offered yet (${count})`,
+    keptBackWhy: "They need a package added or removed, or are phased in slowly.",
     repair: "Repair dpkg",
     removeUnused: (count: number) => `Remove unused (${count})`,
     rebootNow: "Reboot now",
     hideAlert: "Hide alert",
-    confirmRemove: (lines: readonly string[]) =>
-      `Remove these from this host? Nothing needs them any more.\n\n${lines.join("\n")}`,
-    confirmReboot: (host: string) =>
-      `Reboot ${host} now? Every container on it stops and starts again; this can take a few minutes. A Proxmox VE node is not rebooted while a backup runs.`,
-    removable: (count: number) => `No longer needed (${count}): old kernels, and what only they needed.`,
+    // Asked in a band by the button: the host, exactly how many packages, and what it means.
+    ask: {
+      installAll: (count: number, host: string) =>
+        `Install ${count === 1 ? "the 1 listed package" : `all ${count} listed packages`} on ${host}?`,
+      installSome: (count: number, total: number, host: string) =>
+        `Install ${count} of the ${total} listed packages on ${host}?`,
+      ticked: (names: readonly string[]) => `goes in: ${names.join(", ")}`,
+      leftOut: (count: number) => `left for later: ${count} not ticked`,
+      everyOne: "every listed package goes in, none left out",
+      notOpened: "The list is not opened here: Review shows each package first.",
+      security: (count: number) => `${count} ${count === 1 ? "is a security fix" : "are security fixes"}`,
+      installAllButton: (count: number) => `Install all ${count}`,
+      installSomeButton: (count: number) => `Install ${count}`,
+      repair: (host: string) => `Repair dpkg on ${host}?`,
+      repairMeans: "The install left half-done is finished: its packages are set up, and their services may restart.",
+      repairButton: "Repair dpkg",
+      remove: (count: number, host: string) =>
+        `Remove ${count} unused ${count === 1 ? "package" : "packages"} from ${host}?`,
+      removeGoes: (lines: readonly string[]) => `goes: ${lines.join(", ")}`,
+      removeWhy: "nothing needs them any more",
+      removeButton: (count: number) => `Remove ${count}`,
+      reboot: (host: string) => `Reboot ${host} now?`,
+      rebootMeans:
+        "Every container on it stops and starts again; this can take a few minutes. A Proxmox VE node is not rebooted while a backup runs.",
+      rebootButton: "Reboot now",
+    },
+    removable: (count: number) => `No longer needed (${count})`,
+    removableWhy: "Old kernels, and what only they needed.",
     lifecycle: {
       supported: (release: string, until: string | null) =>
         until === null ? `${release} gets security fixes.` : `${release} gets security fixes until ${until}.`,
@@ -441,7 +473,25 @@ export const HOSTS_TEXT = {
     replacedGo: `The image an update replaced is kept for ${KEPT_IMAGE_DAYS} days, then removed at night.`,
     never: "Unused images stay until you remove them.",
     watchOnly: "Nothing is removed while this host only watches.",
-    last: "Last clean-up:",
+    // A window that was the schedule's and closed without a finished clean-up.
+    missed: (day: string, attempts: number) =>
+      attempts === 0
+        ? `The window on ${day} passed without a clean-up: this host was offline, only watching, or could not act.`
+        : `The window on ${day} closed without a finished clean-up, after ${attempts} ${attempts === 1 ? "try" : "tries"}.`,
+    missedLast: (outcome: string) => `The last try said: ${outcome}`,
+    // What its own clean-ups last did, each kind on a line of its own, and further back in a fold.
+    history: {
+      title: "What the clean-ups last did",
+      kinds: {
+        scheduled: "Scheduled clean-up",
+        nightly: "Replaced images, at night",
+        networks: "Networks left behind",
+        fullDisk: "At once, for a full disk",
+      },
+      none: "None has run on this host yet.",
+      earlier: (count: number) => `Look back over the last ${count}`,
+      activity: "Who asked for each is in Activity",
+    },
   },
   hostSystem: {
     title: "System information",
@@ -507,14 +557,33 @@ export const HOSTS_TEXT = {
     selectOne: (name: string) => `Select ${name}`,
     untagged: (repository: string) => `${repository}, without a tag`,
     kept: "What a container ran before its last update, kept for going back to it by hand.",
+    // Why it is still here and when Autoheal may first remove it, under its name.
+    forecast: {
+      off: "Stays: the clean-up is off on this host.",
+      watching: "Stays: this host only watches.",
+      nextRun: "Goes with the next scheduled clean-up, if still unused.",
+      nextRunOn: (day: string) => `Goes with the next scheduled clean-up, ${day}, if still unused.`,
+      keptUntil: (day: string) => `Kept for going back until ${day}, then removed at night.`,
+      keptOver: "Its days for going back are over: removed in the next night window.",
+    },
     remove: "Remove",
     removeOne: (name: string) => `Remove ${name}`,
     removeSelected: (count: number) => `Remove selected (${count})`,
     removeAll: "Remove all",
-    confirmOne: (name: string, host: string, kept: boolean) =>
-      `Remove ${name} from ${host}?${kept ? " Going back to it by hand needs it: a container ran it before its last update." : ""}`,
-    confirmMany: (count: number, size: string, host: string, kept: number) =>
-      `Remove ${count} images (${size}) from ${host}?${kept > 0 ? ` ${kept} of them ${kept === 1 ? "is" : "are"} kept from an update, for going back by hand.` : ""}`,
+    // Asked in a band under the image's row, or under the buttons that act on several.
+    ask: {
+      one: (name: string) => `Remove image ${name}?`,
+      many: (count: number) => `Remove ${count} images?`,
+      goesOne: (size: string) => `goes: the image, ${size}`,
+      goesMany: (count: number, size: string) => `goes: ${count} images, ${size} in all`,
+      onHost: (host: string) => `on ${host}`,
+      pulledAgain: "Docker pulls it again if a container needs it",
+      keptOne: "Going back to it by hand needs it: a container ran it before its last update.",
+      keptSome: (kept: number) =>
+        `${kept} of them ${kept === 1 ? "is" : "are"} kept from an update, for going back by hand.`,
+      removeOne: "Remove image",
+      removeMany: (count: number) => `Remove ${count} images`,
+    },
   },
   hostChanges: {
     title: "What changed",

@@ -13,7 +13,13 @@ import type { SecondFactorService } from "../auth/second-factor-service.js";
 import { codeBody, codeRefused, wrongCode } from "../auth/second-factor-routes.js";
 import { HttpError, parseBody } from "../http/errors.js";
 import { requestContext } from "../http/request-context.js";
-import { boardArrangementSchema, savedViewBodySchema } from "../../shared/view-preferences.js";
+import {
+  boardArrangementSchema,
+  cardArrangementSchema,
+  hostIdSchema,
+  installDomainSchema,
+  savedViewBodySchema,
+} from "../../shared/view-preferences.js";
 import type { AccountService } from "./account-service.js";
 import type { ViewPreferencesService } from "./view-preferences.js";
 
@@ -22,6 +28,7 @@ const renameBody = z.object({
   currentPassword: z.string().min(1).max(LOGIN_FIELD_MAXIMUM_LENGTH),
 });
 const savedViewParameters = z.object({ viewId: z.string().min(1) });
+const hostCardsParameters = z.object({ hostId: hostIdSchema });
 const sessionParameters = z.object({ sessionId: z.string().regex(SESSION_ID_PATTERN) });
 // Each checks a password or a code: sign-in's tighter limit, so a stolen session buys no fast guessing.
 const checked = { config: { rateLimit: signInRateLimit } } as const;
@@ -47,6 +54,18 @@ export function registerAccountRoutes(
   );
   app.delete(API_ROUTES.accountBoardArrangement, ownPreferences, async (request) =>
     viewPreferences.arrangeBoard(ownId(request), null),
+  );
+
+  app.put(API_ROUTES.accountHostCards, ownPreferences, async (request) =>
+    viewPreferences.arrangeHostCards(
+      ownId(request),
+      parseBody(hostCardsParameters, request.params).hostId,
+      parseBody(cardArrangementSchema, request.body),
+    ),
+  );
+
+  app.put(API_ROUTES.accountInstallDomain, ownPreferences, async (request) =>
+    viewPreferences.rememberInstallDomain(ownId(request), parseBody(installDomainSchema, request.body).domain),
   );
 
   app.get(API_ROUTES.account, async (request) => account.view(request.authSession!));

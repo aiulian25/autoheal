@@ -7,9 +7,12 @@ import {
   PROVENANCE_MESSAGES,
   STACK_LIMITS,
   STACK_OUTCOMES,
+  TAG_CHANGE_ENDING,
+  type TagChangeEnding,
   RESTART_POLICY_ALWAYS,
   RESTART_POLICY_UNLESS_STOPPED,
   UPDATE_PHASE,
+  VOLUME_COPY_MESSAGES,
   UPDATE_VERIFY,
   VERIFY_PROBLEMS,
 } from "../shared/constants.js";
@@ -157,11 +160,20 @@ interface StackRun {
   succeeded: boolean;
   outcome: string;
   output: string | null;
+  // How a change of tag ended, where it is other than the plain one: moved when it went well, blocked when not.
+  tagEnding?: TagChangeEnding;
 }
 const didNotRun = (outcome: string, output: string | null = null): StackRun => ({ succeeded: false, outcome, output });
+// A change of tag that left something other than it was, for a person to look at.
+const needsYou = (outcome: string, output: string | null = null): StackRun => ({
+  ...didNotRun(outcome, output),
+  tagEnding: TAG_CHANGE_ENDING.needsYou,
+});
+const endingOf = ({ succeeded, tagEnding }: StackRun) =>
+  tagEnding ?? (succeeded ? TAG_CHANGE_ENDING.moved : TAG_CHANGE_ENDING.blocked);
 
 // What keeps a container's data aside while its tag changes, and puts it back if the change does not hold.
-export type DataKeeper = Pick<VolumeCheckpoints, "take" | "restore" | "discard">;
+export type DataKeeper = Pick<VolumeCheckpoints, "survey" | "take" | "restore" | "discard">;
 
 // A container a tag change moves: how it was before, and the copy of its data taken then.
 interface Moving {
@@ -170,6 +182,13 @@ interface Moving {
   running: boolean;
   details: ContainerDetails;
   kept: TakenCheckpoint;
+}
+
+// A container as far as what is put back of it goes: the mounts its copy holds, and none a person said to leave out.
+// Whoever else writes those is in the way of a put-back; whoever writes only what is left alone is not.
+function putBackOf({ details, kept }: Moving): ContainerDetails {
+  const copied = new Set(kept.mounts.map(({ target }) => target));
+  return { ...details, Mounts: (details.Mounts ?? []).filter((mount) => copied.has(mount.Destination)) };
 }
 
 interface Stack {
@@ -960,7 +979,8 @@ export class Stacks {
     }
     const stack = await this.stackOf(project);
     if (stack === null) return didNotRun(STACK_OUTCOMES.tagNotChanged(STACK_OUTCOMES.notCompose(project)));
-    return this.whileChanging(stack, didNotRun, () => this.retag(stack, service, tag, keeper, report));
+    const run = await this.whileChanging(stack, didNotRun, () => this.retag(stack, service, tag, keeper, report));
+    return { ...run, tagEnding: endingOf(run) };
   }
 
   private async retag(
@@ -1007,23 +1027,27 @@ export class Stacks {
     if (heldBack !== null) return notChanged(heldBack);
     const where = this.placeOf(stack, edit.place, compose.path);
     const moving = await this.keptAside(stack, services, keeper, report);
-    if (typeof moving === "string") return didNotRun(moving);
+    if (!Array.isArray(moving)) return moving;
     const saved = await this.save(stack, edited);
     if (saved.error !== null) {
-      await this.bringUp(stack, moving);
-      return notChanged(saved.error);
+      // The files are as they were: whether what was stopped is back as it was is looked at before it is said.
+      const back = await this.broughtBack(stack, moving);
+      return back === null ? notChanged(saved.error) : needsYou(STACK_OUTCOMES.tagNotChangedNotBack(saved.error, back));
     }
     report?.enter(UPDATE_PHASE.recreating);
     const ran = await this.bringUp(stack, moving);
     report?.enter(UPDATE_PHASE.checking);
-    const problem = ran.exitCode !== 0 ? tail(ran.output) : await this.firstProblem(stack, moving);
+    const unwell = ran.exitCode !== 0 ? tail(ran.output) : await this.firstProblem(stack, moving);
+    // Up and well is not enough: each must be on the image the edited files ask for. One Compose left on its old
+    // image is healthy on the wrong version, and the copy of its data is not dropped for that.
+    const problem = unwell ?? (await this.notOnRequested(moving, after.services));
     // What it ran before: the tag the files are put back on when the new one does not hold.
     const was = imageTag(moving.find((each) => each.service === service)?.details.Config.Image ?? "");
     // Data too big to copy was never kept: once Compose made the new version, the old one is not put back over what
     // that may have changed. One Compose could not even make never opened the data, and goes back as any other.
     const tooBig = moving.some((each) => each.kept.oversized === true);
     if (problem !== null && tooBig && (await this.madeAgain(moving)))
-      return didNotRun(
+      return needsYou(
         STACK_OUTCOMES.tagLeftOnNew(
           moving.map(({ name }) => name),
           was,
@@ -1104,16 +1128,23 @@ export class Stacks {
     services: readonly string[],
     keeper: DataKeeper,
     report?: Pick<UpdateReport, "enter">,
-  ): Promise<Moving[] | string> {
+  ): Promise<Moving[] | StackRun> {
     const { docker } = this.dependencies;
     const members = stack.members.filter(
       (each) => services.includes(each.Labels?.[LABELS.service] ?? "") && !isOneOff(each),
     );
+    // Before anything stops: what would keep the data from being copied is looked for while the services run. Found
+    // now, the change is refused with nothing stopped and no file written.
+    const blocked = await this.copyBlocker(members, keeper);
+    if (blocked !== null) return didNotRun(blocked);
     report?.enter(UPDATE_PHASE.stopping);
     const stopped = await this.onServices(stack, "stop", services);
     if (stopped.exitCode !== 0) {
-      await this.onServices(stack, "start", services);
-      return STACK_OUTCOMES.tagNotChanged(tail(stopped.output) || STACK_OUTCOMES.failed(stack.project));
+      const reason = tail(stopped.output) || STACK_OUTCOMES.failed(stack.project);
+      const back = await this.startedAgain(stack, members);
+      return back === null
+        ? didNotRun(STACK_OUTCOMES.tagNotChanged(reason))
+        : needsYou(STACK_OUTCOMES.tagNotChangedNotBack(reason, back));
     }
     report?.enter(UPDATE_PHASE.keepingData);
     const moving: Moving[] = [];
@@ -1127,9 +1158,82 @@ export class Stacks {
     }
     const notKept = moving.find(({ kept }) => !kept.complete && kept.oversized !== true);
     if (notKept === undefined) return moving;
+    // What the look beforehand could not see, as files change while a service runs: nothing was changed, and whether
+    // what was stopped is back as it was is checked before it is said.
     for (const { name } of moving) await keeper.discard(name);
-    await this.bringUp(stack, moving);
-    return STACK_OUTCOMES.tagNoCopy(notKept.kept.outcome);
+    const back = await this.broughtBack(stack, moving);
+    return back === null
+      ? didNotRun(STACK_OUTCOMES.tagNoCopyBack(notKept.kept.outcome))
+      : needsYou(STACK_OUTCOMES.tagNoCopyNotBack(notKept.kept.outcome, back));
+  }
+
+  // Why the first of these containers' data could not be copied aside, with what else is true of the mount at fault
+  // and who else writes there; null when a copy can be made of each.
+  private async copyBlocker(members: readonly ContainerSummary[], keeper: DataKeeper): Promise<string | null> {
+    const { docker } = this.dependencies;
+    for (const member of members) {
+      const details = await docker.inspect(nameOf(member));
+      if (details === null) continue;
+      const blocker = await keeper.survey(nameOf(member), details);
+      if (blocker === null) continue;
+      const writers = await this.otherWritersOf(details, members);
+      const notes =
+        writers.length === 0 ? blocker.notes : [...blocker.notes, VOLUME_COPY_MESSAGES.otherWriters(writers)];
+      return STACK_OUTCOMES.tagBlocked(blocker.reason, notes);
+    }
+    return null;
+  }
+
+  // The running containers outside this change that can write the same data: why its mounts hold more than its own.
+  private async otherWritersOf(details: ContainerDetails, changing: readonly ContainerSummary[]): Promise<string[]> {
+    const { docker } = this.dependencies;
+    const ours = new Set(changing.map(({ Id }) => Id));
+    const writers: string[] = [];
+    for (const summary of await docker.containerSummaries()) {
+      if (ours.has(summary.Id) || summary.Id === details.Id) continue;
+      const other = await docker.inspect(summary.Id);
+      const running = other !== null && (other.State.Running === true || other.State.Restarting === true);
+      if (running && sharesRollbackData(details, other)) writers.push(nameOf(summary));
+    }
+    return writers;
+  }
+
+  // After a stop that failed part-way: those that ran before are started again, and looked at; those that were
+  // stopped before are left stopped. Null when each that ran is back, else what went wrong.
+  private async startedAgain(stack: Stack, members: readonly ContainerSummary[]): Promise<string | null> {
+    const ranBefore = members
+      .filter((each) => each.State !== EXITED_STATE)
+      .map((each) => each.Labels?.[LABELS.service] ?? "");
+    if (ranBefore.length === 0) return null;
+    const started = await this.onServices(stack, "start", ranBefore);
+    if (started.exitCode !== 0) return redactSecrets(tail(started.output)) || STACK_OUTCOMES.failed(stack.project);
+    for (const service of ranBefore) {
+      const problem = await this.settled(stack, service);
+      if (problem !== null) return problem;
+    }
+    return null;
+  }
+
+  // The first of these not on the image the files now ask for its service, or gone; null when each is.
+  private async notOnRequested(
+    moving: readonly Moving[],
+    requested: Readonly<Record<string, { image?: string }>>,
+  ): Promise<string | null> {
+    for (const { name, service } of moving) {
+      const wanted = requested[service]?.image;
+      const now = await this.dependencies.docker.inspect(name);
+      if (now === null) return STACK_OUTCOMES.tagGone(name);
+      const runs = now.Config.Image ?? "";
+      if (wanted !== undefined && runs !== wanted) return STACK_OUTCOMES.tagStillOn(name, runs, wanted);
+    }
+    return null;
+  }
+
+  // Brings each back as it was and looks that it is: null when it is, else what went wrong.
+  private async broughtBack(stack: Stack, moving: readonly Moving[]): Promise<string | null> {
+    const ran = await this.bringUp(stack, moving);
+    if (ran.exitCode !== 0) return redactSecrets(tail(ran.output)) || STACK_OUTCOMES.failed(stack.project);
+    return this.firstProblem(stack, moving);
   }
 
   // Whether Compose made any of these anew, so the new version may have opened their data: Docker fills an empty
@@ -1180,7 +1284,7 @@ export class Stacks {
   ): Promise<StackRun> {
     report?.enter(UPDATE_PHASE.undoing);
     const failedToo = (undo: string, output: string | null = null) =>
-      didNotRun(STACK_OUTCOMES.tagNotPutBack(problem, undo), output);
+      needsYou(STACK_OUTCOMES.tagNotPutBack(problem, undo), output);
     const stopped = await this.onServices(
       stack,
       "stop",
@@ -1203,13 +1307,16 @@ export class Stacks {
     const back = await this.firstProblem(stack, moving);
     if (back !== null) return failedToo(back);
     for (const { name } of moving) await keeper.discard(name);
-    return didNotRun(
-      STACK_OUTCOMES.tagPutBack(
-        moving.map(({ name }) => name),
-        was,
-        problem,
+    return {
+      ...didNotRun(
+        STACK_OUTCOMES.tagPutBack(
+          moving.map(({ name }) => name),
+          was,
+          problem,
+        ),
       ),
-    );
+      tagEnding: TAG_CHANGE_ENDING.recovered,
+    };
   }
 
   /**
@@ -1222,7 +1329,7 @@ export class Stacks {
       const container = await docker.inspect(summary.Id);
       if (container === null) continue;
       const running = container.State.Running === true || container.State.Restarting === true;
-      if (running && restoring.some(({ details }) => sharesRollbackData(details, container))) return nameOf(summary);
+      if (running && restoring.some((each) => sharesRollbackData(putBackOf(each), container))) return nameOf(summary);
     }
     return null;
   }

@@ -12,7 +12,7 @@ import {
 import { containerSnapshot, heartbeatWith } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView, type JobView } from "../../shared/api.js";
-import { JOB_ACTION, JOB_STATUS } from "../../shared/constants.js";
+import { AUDIT_ACTIONS, JOB_ACTION, JOB_STATUS } from "../../shared/constants.js";
 import {
   BACKUP_ASK,
   BACKUP_METHOD,
@@ -24,7 +24,7 @@ import {
 import { RUNNER_ROUTES, type ContainerAccessWork, type WorkResponse } from "../../shared/protocol.js";
 import { manifestSeal } from "../../runner/backup-manifest-seal.js";
 import { encryptBackup } from "../backups/backup-crypto.js";
-import { jobs } from "../database/schema.js";
+import { auditEvents, jobs } from "../database/schema.js";
 
 const TARGET = { container: "app", stack: null };
 // The backup a restore is asked to put back, and another.
@@ -235,6 +235,41 @@ describe("container backups", () => {
       API_ERRORS.backupKeyRefused,
     );
     expect(await refusal(open(restored.sealedKey))).toBe(API_ERRORS.backupKeyRefused);
+  });
+
+  it("shows a restore's steps as it takes them, and keeps them in the audit log as its host's word", async () => {
+    const restore = (
+      await admin.post(route(API_ROUTES.hostBackupRestore), { target: TARGET, id: RESTORED })
+    ).json<JobView>();
+    await delivered();
+    const steps = ["+0:00  Checked the backup again: 1 file, 10 B.", "+0:04  Stopped app."];
+    await runner("POST", apiPath(RUNNER_ROUTES.jobProgress, { jobId: restore.id }), { output: steps[0] });
+    const running = await admin.get(apiPath(API_ROUTES.job, { jobId: restore.id }));
+    expect(running.json<JobView>().output).toBe(steps[0]);
+    const ended = await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: restore.id }), {
+      succeeded: true,
+      outcome: "Restored to 2026-11-01 00:00.",
+      output: steps.join("\n"),
+      recoveryBackupId: ANOTHER_BACKUP,
+    });
+    expect(ended.statusCode, ended.body).toBe(204);
+    const row = controlPlane.services.databaseHandle.database.select().from(jobs).where(eq(jobs.id, restore.id)).get();
+    expect(row?.status, JSON.stringify(row?.outcome)).toBe(JOB_STATUS.succeeded);
+
+    const [entry] = controlPlane.services.databaseHandle.database
+      .select()
+      .from(auditEvents)
+      .where(eq(auditEvents.action, AUDIT_ACTIONS.containerRestoreFinished))
+      .all();
+    expect(entry).toMatchObject({ actorKind: "host", actorId: hostId, actorLabel: "HP", targetId: `${hostId}/app` });
+    expect(JSON.parse(entry!.detailsJson)).toEqual({
+      target: TARGET,
+      status: JOB_STATUS.succeeded,
+      outcome: "Restored to 2026-11-01 00:00.",
+      steps,
+      safetyCopy: ANOTHER_BACKUP,
+    });
+    expect(entry!.detailsJson).not.toMatch(/sealedKey|recipient|AGE-SECRET/);
   });
 
   it("refuses a key this passphrase did not seal", async () => {

@@ -81,12 +81,28 @@ function restartLine(used: number, againAt: number | null, looksAgainAt: number 
 }
 // Autoheal's own restarts this hour, not Docker's, and when it may act again: once all are used, its next failure goes
 // to a person, unless an admin resets them. Only a runner that reports its waits takes a reset.
-export function RestartsUsed({ host, name }: { host: HostView; name: string }) {
+export function useRestartsReset(hostId: string) {
   const queryClient = useQueryClient();
-  const reset = useMutation({
-    mutationFn: () => api<void>("POST", apiPath(API_ROUTES.restartsReset, { hostId: host.id, containerName: name })),
+  return useMutation({
+    mutationFn: (containerName: string) =>
+      api<void>("POST", apiPath(API_ROUTES.restartsReset, { hostId, containerName })),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["hosts"] }),
   });
+}
+
+export function RestartsUsed({
+  host,
+  name,
+  reset,
+  onAsk,
+}: {
+  host: HostView;
+  name: string;
+  reset: ReturnType<typeof useRestartsReset>;
+  // A reset lets Autoheal restart it by itself again: asked first, in a band under its row.
+  onAsk: () => void;
+}) {
+  const mine = reset.variables === name;
   const used = host.restartBudget[name] ?? 0;
   const wait = host.restartWait?.[name];
   const line = restartLine(used, ahead(wait?.againAt), ahead(wait?.looksAgainAt));
@@ -94,7 +110,7 @@ export function RestartsUsed({ host, name }: { host: HostView; name: string }) {
     return null;
   }
   const spent = used >= MAX_RESTARTS_PER_WINDOW;
-  const askedAt = Math.max(host.restartResets?.[name] ?? 0, reset.isSuccess ? reset.submittedAt : 0);
+  const askedAt = Math.max(host.restartResets?.[name] ?? 0, mine && reset.isSuccess ? reset.submittedAt : 0);
   const asked = Date.now() - askedAt < RESET_HEARD_MILLISECONDS;
   const canReset = spent && Boolean(host.restartWait);
   return (
@@ -107,12 +123,12 @@ export function RestartsUsed({ host, name }: { host: HostView; name: string }) {
           className="quiet restarts-reset"
           aria-label={TEXT.hostContainers.resetLabel(name)}
           disabled={reset.isPending}
-          onClick={() => reset.mutate()}
+          onClick={onAsk}
         >
           {TEXT.hostContainers.reset}
         </button>
       )}
-      <ErrorNotice error={reset.error} />
+      <ErrorNotice error={mine ? reset.error : null} />
     </div>
   );
 }
@@ -131,7 +147,7 @@ export function ImageCell({ container, held }: { container: ContainerView; held:
     return (
       <span className="row">
         <span className="muted">{text.updateReady}</span>
-        {<UpdateRunnerButton hostId={container.hostId} asked={text.runnerUpdating} />}
+        {<UpdateRunnerButton hostId={container.hostId} hostLabel={container.hostLabel} asked={text.runnerUpdating} />}
       </span>
     );
   }
@@ -377,8 +393,11 @@ export function rowClassOf(
   pinned: boolean,
   job: WorkingJob | null,
   motion: Motion | undefined,
+  // Its removal, or its stop, waits for a yes in the band under it.
+  asked = false,
 ): string | undefined {
   const classes = [
+    asked ? "asked-first" : null,
     open ? "selected" : null,
     pinned ? "pinned" : null,
     job === null ? null : `working working-${job.action}`,

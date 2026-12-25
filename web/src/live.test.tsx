@@ -600,8 +600,21 @@ describe("the dashboard's live stream", () => {
     await waitFor(() => expect(stale(["containers", "hostId=h1"])).toBe(true));
     expect([stale(["containers", "hostId=h1"]), stale(["hosts"]), stale(["jobs", "h1"])]).toEqual([true, true, false]);
 
+    // A job that settles has its host's clean-up card and its list of unused images read again, and no other host's.
+    for (const queryKey of [
+      ["host-control", "h1"],
+      ["host-images", "h1"],
+      ["host-control", "h2"],
+    ]) {
+      queryClient.setQueryData(queryKey, {});
+    }
     source!.send("job", { kind: "job", hostId: "h1", jobId: "j9" });
     expect([stale(["jobs", "h1"]), stale(["update-run", "h1"]), stale(["board"])]).toEqual([true, true, true]);
+    expect([stale(["host-control", "h1"]), stale(["host-images", "h1"]), stale(["host-control", "h2"])]).toEqual([
+      true,
+      true,
+      false,
+    ]);
 
     // What a running job wrote: the lists that show it, and nothing of the board.
     for (const queryKey of [["jobs", "h1"], ["update-run", "h1"], ["board"], hostPackagesQuery("h1").queryKey]) {

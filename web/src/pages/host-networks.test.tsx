@@ -93,12 +93,15 @@ const headed = (
   </>
 );
 
+let client: QueryClient;
 function show(element = headed) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(SESSION_QUERY_KEY, session);
   render(<QueryClientProvider client={client}>{element}</QueryClientProvider>);
 }
 const row = (name: string) => screen.getByText(name).closest("tr")!;
+// The question that waits for a yes, by what it asks.
+const asked = (question: string) => screen.getByRole("group", { name: question });
 const removal = (names: string[], evenIfStoppedNeedIt = false) => ({
   url: ACTIONS_URL,
   body: { action: "remove_networks", removal: { names, evenIfStoppedNeedIt } },
@@ -144,10 +147,18 @@ describe("a host's networks", () => {
     expect(screen.getByRole("button", { name: "All 7" })).toBeTruthy();
   });
 
-  it("cleans up in one click, leaving what an app still here made and what a stopped container needs", async () => {
+  it("cleans up what was left behind once it is said yes to, naming each, and leaves what an app still here made", async () => {
     show();
     fireEvent.click(await screen.findByRole("button", { name: "Clean up 2 left behind" }));
+    const question = asked("Remove 2 networks?");
+    expect(within(question).getByText("goes: wyrmrss_default and by-hand")).toBeTruthy();
+    expect(within(question).getByText("on OrionBx3")).toBeTruthy();
+    expect(within(question).getByText("nothing is on them")).toBeTruthy();
+    expect(document.activeElement).toBe(within(question).getByRole("button", { name: "Cancel" }));
+    expect(posts).toEqual([]);
+    fireEvent.click(within(question).getByRole("button", { name: "Remove 2 networks" }));
     await waitFor(() => expect(posts).toEqual([removal(["wyrmrss_default", "by-hand"])]));
+    expect(screen.queryByRole("group", { name: "Remove 2 networks?" })).toBeNull();
   });
 
   it("brings the bar with a tick, and only what can go has a tick", async () => {
@@ -163,7 +174,17 @@ describe("a host's networks", () => {
     const bar = screen.getByRole("group", { name: "Act on the ticked networks" });
     expect(bar.classList.contains("action-bar")).toBe(true);
     fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
+    // Asked under the bar that acts on them; no row is marked.
+    const question = asked("Remove 2 networks?");
+    expect(bar.nextElementSibling).toBe(question);
+    expect(document.querySelector("tr.asked-first")).toBeNull();
+    expect(posts).toEqual([]);
+    fireEvent.keyDown(question, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Remove 2 networks?" })).toBeNull();
+    expect(posts).toEqual([]);
 
+    fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
+    fireEvent.click(within(asked("Remove 2 networks?")).getByRole("button", { name: "Remove 2 networks" }));
     await waitFor(() => expect(posts).toEqual([removal(["wyrmrss_default", "linkwarden_default"])]));
   });
 
@@ -177,21 +198,50 @@ describe("a host's networks", () => {
     expect(bin("autoheal_default")).toBeNull();
 
     fireEvent.click(bin("autoheal-runner_default")!);
-    expect(screen.getByRole("alert").textContent).toContain("autoheal would not start again without it");
+    // Under its own row, with what its going would cost beside the two answers.
+    const question = asked("Remove network autoheal-runner_default?");
+    expect(row("autoheal-runner_default").nextElementSibling?.contains(question)).toBe(true);
+    expect(row("autoheal-runner_default").className).toContain("asked-first");
+    expect(within(question).getByRole("note").textContent).toBe("autoheal would not start again without it.");
+    expect(within(question).queryByText("nothing is on it")).toBeNull();
     expect(posts).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
-    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Remove network autoheal-runner_default?" })).toBeNull();
+    expect(row("autoheal-runner_default").className).not.toContain("asked-first");
 
     fireEvent.click(bin("autoheal-runner_default")!);
-    fireEvent.click(screen.getByRole("button", { name: "Remove anyway" }));
+    fireEvent.click(
+      within(asked("Remove network autoheal-runner_default?")).getByRole("button", { name: "Remove network" }),
+    );
     await waitFor(() => expect(posts).toEqual([removal(["autoheal-runner_default"], true)]));
   });
 
-  it("removes an empty one from its row at once", async () => {
+  it("asks under an empty one's row too, saying what it is, and removes it on a yes", async () => {
     show();
     await screen.findByRole("region", { name: /Networks/ });
     fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
+    const question = asked("Remove network by-hand?");
+    expect(row("by-hand").nextElementSibling?.contains(question)).toBe(true);
+    expect(within(question).getByText("goes: the network")).toBeTruthy();
+    expect(within(question).getByText("nothing is on it")).toBeTruthy();
+    expect(within(question).queryByRole("note")).toBeNull();
+    expect(posts).toEqual([]);
+    fireEvent.click(within(question).getByRole("button", { name: "Remove network" }));
     await waitFor(() => expect(posts).toEqual([removal(["by-hand"])]));
+  });
+
+  it("drops its question when something starts running on the network meanwhile", async () => {
+    show();
+    await screen.findByRole("region", { name: /Networks/ });
+    fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
+    asked("Remove network by-hand?");
+    view = {
+      networks: NETWORKS.map((each) => (each.name === "by-hand" ? { ...each, members: [running("radarr")] } : each)),
+      lastJob: null,
+    };
+    await client.invalidateQueries();
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Remove network by-hand?" })).toBeNull());
+    expect(posts).toEqual([]);
   });
 
   it("opens one in place, moving containers on and off it live", async () => {
@@ -206,8 +256,37 @@ describe("a host's networks", () => {
     await waitFor(() => expect(posts.map(({ body }) => body)).toEqual([joined]));
     expect(posts[0]!.url).toBe(apiPath(API_ROUTES.containerNetwork, { hostId: "h1", containerName: "radarr" }));
 
+    // Taking one off waits for a yes. This is radicale's only network, said beside the two answers.
     fireEvent.click(screen.getByRole("button", { name: "Take off" }));
+    const question = asked("Disconnect radicale from npm?");
+    expect(within(question).getByRole("note").textContent).toContain("radicale's only network");
+    expect(question.className).toContain("ask-band-warning");
+    expect(posts).toHaveLength(1);
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Disconnect radicale from npm?" })).toBeNull();
+    expect(posts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Take off" }));
+    fireEvent.click(within(asked("Disconnect radicale from npm?")).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(posts.at(-1)?.body).toEqual({ name: "npm", joined: false }));
+    expect(posts.at(-1)?.url).toBe(apiPath(API_ROUTES.containerNetwork, { hostId: "h1", containerName: "radicale" }));
+  });
+
+  it("says which networks a container stays on when it is taken off one of several", async () => {
+    view = {
+      networks: [
+        network({ name: "npm", project: null, members: [running("radicale")] }),
+        network({ name: "media", project: null, members: [running("radicale")] }),
+      ],
+      lastJob: null,
+    };
+    show();
+    await screen.findByRole("region", { name: /Networks/ });
+    fireEvent.click(within(row("npm")).getByRole("button", { name: "Open npm" }));
+    fireEvent.click(screen.getByRole("button", { name: "Take off" }));
+    const question = asked("Disconnect radicale from npm?");
+    expect(within(question).getByText("stays on: media")).toBeTruthy();
+    expect(within(question).queryByRole("note")).toBeNull();
   });
 
   it("changes nothing for one who may not, or on a host that only watches", async () => {
@@ -291,6 +370,7 @@ describe("a host's networks", () => {
     show();
     await screen.findByRole("region", { name: /Networks/ });
     fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
+    fireEvent.click(within(asked("Remove network by-hand?")).getByRole("button", { name: "Remove network" }));
     expect(await screen.findByText(/Could not remove npm/)).toBeTruthy();
   });
 });

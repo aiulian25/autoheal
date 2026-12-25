@@ -24,6 +24,7 @@ import { timeOfDay } from "../format.js";
 import { useLiveUpdates } from "../live.js";
 import { bringToMiddle } from "../scroll-row.js";
 import { forgetPrivateData } from "../session.js";
+import { announceSignOut, useSignOutElsewhere } from "../session-channel.js";
 import { ErrorNotice, Loading } from "./common.js";
 
 interface Section {
@@ -196,6 +197,7 @@ export function Layout({ session }: { session: SessionView }) {
     },
     [queryClient],
   );
+  useSignOutElsewhere();
   const signOut = useMutation({
     mutationFn: async () => {
       try {
@@ -214,6 +216,7 @@ export function Layout({ session }: { session: SessionView }) {
       await queryClient.cancelQueries();
       rememberCsrfToken(null);
       queryClient.setQueryData(SESSION_QUERY_KEY, null);
+      announceSignOut();
       void navigate(PATHS.login);
     },
   });

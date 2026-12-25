@@ -942,6 +942,7 @@ export function createControlPlaneServices(
   hostsService.onRename((hostId, before, after) => services.jarvis.rememberOldName(hostId, before, after));
   homeAssistant.onState((state) => services.jarvis.read(state.entity_id, state.state));
   jobsService.onFinished((job, succeeded) => services.jarvis.jobFinished(job, succeeded));
+  jobsService.onFinished((job) => services.containerBackups.recordEnd(job));
   // A person who stops a container has answered what waited for them about it.
   jobsService.onFinished((job, succeeded) => {
     const stoppedByPerson = succeeded && job.action === JOB_ACTION.stop && job.requestedByUserId !== null;

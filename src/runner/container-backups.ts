@@ -8,6 +8,9 @@ import {
   HOST_HELPER,
   CHECKPOINT,
   JOB_ACTION,
+  JOB_OUTPUT_CHARACTERS,
+  MILLISECONDS_PER_MINUTE,
+  MILLISECONDS_PER_SECOND,
   COMPOSE_DEPENDS_ON_LABEL,
   COMPOSE_SERVICE_LABEL,
   STOP_GRACE_SECONDS,
@@ -19,6 +22,7 @@ import {
   BACKUP_ASK,
   BACKUP_LEFT_OUT,
   BACKUP_METHOD,
+  BACKUP_STEP,
   BACKUP_TEXT,
   BACKUP_WHY,
   CONTAINER_BACKUP,
@@ -134,6 +138,8 @@ export interface ContainerBackupsDependencies {
   // restore sends the manifest of the backup it puts back, sealed with that key, as the dashboard opens no other.
   openKey: (jobId: string, sealedKey: string, manifest?: BackupManifest) => Promise<string>;
   reportProgress: (jobId: string, progress: UpdateProgress) => Promise<unknown>;
+  // The steps a job has taken so far, for the dashboard to show as it works.
+  reportOutput: (jobId: string, output: string) => Promise<unknown>;
   clock?: () => number;
   sleep?: (milliseconds: number) => Promise<unknown>;
 }
@@ -212,6 +218,92 @@ const stillMounted = ({ type, source, target }: BackupMember["mounts"][number], 
   !isHostFolder(source) &&
   dataMountsOf(details).some((live) => live.type === type && live.source === source && live.target === target);
 
+// Where a container keeps its data now, as a helper may be given it: never a host folder such as /etc.
+const currentMounts = (one: Container) => dataMountsOf(one.details).filter(({ source }) => !isHostFolder(source));
+
+interface RestoreMember {
+  member: BackupMember;
+  current: Container;
+}
+
+/**
+ * What a restore of these writes, and what it stops while it does: them, whatever else writes where they keep their
+ * data, and, for a database fed its dump, the rest of its Compose project. That database is empty until its dump is
+ * in, and what uses it would find it so and keep what it saw.
+ */
+function restoreWork(all: readonly Container[], members: readonly RestoreMember[]) {
+  const fed = members.filter(({ member }) => member.dump !== null);
+  const mounts: DataMount[] = uniqueBySource([
+    ...members
+      .flatMap(({ member }) => member.mounts)
+      .map(({ type, source, target }) => ({ type: type as DataMount["type"], source, target })),
+    ...fed.flatMap(({ current }) => currentMounts(current)),
+  ]);
+  const fedProjects = new Set(fed.flatMap(({ current }) => projectOf(current) ?? []));
+  const stopping = all.filter(
+    (container) =>
+      members.some(({ member }) => member.name === container.name) ||
+      dataMountsOf(container.details).some(({ source }) => mounts.some((mount) => overlaps(mount.source, source))) ||
+      fedProjects.has(projectOf(container) ?? ""),
+  );
+  return { mounts, stopping };
+}
+
+// What a restore of a backup puts back: all of it, or one container restored from its stack's backup, alone.
+const wantedOf = (manifest: BackupManifest, target: BackupTarget) =>
+  manifest.members.filter(({ name }) => target.container === null || name === target.container);
+
+// What restoring a backup would stop now, of what runs, by name. Null where one of it is gone: that restore is refused.
+function restoreStopsOf(all: readonly Container[], manifest: BackupManifest, target: BackupTarget) {
+  const members: RestoreMember[] = [];
+  for (const member of wantedOf(manifest, target)) {
+    const current = all.find(({ name }) => name === member.name);
+    if (current === undefined) return null;
+    members.push({ member, current });
+  }
+  return runningNames(restoreWork(all, members).stopping);
+}
+
+const SECONDS_DIGITS = 2;
+const elapsedText = (milliseconds: number) => {
+  const minutes = Math.floor(milliseconds / MILLISECONDS_PER_MINUTE);
+  const seconds = Math.floor((milliseconds % MILLISECONDS_PER_MINUTE) / MILLISECONDS_PER_SECOND);
+  return `+${minutes}:${String(seconds).padStart(SECONDS_DIGITS, "0")}`;
+};
+
+/** What a job did, each step after the time since it began: told to the dashboard as it grows, and kept as its output. */
+function stepLog(clock: () => number, tell: (text: string) => void) {
+  const began = clock();
+  const lines: string[] = [];
+  const joined = () => lines.join("\n").slice(-JOB_OUTPUT_CHARACTERS);
+  return {
+    add(step: string) {
+      lines.push(`${elapsedText(clock() - began)}  ${step}`);
+      tell(joined());
+    },
+    text: () => (lines.length === 0 ? undefined : joined()),
+  };
+}
+type StepLog = ReturnType<typeof stepLog>;
+
+const runningNames = (containers: readonly Container[]) =>
+  containers.filter(({ details }) => details.State.Running === true).map(({ name }) => name);
+const sizeOfFiles = (files: BackupManifest["files"]) => sizeText(files.reduce((sum, { bytes }) => sum + bytes, 0));
+const sizeOfFile = (manifest: BackupManifest, file: string) =>
+  sizeText(manifest.files.find((each) => each.file === file)?.bytes ?? 0);
+
+// What a settle started again, and what it could not; `taken` were left for something else to start.
+function noteStarted(
+  steps: StepLog,
+  stopped: Stopped,
+  failed: readonly string[],
+  taken: ReadonlySet<string> = new Set(),
+) {
+  const started = stopped.map(({ name }) => name).filter((name) => !taken.has(name) && !failed.includes(name));
+  if (started.length > 0) steps.add(BACKUP_STEP.started(started.join(", ")));
+  if (failed.length > 0) steps.add(BACKUP_STEP.notStarted(failed.join(", ")));
+}
+
 const backupId = (at: number) => new Date(at).toISOString().replace(/[-:]|\.\d{3}/g, "");
 // Where a host finds a target's backups: its own folder, then the one every host shared before. It only ever writes to,
 // and lets go of backups in, the first.
@@ -227,6 +319,8 @@ export interface BackupJobResult {
   succeeded: boolean;
   outcome: string;
   recoveryBackupId?: string;
+  // Each step it took, after the time since it began; absent when it stopped before taking any.
+  output?: string;
 }
 
 /**
@@ -427,18 +521,22 @@ export class ContainerBackups {
   /**
    * All a job on these members could touch: them, and every container that can write where they keep their data, in
    * or above or below it, running or not, as a stopped one can be started. Worked out before anything is known of what
-   * will be left out, so it holds at least what the job then stops.
+   * will be left out, so it holds at least what the job then stops. A restore of a database may feed it its dump, and
+   * then holds the rest of its Compose project too (see restoreWork).
    */
-  private scopeOf(all: readonly Container[], target: BackupTarget): Container[] {
+  private scopeOf(all: readonly Container[], target: BackupTarget, restoring: boolean): Container[] {
     const members = this.membersIn(all, target);
     const sources = members
       .flatMap(({ details }) => dataMountsOf(details))
       .map(({ source }) => source)
       .filter((source) => source !== "" && !isHostFolder(source));
+    const databases = restoring ? members.filter(({ details }) => recipeOf(details) !== null) : [];
+    const databaseProjects = new Set(databases.flatMap((database) => projectOf(database) ?? []));
     return all.filter(
       (container) =>
         members.includes(container) ||
-        dataMountsOf(container.details).some(({ source }) => sources.some((held) => overlaps(held, source))),
+        dataMountsOf(container.details).some(({ source }) => sources.some((held) => overlaps(held, source))) ||
+        databaseProjects.has(projectOf(container) ?? ""),
     );
   }
 
@@ -551,6 +649,7 @@ export class ContainerBackups {
         hasSettings: manifest.hasSettings,
         leftOut: manifest.leftOut,
         unsealed: manifest.format !== CONTAINER_BACKUP.format,
+        stops: restoreStopsOf(all, manifest, request.target),
       }))
       .toSorted((one, other) => other.createdAt - one.createdAt);
     return { refusal: null, backups, unreadable, unreadableCount };
@@ -819,7 +918,7 @@ export class ContainerBackups {
 
   // --- the two jobs -------------------------------------------------------------------------------
 
-  private async backUp(jobId: string, details: BackupJobDetails, all: readonly Container[]) {
+  private async backUp(jobId: string, details: BackupJobDetails, all: readonly Container[], steps: StepLog) {
     const plan = await this.plan(all, details.target, details.directory, details.include);
     const needed = plan.mounts.reduce((sum, { bytes, leftOut }) => sum + (leftOut === null ? (bytes ?? 0) : 0), 0);
     if (plan.freeBytes !== null && needed > plan.freeBytes) {
@@ -838,13 +937,18 @@ export class ContainerBackups {
         await this.stopAll(plan.stops, false, async (one) => {
           record = await this.journal({ ...record, stopped: [...record.stopped, one] });
         });
+        const stoppedNow = runningNames(plan.stops);
+        if (stoppedNow.length > 0) steps.add(BACKUP_STEP.stopped(stoppedNow.join(", ")));
         this.progress(jobId, UPDATE_PHASE.copying);
         manifest = await this.write(jobId, helper, folder, plan, details.key, BACKUP_WHY.asked, id);
+        steps.add(BACKUP_STEP.saved(sizeOfFiles(manifest.files)));
       } catch (error) {
+        const reason = describeError(error);
+        steps.add(BACKUP_STEP.stoppedThere(reason));
         const failed = await this.settle(record);
+        noteStarted(steps, record.stopped, failed);
         this.release(plan.stops.map(({ name }) => name));
         await this.ask(helper, COPY_COMMAND.discard, { folder }).catch(() => undefined);
-        const reason = describeError(error);
         return {
           succeeded: false,
           outcome:
@@ -854,6 +958,7 @@ export class ContainerBackups {
         };
       }
       const failed = await this.settle(record);
+      noteStarted(steps, record.stopped, failed);
       this.release(plan.stops.map(({ name }) => name));
       const { copyError } = await this.seal(
         jobId,
@@ -866,7 +971,8 @@ export class ContainerBackups {
         await this.ask(helper, COPY_COMMAND.discard, { folder }).catch(() => undefined);
         throw error;
       });
-      const size = sizeText(manifest.files.reduce((sum, { bytes }) => sum + bytes, 0));
+      steps.add(BACKUP_STEP.copyChecked);
+      const size = sizeOfFiles(manifest.files);
       const notes = [
         BACKUP_TEXT.backedUp(size),
         ...(failed.length === 0 ? [] : [BACKUP_TEXT.notStarted(failed.join(", "))]),
@@ -1016,6 +1122,7 @@ export class ContainerBackups {
     details: BackupJobDetails,
     all: readonly Container[],
     held: ReadonlySet<string>,
+    steps: StepLog,
   ) {
     const { dependencies } = this;
     const restoreId = details.restoreId!;
@@ -1039,10 +1146,7 @@ export class ContainerBackups {
       manifest.id === restoreId &&
       foldersOf(manifest.target, hostId).some((parent) => folder === `${parent}/${restoreId}`);
     if (!manifestSealMatches(manifest, identity) || !isThisBackup) throw new Refused(BACKUP_TEXT.sealBroken);
-    // A member restored from its stack's backup comes back alone.
-    const wanted = manifest.members.filter(
-      ({ name }) => details.target.container === null || name === details.target.container,
-    );
+    const wanted = wantedOf(manifest, details.target);
     const members = wanted.map((member) => {
       const current = all.find(({ name }) => name === member.name);
       if (current === undefined) throw new Refused(BACKUP_TEXT.notThere(member.name));
@@ -1069,22 +1173,10 @@ export class ContainerBackups {
         this.ask<CheckedFiles>(helper, COPY_COMMAND.verify, { folder, identity, files }),
       ),
     );
+    steps.add(BACKUP_STEP.checked(files.length, sizeOfFiles(files)));
 
-    // What it put back, and whatever else writes there, all stop.
-    const backupMounts = wanted.flatMap(({ mounts }) => mounts);
-    const currentMounts = (one: Container) => dataMountsOf(one.details).filter(({ source }) => !isHostFolder(source));
-    const dumpMounts = uniqueBySource(
-      members.filter(({ member }) => member.dump !== null).flatMap(({ current }) => currentMounts(current)),
-    );
-    const mounts: DataMount[] = uniqueBySource([
-      ...backupMounts.map(({ type, source, target }) => ({ type: type as DataMount["type"], source, target })),
-      ...dumpMounts,
-    ]);
-    const stopping = all.filter(
-      ({ name, details: container }) =>
-        members.some(({ member }) => member.name === name) ||
-        dataMountsOf(container).some(({ source }) => mounts.some((mount) => overlaps(mount.source, source))),
-    );
+    // What it puts back, whatever else writes there, and what would find a database empty, all stop.
+    const { mounts, stopping } = restoreWork(all, members);
     const refused = this.refusalFor(stopping);
     if (refused !== null) throw new Refused(refused);
     const outside = stopping.find(({ name }) => !held.has(name));
@@ -1119,6 +1211,8 @@ export class ContainerBackups {
         await this.stopAll(stopping, true, async (one) => {
           record = await this.journal({ ...record, stopped: [...record.stopped, one] });
         });
+        const stoppedNow = runningNames(stopping);
+        if (stoppedNow.length > 0) steps.add(BACKUP_STEP.stopped(stoppedNow.join(", ")));
         // The safety copy is of everything about to change, as files: its server is stopped, so that is exact.
         const takeSafetyCopy = async () => {
           const copy = await this.write(
@@ -1153,7 +1247,10 @@ export class ContainerBackups {
         };
         // A copy of half-written data could only ever put half-written data back. The first attempt's copy stands.
         const safety = halfWritten ? null : await takeSafetyCopy();
-        if (safety !== null) recovery = { recoveryBackupId: safety.manifest.id };
+        if (safety !== null) {
+          recovery = { recoveryBackupId: safety.manifest.id };
+          steps.add(BACKUP_STEP.safetyCopy(sizeOfFiles(safety.manifest.files)));
+        }
 
         record = await this.journal({ ...record, phase: "writing" });
         written = true;
@@ -1169,10 +1266,12 @@ export class ContainerBackups {
               identity,
               singleFile: mount.singleFile,
             });
+            steps.add(BACKUP_STEP.putBack(mount.source, sizeOfFile(manifest, mount.file)));
           }
         }
         const restoring = new Set(members.map(({ current }) => current.name));
         const settings = await this.restoreSettings(helper, folder, identity, manifest, checksums, all, restoring);
+        if (settings.filesBack.length > 0) steps.add(BACKUP_STEP.filesBack(settings.filesBack.join(", ")));
         // Databases first, in what depends on them's place: their dumps go in before anything needs them.
         for (const { member, current } of members) {
           if (member.dump === null) continue;
@@ -1184,14 +1283,19 @@ export class ContainerBackups {
           try {
             const dump = { folder, identity, ...checksums(member.dump.file) };
             await this.feedDump(helper, member, recipe, dump, indexes);
+            const databases = member.dump.databases.join(", ");
+            steps.add(BACKUP_STEP.dumpLoaded(member.name, sizeOfFile(manifest, member.dump.file), databases));
           } catch (error) {
             // Nothing whole to go back to: the outer catch leaves it stopped.
             if (safety === null) throw error;
+            const reason = describeError(error);
+            steps.add(BACKUP_STEP.dumpNotLoaded(member.name, reason));
             // If this fails too, the outer catch leaves them stopped: nothing is known to be whole.
             await this.putBackSafety(helper, stopping, safety, safetyFolder, details.key, jobId, mounts);
+            steps.add(BACKUP_STEP.safetyBack);
             record = await this.journal({ ...record, phase: "stopped" });
             const failed = await startRest();
-            const reason = describeError(error);
+            noteStarted(steps, record.stopped, failed);
             return {
               succeeded: false,
               outcome: failed.length === 0 ? reason : `${reason} ${BACKUP_TEXT.restoredNotUp(failed.join(", "))}`,
@@ -1222,15 +1326,27 @@ export class ContainerBackups {
         const refusals: string[] = [...settings.refusals];
         for (const project of settings.filesBack) {
           const up = await dependencies.stacks?.run(JOB_ACTION.stackUp, { project, removeData: false });
-          if (up?.succeeded !== true) refusals.push(BACKUP_TEXT.stackNotUp(project, up?.outcome ?? ""));
+          const broughtUp = up?.succeeded === true;
+          const upNote = broughtUp
+            ? BACKUP_STEP.broughtUp(project)
+            : BACKUP_TEXT.stackNotUp(project, up?.outcome ?? "");
+          steps.add(upNote);
+          if (!broughtUp) refusals.push(upNote);
         }
         // Nothing is written off as done until what came back has been looked at.
-        const failed = await startRest(new Set([...byCompose, ...heldBack]), false);
+        const leftToCompose = new Set([...byCompose, ...heldBack]);
+        const failed = await startRest(leftToCompose, false);
+        noteStarted(steps, record.stopped, failed, leftToCompose);
         const down: string[] = [...failed];
         for (const { member } of members) {
           if (heldBack.has(member.name)) continue;
           if (!(await this.waitUp(member.name)) && !down.includes(member.name)) down.push(member.name);
         }
+        const looked = members.map(({ member }) => member.name).filter((name) => !heldBack.has(name));
+        const membersUp = looked.filter((name) => !down.includes(name));
+        const membersDown = looked.filter((name) => down.includes(name));
+        if (membersUp.length > 0) steps.add(BACKUP_STEP.up(membersUp.join(", ")));
+        if (membersDown.length > 0) steps.add(BACKUP_STEP.notUp(membersDown.join(", ")));
         const complete = down.length === 0 && refusals.length === 0;
         if (complete) {
           await this.closeJournal(record);
@@ -1252,9 +1368,11 @@ export class ContainerBackups {
         return { succeeded: complete, outcome: notes.join(" "), ...recovery };
       } catch (error) {
         const reason = describeError(error);
+        steps.add(BACKUP_STEP.stoppedThere(reason));
         if (!written) {
           await this.ask(helper, COPY_COMMAND.discard, { folder: safetyFolder }).catch(() => undefined);
           const failed = await startRest();
+          noteStarted(steps, record.stopped, failed);
           const notes = [
             BACKUP_TEXT.restoreRefused(reason),
             ...(failed.length === 0 ? [] : [BACKUP_TEXT.notStarted(failed.join(", "))]),
@@ -1325,24 +1443,31 @@ export class ContainerBackups {
     if (this.dependencies.settings.dryRun) return { succeeded: false, outcome: BACKUP_TEXT.dryRun };
     if (this.busy) return { succeeded: false, outcome: BACKUP_TEXT.otherRun };
     this.busy = true;
+    const steps = stepLog(
+      this.clock,
+      (text) => void this.dependencies.reportOutput(jobId, text).catch(() => undefined),
+    );
     try {
-      return await this.dependencies.guard.operations.containers(
+      const result = await this.dependencies.guard.operations.containers(
         async () => {
           const all = await this.containers();
-          const scope = this.scopeOf(all, details.target);
+          const scope = this.scopeOf(all, details.target, action === JOB_ACTION.restoreContainer);
           const resources = scope.flatMap(({ name, details: one }) => containerResources(name, one));
           return { all, held: new Set(scope.map(({ name }) => name)), resources: [...new Set(resources)] };
         },
         // What was seen with the lease held is the plan: the whole job runs from it, not from a later look.
         ({ all, held }) =>
           action === JOB_ACTION.restoreContainer
-            ? this.restore(jobId, details, all, held)
-            : this.backUp(jobId, details, all),
+            ? this.restore(jobId, details, all, held, steps)
+            : this.backUp(jobId, details, all, steps),
       );
+      return { ...result, output: steps.text() };
     } catch (error) {
-      if (error instanceof Refused || error instanceof HelperImageMissing)
-        return { succeeded: false, outcome: error.message };
-      return { succeeded: false, outcome: BACKUP_TEXT.restoreRefused(describeError(error)) };
+      const knownRefusal = error instanceof Refused || error instanceof HelperImageMissing;
+      const outcome = knownRefusal ? error.message : BACKUP_TEXT.restoreRefused(describeError(error));
+      // Where it got some way, its steps end with why it went no further.
+      if (steps.text() !== undefined) steps.add(BACKUP_STEP.stoppedThere(describeError(error)));
+      return { succeeded: false, outcome, output: steps.text() };
     } finally {
       this.busy = false;
     }

@@ -13,6 +13,7 @@ import {
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
+import { BAND_TONE, ConfirmBand } from "../components/confirm-band.js";
 import { Icon } from "../components/icons.js";
 import { POWER_TEXT } from "../constants.js";
 import { duration, stopwatch, timeOfDay } from "../format.js";
@@ -184,13 +185,12 @@ export function PowerButtons({ host }: { host: HostView }) {
   if (!canPower(host)) return null;
   const busy = powerUnderWay(host.power) || ask.isPending;
   const dashboardHere = host.kind === HOST_KIND.local || local.data?.hostId === host.id;
-  const confirmText = (action: PowerAction) => {
-    const asked =
-      action === JOB_ACTION.reboot
-        ? POWER_TEXT.confirm.reboot(host.label, host.containerCount)
-        : POWER_TEXT.confirm.shutdown(host.label);
-    return dashboardHere ? `${asked} ${POWER_TEXT.confirm.dashboardToo}` : asked;
-  };
+  const rebooting = asking === JOB_ACTION.reboot;
+  // What it means for what runs there, and for the dashboard itself where it runs on that machine.
+  const means = [
+    rebooting ? POWER_TEXT.confirm.rebootMeans(host.containerCount) : POWER_TEXT.confirm.shutdownMeans,
+    ...(dashboardHere ? [POWER_TEXT.confirm.dashboardToo] : []),
+  ].join(" ");
   return (
     <div className="power-actions">
       {asking === null && (
@@ -206,21 +206,20 @@ export function PowerButtons({ host }: { host: HostView }) {
         </>
       )}
       {asking !== null && (
-        <div className="power-confirm" role="group" aria-label={POWER_TEXT.confirm.go[asking]}>
-          <p>{confirmText(asking)}</p>
-          <div className="power-confirm-buttons">
-            <button
-              type="button"
-              className={asking === JOB_ACTION.shutdown ? "primary danger" : "primary"}
-              disabled={ask.isPending}
-              onClick={() => ask.mutate(asking)}
-            >
-              {POWER_TEXT.confirm.go[asking]}
-            </button>
-            <button type="button" className="quiet" onClick={() => setAsking(null)}>
-              {POWER_TEXT.cancel}
-            </button>
-          </div>
+        <div className="power-confirm">
+          <ConfirmBand
+            key={asking}
+            title={
+              rebooting ? POWER_TEXT.confirm.rebootTitle(host.label) : POWER_TEXT.confirm.shutdownTitle(host.label)
+            }
+            tone={rebooting ? BAND_TONE.warning : BAND_TONE.danger}
+            icon={rebooting ? "rotateCw" : "power"}
+            warning={means}
+            confirmLabel={POWER_TEXT.confirm.go[asking]}
+            busy={ask.isPending}
+            onCancel={() => setAsking(null)}
+            onConfirm={() => ask.mutate(asking)}
+          />
         </div>
       )}
       <ErrorNotice error={ask.error} />

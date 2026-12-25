@@ -84,6 +84,52 @@ export const CONTAINERS_TEXT = {
       readOnly: "read only",
       readWrite: "read and write",
     },
+    // Under the mounts: what the copy made before a version change covers, and each directory a person may leave out.
+    coverage: {
+      title: "What is copied aside before a version change",
+      explanation:
+        "Before Autoheal moves this container to another version it copies its data aside, to put back if the new one does not hold. Everything it can write is covered unless you say otherwise here, one mount at a time.",
+      mounted: (target: string, source: string) => `${target} ← ${source}`,
+      own: "Copied: its own data.",
+      shared: (count: number, names: readonly string[]) =>
+        `Also holds the data of ${count === 1 ? "another container" : `${count} other containers`} (${names.join(", ")}${count > names.length ? ", and more" : ""}). A copy put back would overwrite theirs, so a version change waits until you have reviewed this.`,
+      review: "Review",
+      leftOut: (who: string) => `Left out of copies and never put back: reviewed by ${who}`,
+      ownStillCopied: (targets: readonly string[]) => `Its own data inside it is still copied: ${targets.join(", ")}.`,
+      reviewedNotYet: "Reviewed: left out of copies once its host's runner has heard of it, within a minute.",
+      reviewedButOwn: "Reviewed once, but no other app's data lies in it now: it is copied all the same.",
+      coverAgain: "Cover it again",
+      coverAgainFor: (target: string) => `Cover ${target} again`,
+      // The sockets and named pipes among an app's own files: a second, narrower review.
+      runtime: {
+        copied: "A socket or named pipe among its files stops a copy.",
+        review: "Leave them out",
+        reviewFor: (target: string) => `Leave the sockets and named pipes in ${target} out of copies`,
+        leftOut: (who: string) => `Its sockets and named pipes are left out of copies: reviewed by ${who}`,
+        reviewedNotYet:
+          "Reviewed: its sockets and named pipes are left out once its host's runner has heard, within a minute.",
+        copyAgain: "Stop leaving them out",
+        copyAgainFor: (target: string) => `Stop leaving the sockets and named pipes in ${target} out of copies`,
+        ask: {
+          title: (target: string) => `Leave the sockets and named pipes in ${target} out of copies?`,
+          noLonger: "no longer copied, and not put back: the sockets and named pipes among its files",
+          stillCopied: "still copied: every file, folder and link in it",
+          means:
+            "An app makes these anew as it starts, so nothing of its data is lost. A device among its files is never left out, and still stops a copy.",
+          button: "Leave them out of copies",
+        },
+      },
+      ask: {
+        title: (target: string) => `Leave ${target} out of copies?`,
+        noLonger: (source: string) => `no longer copied aside, and never put back: ${source}`,
+        holds: (count: number, names: readonly string[]) =>
+          `holds the data of ${count === 1 ? "another container" : `${count} other containers`}: ${names.join(", ")}${count > names.length ? ", and more" : ""}`,
+        stillCopied: (targets: readonly string[]) => `still copied: its own data at ${targets.join(", ")}`,
+        means:
+          "If a new version changes files in that directory, Autoheal cannot put them back. Only this mount is left out, and only while other apps' data lies in it.",
+        button: "Leave it out of copies",
+      },
+    },
     pair: { name: "Name", value: "Value" },
     show: "show",
     hide: "hide",
@@ -348,8 +394,18 @@ export const CONTAINERS_TEXT = {
     remove: (name: string) => `Remove ${name}`,
     askFolderName: "Name of the new folder",
     askNewName: (name: string) => `New name for ${name}`,
-    confirmRemove: (path: string) => `Remove ${path}? A folder goes with everything in it.`,
-    confirmReplace: (name: string) => `Replace ${name} with the uploaded file?`,
+    // Asked in a band above the list: what goes, and in which container.
+    ask: {
+      remove: (name: string) => `Remove ${name}?`,
+      goes: (path: string) => `goes: ${path}`,
+      inContainer: (container: string) => `in ${container}`,
+      folderMeans: "A folder goes with everything in it.",
+      removeFile: "Remove file",
+      removeFolder: "Remove folder",
+      replace: (name: string) => `Replace ${name}?`,
+      replaceGoes: (path: string) => `goes: what ${path} holds now`,
+      replaceButton: "Replace file",
+    },
     badName: "A name can't be empty, . or .., nor hold a /.",
     tooBig: `Bigger than ${FILE_CONTENT_LIMIT_BYTES / BYTES_PER_MEBIBYTE} MB: copy it with docker cp instead.`,
     save: "Save",
@@ -460,11 +516,60 @@ export const CONTAINERS_TEXT = {
     } satisfies Record<JobAction, string>,
     recovery: (name: string) =>
       `Data recovery is incomplete. Use Roll back on ${name} to resume it. Other changes are blocked.`,
-    confirmRollBack: (container: string) =>
-      `Put back the container ${container} ran before its update? Downgrading a container with writable data requires a complete matching checkpoint. Restoring it loses data changed since the checkpoint.`,
-    // Asked once, where this browser is set to ask first; the containers come already said as a list.
-    confirmStop: (containers: string) => `Stop ${containers}?`,
-    confirmRemove: (containers: string) => `Remove ${containers}? Volumes are kept.`,
+    // The same questions on a host's list, in a band under the row or the bar they were asked from.
+    askBand: {
+      remove: {
+        titleOne: (name: string) => `Remove ${name}?`,
+        titleMany: (count: number) => `Remove ${count} containers?`,
+        buttonOne: (name: string) => `Remove ${name}`,
+        buttonMany: (count: number) => `Remove ${count}`,
+      },
+      stop: {
+        titleOne: (name: string) => `Stop ${name}?`,
+        titleMany: (count: number) => `Stop ${count} containers?`,
+        buttonOne: (name: string) => `Stop ${name}`,
+        buttonMany: (count: number) => `Stop ${count}`,
+      },
+      restart: {
+        titleOne: (name: string) => `Restart ${name}?`,
+        titleMany: (count: number) => `Restart ${count} containers?`,
+        buttonOne: (name: string) => `Restart ${name}`,
+        buttonMany: (count: number) => `Restart ${count}`,
+      },
+      pause: {
+        titleOne: (name: string) => `Pause ${name}?`,
+        titleMany: (count: number) => `Pause ${count} containers?`,
+        buttonOne: (name: string) => `Pause ${name}`,
+        buttonMany: (count: number) => `Pause ${count}`,
+      },
+      recreate: {
+        titleOne: (name: string) => `Recreate ${name}?`,
+        titleMany: (count: number) => `Recreate ${count} containers?`,
+        buttonOne: (name: string) => `Recreate ${name}`,
+        buttonMany: (count: number) => `Recreate ${count}`,
+      },
+      roll_back: {
+        titleOne: (name: string) => `Roll ${name} back?`,
+        titleMany: (count: number) => `Roll ${count} containers back?`,
+        buttonOne: (name: string) => `Roll ${name} back`,
+        buttonMany: (count: number) => `Roll ${count} back`,
+      },
+      restartMeans: "Each is down for a moment as it restarts.",
+      pauseMeans: "They stop answering until they are resumed.",
+      recreateMeans: "It is removed and made again from its own settings, and is down while that runs.",
+      rollBackGoes: "goes: data changed since the checkpoint",
+      rollBackBack: "back: the container it ran before its update",
+      rollBackMeans: "Downgrading a container with writable data requires a complete matching checkpoint.",
+      resetTitle: (name: string) => `Reset the restarts of ${name}?`,
+      resetMeans: "Autoheal may restart it by itself again within the hour.",
+      resetButton: "Reset restarts",
+      goesContainer: "goes: the container",
+      goesThese: (names: string) => `goes: ${names}`,
+      keptIts: "kept: its volumes",
+      keptTheirs: "kept: their volumes",
+      partOf: (state: string, stack: string) => `${state} · part of ${stack}`,
+      cancel: "Cancel",
+    },
     by: (who: string) => `for ${who}`,
     waiting: "On its way to the host's runner…",
     checkImages: "Check images",

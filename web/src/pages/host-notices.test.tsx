@@ -33,6 +33,25 @@ it("says its containers are shown as they were while its Docker cannot list them
   expect(screen.queryByText(TEXT.hosts.containersStale, { exact: false })).toBeNull();
 });
 
+it("names the disks a host mounted after its runner started, which that runner cannot see, and nothing without any", async () => {
+  const late = { ...host, health: { ...hostHealthWithout, disksNotInView: ["/mnt/late", "/mnt/backup"] } };
+  show(packageView, undefined, late);
+  const notice = await screen.findByText(TEXT.hosts.disksNotInView(["/mnt/late", "/mnt/backup"]), {
+    selector: "p.notice",
+  });
+  expect(notice.textContent).toContain("/mnt/late and /mnt/backup");
+  expect(notice.textContent).toContain(",rslave");
+  cleanup();
+
+  // An older runner says nothing of it; a newer one that sees every disk names none.
+  for (const health of [hostHealthWithout, { ...hostHealthWithout, disksNotInView: [] }]) {
+    show(packageView, undefined, { ...host, health });
+    await screen.findByRole("heading", { level: 1, name: host.label });
+    expect(screen.queryByText(/Mounted after its runner started/)).toBeNull();
+    cleanup();
+  }
+});
+
 it("says since when a host that had Docker has been without it, and that nothing there is healed meanwhile", async () => {
   show(packageView, undefined, { ...host, docker: false, dockerLostAt: Date.now() - 5 * 60 * 1000 });
   const banner = await screen.findByText(TEXT.hosts.dockerLost, { exact: false, selector: ".banner.danger p" });

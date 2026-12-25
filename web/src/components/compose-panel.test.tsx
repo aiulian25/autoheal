@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type ContainerView, type JobView, type SessionView } from "../../../src/shared/api.js";
 import type { StackAnswer, StackCheck, StackDriftView } from "../../../src/shared/stacks.js";
@@ -92,6 +92,10 @@ const editor = () => screen.findByRole("textbox", { name: "docker-compose.yml" }
 const edit = async (next: string) => fireEvent.change(await editor(), { target: { value: next } });
 const NEW_TAG = COMPOSE.replace("wiki:2", "wiki:3");
 const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+// The band a button opened, by its question.
+const asked = (question: string) => screen.getByRole("group", { name: question });
+const sayYes = (question: string, yes: string) =>
+  fireEvent.click(within(asked(question)).getByRole("button", { name: yes }));
 
 describe("a stack's Compose file", () => {
   it("shows the real files, with passwords hidden until asked", async () => {
@@ -138,21 +142,53 @@ describe("a stack's Compose file", () => {
     expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
     await edit(NEW_TAG);
 
+    // Losing edits waits for a yes, which names the file; a no keeps them.
     fireEvent.click(button("Discard"));
+    const question = asked("Discard your edits?");
+    expect(within(question).getByText("goes: your edits to docker-compose.yml")).toBeTruthy();
+    expect(within(question).getByText("kept: the files on the host, as they are")).toBeTruthy();
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(((await editor()) as HTMLTextAreaElement).value).toBe(NEW_TAG);
 
+    fireEvent.click(button("Discard"));
+    fireEvent.click(within(asked("Discard your edits?")).getByRole("button", { name: "Discard edits" }));
     expect(((await editor()) as HTMLTextAreaElement).value).toBe(COMPOSE);
     expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
   });
 
-  it("saves and recreates with one click", async () => {
-    show();
+  it("saves and recreates once it is said yes to", async () => {
+    check = { ...CALM, recreate: ["Wiki"], unchanged: ["Wiki-DB"] };
+    show(<ComposePanel hostId="h1" project="wiki" readOnly={false} hostLabel="Alder" />);
     await edit(NEW_TAG);
     await waitFor(() => expect(button("Save and recreate").disabled).toBe(false));
     fireEvent.click(button("Save and recreate"));
+    // What it saves and what Compose's own check says it recreates and leaves, before anything is written.
+    const question = asked("Save and recreate wiki?");
+    expect(within(question).getByText("saves docker-compose.yml")).toBeTruthy();
+    expect(await within(question).findByText("recreate Wiki")).toBeTruthy();
+    expect(within(question).getByText("Wiki-DB is left alone")).toBeTruthy();
+    expect(within(question).getByText("on Alder")).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe("Each container it recreates is down while that runs.");
+    expect(asks.some(({ kind }) => kind === "save")).toBe(false);
+    expect(jobs).toEqual([]);
+    fireEvent.click(within(question).getByRole("button", { name: "Save and recreate" }));
 
     await waitFor(() => expect(jobs).toEqual([{ action: "stack_up", stack: { project: "wiki", removeData: false } }]));
     expect(asks.some(({ kind }) => kind === "save")).toBe(true);
     expect(await screen.findByText("wiki is up")).toBeTruthy();
+  });
+
+  it("rebuilds one that builds its images only once it is said yes to", async () => {
+    read = { ...files(), files: { ...files().files!, builds: true } };
+    show();
+    await editor();
+    fireEvent.click(button("Rebuild"));
+    expect(within(asked("Rebuild wiki?")).getByRole("note").textContent).toContain("each is down while that runs");
+    expect(jobs).toEqual([]);
+    sayYes("Rebuild wiki?", "Rebuild");
+    await waitFor(() =>
+      expect(jobs).toEqual([{ action: "stack_rebuild", stack: { project: "wiki", removeData: false } }]),
+    );
   });
 
   it("can recreate from the files as they are, with nothing edited", async () => {
@@ -161,6 +197,12 @@ describe("a stack's Compose file", () => {
     expect(button("Save").disabled).toBe(true);
     await waitFor(() => expect(button("Recreate").disabled).toBe(false));
     fireEvent.click(button("Recreate"));
+    // Compose's own check finds nothing to change: said in place of the interruption.
+    expect(within(asked("Recreate wiki?")).getByRole("note").textContent).toBe(
+      "By Compose's own check this changes no container.",
+    );
+    expect(jobs).toEqual([]);
+    sayYes("Recreate wiki?", "Recreate");
     await waitFor(() => expect(jobs).toHaveLength(1));
     expect(asks.some(({ kind }) => kind === "save")).toBe(false);
   });
@@ -192,9 +234,17 @@ describe("a stack's Compose file", () => {
     await edit(NEW_TAG);
     await waitFor(() => expect(button("Save and recreate").disabled).toBe(false));
     fireEvent.click(button("Save and recreate"));
+    sayYes("Save and recreate wiki?", "Save and recreate");
 
     expect(await screen.findByText(/ECONNREFUSED/)).toBeTruthy();
+    // Replacing the files waits for a yes too, and says no container changes yet.
     fireEvent.click(await screen.findByRole("button", { name: "Put the last file back" }));
+    const putBack = asked("Put the last files of wiki back?");
+    expect(within(putBack).getByRole("note").textContent).toContain(
+      "No container changes until the stack is recreated",
+    );
+    expect(asks.some(({ kind }) => kind === "restore")).toBe(false);
+    fireEvent.click(within(putBack).getByRole("button", { name: "Put the last files back" }));
     expect(await screen.findByText(/The last file is back/)).toBeTruthy();
     expect(asks.some(({ kind }) => kind === "restore")).toBe(true);
   });
@@ -228,9 +278,22 @@ describe("a stack's row", () => {
     }) as unknown as ContainerView;
   const head = (members: ContainerView[]) => <StackHead hostId="h1" stack="wiki" members={members} canRestart />;
 
-  it("stops one that runs and starts one that does not", async () => {
-    show(head([container({})]));
+  it("stops one that runs once it is said yes to, and starts one that does not at once", async () => {
+    show(head([container({}), container({ name: "Wiki-DB", state: "exited" })]));
     fireEvent.click(await screen.findByRole("button", { name: "Stop stack wiki" }));
+    // Under its header: which of its containers stop, which are left, and what stopping means.
+    const question = asked("Stop stack wiki?");
+    expect(within(question).getByText("stops 1: Wiki")).toBeTruthy();
+    expect(within(question).getByText("left alone: Wiki-DB")).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe("They stay down until the stack is started again.");
+    expect(question.className).toContain("ask-band-warning");
+    expect(jobs).toEqual([]);
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Stop stack wiki?" })).toBeNull();
+    expect(jobs).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop stack wiki" }));
+    fireEvent.click(within(asked("Stop stack wiki?")).getByRole("button", { name: "Stop stack" }));
     await waitFor(() =>
       expect(jobs).toEqual([{ action: "stack_stop", stack: { project: "wiki", removeData: false } }]),
     );
@@ -246,6 +309,7 @@ describe("a stack's row", () => {
   it("stops one whose only life is a member Docker keeps starting again", async () => {
     show(head([container({ state: "restarting" }), container({ name: "Cache", state: "exited" })]));
     fireEvent.click(await screen.findByRole("button", { name: "Stop stack wiki" }));
+    fireEvent.click(within(asked("Stop stack wiki?")).getByRole("button", { name: "Stop stack" }));
     await waitFor(() =>
       expect(jobs).toEqual([{ action: "stack_stop", stack: { project: "wiki", removeData: false } }]),
     );

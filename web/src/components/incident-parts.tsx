@@ -20,11 +20,11 @@ import {
   JOB_ACTION,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { askFirstQuestion } from "../ask-first.js";
+import { waitsForYes } from "../ask-first.js";
 import { JOB_REFRESH_MILLISECONDS, PATHS, REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { incidentSteps } from "../incident-steps.js";
 import { boardQuery } from "../queries.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { ConfirmBand } from "./confirm-band.js";
 import { Badge, ErrorNotice, Loading, PlainText, TimeAgo } from "./common.js";
 import { isWaiting, jobsQuery } from "./container-actions.js";
 
@@ -77,7 +77,7 @@ export function useLeaveIt(
   container: ContainerView | undefined,
 ) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const [asking, setAsking] = useState(false);
   const stop = useMutation({
     mutationFn: () =>
       api<JobView>(
@@ -95,16 +95,28 @@ export function useLeaveIt(
   const job = jobs.data?.find(({ id }) => id === stop.data?.id) ?? stop.data;
   const looping = container?.state === CONTAINER_STATE_RESTARTING;
   const stopIt = () => {
-    const question = askFirstQuestion(JOB_ACTION.stop, [incident.containerName]);
-    if (question === null) stop.mutate();
-    else asking.confirm(question, () => stop.mutate());
+    if (waitsForYes(JOB_ACTION.stop, 1)) setAsking(true);
+    else stop.mutate();
   };
+  const words = TEXT.actions.askBand.stop;
+  const question = asking && (
+    <ConfirmBand
+      title={words.titleOne(incident.containerName)}
+      icon="square"
+      confirmLabel={words.buttonOne(incident.containerName)}
+      onCancel={() => setAsking(false)}
+      onConfirm={() => {
+        setAsking(false);
+        stop.mutate();
+      }}
+    />
+  );
   return {
     looping,
     stopping: stop.isPending || (job !== undefined && isWaiting(job)),
     error: stop.error,
     job,
-    question: asking.question,
+    question,
     run: looping ? stopIt : () => decide.mutate({ choice: APPROVAL_DISMISS }),
   };
 }

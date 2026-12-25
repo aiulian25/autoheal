@@ -37,7 +37,7 @@ import { HostsService } from "./hosts-service.js";
 const FILE_MODE_BITS = 0o777;
 const OPEN_TO_ALL_READERS = 0o644;
 const LOCAL_URL = "https://control-plane:9443";
-const HOST_ROOT_MOUNT = "/:/host/root:ro";
+const HOST_ROOT_MOUNT = "/:/host/root:ro,rslave";
 const AN_HOUR = 60 * 60 * 1000;
 
 describe("joining runners", () => {

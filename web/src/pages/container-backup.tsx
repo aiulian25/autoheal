@@ -13,7 +13,7 @@ import {
   type BackupTarget,
 } from "../../../src/shared/container-backups.js";
 import { api } from "../api-client.js";
-import { ErrorNotice, Loading } from "../components/common.js";
+import { ErrorNotice, Loading, PlainText } from "../components/common.js";
 import { TEXT } from "../constants.js";
 
 const text = TEXT.containerBackup;
@@ -104,6 +104,22 @@ function BackUpFacts({
   );
 }
 
+// What restoring it stops while it works: it alone, or it and others that would otherwise be caught out.
+function restoreStops(stops: readonly string[], name: string) {
+  const others = stops.filter((one) => one !== name);
+  return others.length === 0 ? text.restoreStopsItself : text.restoreStopsThese(stops.join(", "));
+}
+
+// Each step it took so far, after the time since it began, as its host reports them.
+function Steps({ output }: { output: string }) {
+  return (
+    <details className="backup-steps" open>
+      <summary className="small muted">{text.steps}</summary>
+      <PlainText text={output} />
+    </details>
+  );
+}
+
 function BackupRow({ backup, chosen, onChoose }: { backup: BackupEntry; chosen: boolean; onChoose: () => void }) {
   const moved = backup.members.some(({ sameImage }) => !sameImage);
   return (
@@ -140,6 +156,7 @@ function RestoreNotes({ backup, name }: { backup: BackupEntry; name: string }) {
         </p>
       )}
       {backup.leftOut.length > 0 && <p className="small muted">{text.leftOutThen(backup.leftOut.join(", "))}</p>}
+      {backup.stops !== null && backup.stops.length > 0 && <p className="small">{restoreStops(backup.stops, name)}</p>}
       <p className="small muted">{text.whatIsLost(name)}</p>
     </>
   );
@@ -159,6 +176,7 @@ function Progress({ job }: { job: JobView }) {
           <i style={{ width: `${percent}%` }} />
         </span>
       )}
+      {job.output !== null && <Steps output={job.output} />}
       <span className="small muted">{text.canClose}</span>
     </div>
   );
@@ -288,6 +306,7 @@ export function BackupDialog({
             {job.data.outcome}
           </p>
         )}
+        {finished && job.data.output !== null && <Steps output={job.data.output} />}
         {canUndo && <p className="small muted">{text.undoTo(dateOf(undoTo.createdAt))}</p>}
       </div>
       <div className="connect-host-foot">

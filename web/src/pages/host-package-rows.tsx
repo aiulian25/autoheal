@@ -16,6 +16,8 @@ import {
 import type { PackageChange } from "../../../src/shared/protocol.js";
 import { LatestJob } from "../components/container-actions.js";
 import { Badge, FollowedLog, PlainText, TimeAgo } from "../components/common.js";
+import { Icon } from "../components/icons.js";
+import { UpdateFold } from "../components/update-card.js";
 import { TEXT } from "../constants.js";
 import { capitalized } from "../format.js";
 
@@ -70,14 +72,13 @@ function PackageRow({
         />
       )}
       <span className="update-what">
-        <button type="button" className="link mono" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
           {item.name}
         </button>
-        <span className="small faint">{item.summary ?? TEXT.none}</span>
+        <span className="small mono update-versions">{TEXT.updates.versions(item.installed, item.candidate)}</span>
         {open && (
           <span className="package-details small">
-            <span className="new-version">{text.newVersion(item.candidate)}</span>
-            <span className="mono muted">{text.installedVersion(item.installed)}</span>
+            <span className="muted">{item.summary ?? TEXT.none}</span>
             <span className={item.security ? "security-source" : "muted"}>
               {item.source === null ? TEXT.none : capitalized(item.source)}
             </span>
@@ -86,7 +87,10 @@ function PackageRow({
         )}
       </span>
       {item.held && <Badge value={text.held} tone="neutral" />}
-      {item.security && <Badge value={text.security} tone="danger" />}
+      <span className={`update-kind small${item.security ? " security" : ""}`}>
+        {item.security && <Icon name="shieldCheck" />}
+        {item.security ? text.security : text.standard}
+      </span>
     </li>
   );
 }
@@ -121,8 +125,8 @@ export function Removable({
   onRemove: () => void;
 }) {
   return (
-    <details className="fold">
-      <summary className="small">{TEXT.hostPackages.removable(packages.length)}</summary>
+    <UpdateFold icon="trash" title={TEXT.hostPackages.removable(packages.length)}>
+      <p className="small muted">{TEXT.hostPackages.removableWhy}</p>
       <ul className="plain-list small">
         {packages.map(({ name, installed }) => (
           <li key={name} className="mono">
@@ -135,7 +139,7 @@ export function Removable({
           {TEXT.hostPackages.removeUnused(packages.length)}
         </button>
       )}
-    </details>
+    </UpdateFold>
   );
 }
 

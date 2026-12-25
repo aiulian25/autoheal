@@ -1,4 +1,4 @@
-import { useAskInPlace } from "../../components/ask-in-place.js";
+import { useConfirmBand } from "../../components/confirm-band.js";
 import { notificationHealth } from "../../components/notification-health.js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
@@ -160,7 +160,7 @@ function IntegrationForm({
 
 export function HomeAssistantCard({ view }: { view: IntegrationView }) {
   const homeAssistant = useQuery(homeAssistantQuery);
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const { remove } = useIntegration(view.kind);
   const [changing, setChanging] = useState(false);
   const configured = view.source !== null;
@@ -168,7 +168,11 @@ export function HomeAssistantCard({ view }: { view: IntegrationView }) {
   const connected = status?.connected === true;
   const editable = view.source !== INTEGRATION_SOURCES.environment;
   const confirmRemove = () => {
-    asking.confirm(TEXT.services.removeConfirm(TEXT.services.names[view.kind]), () => remove.mutate());
+    asking.ask(
+      TEXT.services.removeConfirm(TEXT.services.names[view.kind]),
+      TEXT.services.removeNamed(TEXT.services.names[view.kind]),
+      () => remove.mutate(),
+    );
   };
   return (
     <SettingsFold
@@ -217,7 +221,7 @@ export function HomeAssistantCard({ view }: { view: IntegrationView }) {
           </button>
         </div>
       )}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={remove.error} />
     </SettingsFold>
   );
@@ -227,7 +231,7 @@ export function HomeAssistantCard({ view }: { view: IntegrationView }) {
 
 export function ChannelRow({ view }: { view: IntegrationView }) {
   const { remove, test } = useIntegration(view.kind);
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const [open, setOpen] = useState(false);
   const name = TEXT.services.names[view.kind];
   const configured = view.source !== null;
@@ -242,7 +246,7 @@ export function ChannelRow({ view }: { view: IntegrationView }) {
     .filter((part) => part !== null)
     .join(TEXT.separator);
   const confirmRemove = () => {
-    asking.confirm(TEXT.services.removeConfirm(name), () => remove.mutate());
+    asking.ask(TEXT.services.removeConfirm(name), TEXT.services.removeNamed(name), () => remove.mutate());
   };
   return (
     <li className="channel">
@@ -297,7 +301,7 @@ export function ChannelRow({ view }: { view: IntegrationView }) {
           onSaved={() => setOpen(false)}
         />
       )}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={remove.error ?? test.error} />
     </li>
   );

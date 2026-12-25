@@ -6,6 +6,7 @@ import {
   IMAGE_CLEANUP,
   IMAGE_CLEANUP_GAP_DAYS,
   IMAGE_CLEANUP_LOOKAHEAD_DAYS,
+  IMAGE_CLEANUP_LOOKBACK_DAYS,
   IMAGE_CLEANUP_WEEKDAY,
   IMAGE_REFERENCE,
   KEPT_IMAGE_DAYS,
@@ -111,6 +112,8 @@ export function policyOf(control: ContainerControlView): UpdatePolicy {
   return POLICY_OF[control.update];
 }
 
+// A window that opened yesterday evening can still be open after midnight.
+const YESTERDAY = -1;
 const weekdayOf = (day: Day) => new Date(Date.UTC(day.year, day.month - 1, day.day)).getUTCDay();
 
 /**
@@ -136,28 +139,71 @@ export function imagesPastKeeping(images: readonly OldImageView[], now: number):
     .map(({ id }) => id);
 }
 
+/** One night's window on a host: when it opens and closes. It belongs to the day it opens on, even past midnight. */
+export interface CleanupWindow {
+  opensAt: number;
+  closesAt: number;
+}
+
+// The host's window that opens on the local day `offset` days from today, and that day.
+function windowOn(offset: number, timeZone: string, window: HostUpdateSettingsView, now: number) {
+  const today = wallClock(now, timeZone);
+  const opening = minuteOfDay(window.windowStart);
+  const date = new Date(Date.UTC(today.year, today.month - 1, today.day + offset));
+  const day = { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+  const hour = Math.floor(opening / MINUTES_PER_HOUR);
+  const opensAt = instantOf({ ...day, hour, minute: opening % MINUTES_PER_HOUR, second: 0 }, timeZone);
+  return { day, opensAt, closesAt: opensAt + windowMilliseconds(window) };
+}
+
 /**
- * When the next clean-up starts: the opening of the host's window on the first day that cleans, or now
- * while that window is open. Null when the schedule is off.
+ * The window the schedule cleans in next: the one open now, or the first still to open, on a day that cleans. The
+ * scheduler and the host's page both ask this, so what the page says is when the clean-up runs. A window that began
+ * last evening and is still open counts by the day it opened. `lastDoneAt` is the last clean-up that finished: one
+ * that failed or expired does not use up its period. Null when the schedule is off.
  */
+export function cleanupWindowAt(
+  cleanup: ImageCleanup,
+  lastDoneAt: number | null,
+  timeZone: string,
+  window: HostUpdateSettingsView,
+  now: number,
+): CleanupWindow | null {
+  for (let offset = YESTERDAY; offset < IMAGE_CLEANUP_LOOKAHEAD_DAYS; offset += 1) {
+    const { day, opensAt, closesAt } = windowOn(offset, timeZone, window, now);
+    if (closesAt > now && cleansOn(cleanup, day, Math.max(opensAt, now), lastDoneAt)) {
+      return { opensAt, closesAt };
+    }
+  }
+  return null;
+}
+
+/** When the next clean-up starts: the opening of that window, or now while it is open. Null when the schedule is off. */
 export function nextCleanupAt(
   cleanup: ImageCleanup,
-  lastCleanupAt: number | null,
+  lastDoneAt: number | null,
   timeZone: string,
   window: HostUpdateSettingsView,
   now: number,
 ): number | null {
-  const today = wallClock(now, timeZone);
-  const opening = minuteOfDay(window.windowStart);
-  const length = windowMilliseconds(window);
-  for (let offset = 0; offset < IMAGE_CLEANUP_LOOKAHEAD_DAYS; offset += 1) {
-    const date = new Date(Date.UTC(today.year, today.month - 1, today.day + offset));
-    const day = { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
-    const hour = Math.floor(opening / MINUTES_PER_HOUR);
-    const opens = instantOf({ ...day, hour, minute: opening % MINUTES_PER_HOUR, second: 0 }, timeZone);
-    const startsAt = Math.max(opens, now);
-    if (opens + length > now && cleansOn(cleanup, day, startsAt, lastCleanupAt)) {
-      return startsAt;
+  const next = cleanupWindowAt(cleanup, lastDoneAt, timeZone, window, now);
+  return next === null ? null : Math.max(next.opensAt, now);
+}
+
+/**
+ * The last window on one of the schedule's days that has closed, whatever ran in it: what to look at for a clean-up
+ * that was missed. Null when the schedule is off, or none closed lately.
+ */
+export function lastClosedCleanupWindow(
+  cleanup: ImageCleanup,
+  timeZone: string,
+  window: HostUpdateSettingsView,
+  now: number,
+): CleanupWindow | null {
+  for (let offset = 0; offset >= -IMAGE_CLEANUP_LOOKBACK_DAYS; offset -= 1) {
+    const { day, opensAt, closesAt } = windowOn(offset, timeZone, window, now);
+    if (closesAt <= now && cleansOn(cleanup, day, opensAt, null)) {
+      return { opensAt, closesAt };
     }
   }
   return null;

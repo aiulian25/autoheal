@@ -15,6 +15,8 @@ import {
 import { api } from "../api-client.js";
 import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { ErrorNotice } from "./common.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE, type BandFact, type BandTone } from "./confirm-band.js";
+import type { IconName } from "./icons.js";
 import { isWaiting } from "./container-actions.js";
 
 const text = TEXT.stacks.compose;
@@ -178,6 +180,19 @@ function CheckLine({ check, checking }: { check: StackCheck | null; checking: bo
   );
 }
 
+const ask = TEXT.stacks.ask;
+const ASKED = { discard: "discard", putBack: "put_back", rebuild: "rebuild", recreate: "recreate" } as const;
+type Asked = (typeof ASKED)[keyof typeof ASKED];
+interface Question {
+  title: string;
+  tone: BandTone;
+  icon: IconName;
+  facts: BandFact[];
+  warning?: string;
+  confirmLabel: string;
+  go: () => void;
+}
+
 /**
  * A Compose app's real files, in place: edit, have the host's own Compose say what that would change, then save, or
  * save and recreate. Saving alone touches no container. A failed recreate shows why, and the last file is one click.
@@ -186,11 +201,14 @@ export function ComposePanel({
   hostId,
   project,
   readOnly,
+  hostLabel,
   onClose,
 }: {
   hostId: string;
   project: string;
   readOnly: boolean;
+  // Named in what it asks, where the caller knows it.
+  hostLabel?: string;
   onClose?: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -205,6 +223,8 @@ export function ComposePanel({
   const [edits, setEdits] = useState<ReadonlyMap<string, string>>(new Map());
   const [check, setCheck] = useState<StackCheck | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // What loses edits, replaces files or interrupts what runs waits for a yes, above the panel's own buttons.
+  const [asking, setAsking] = useState<Asked | null>(null);
   const stackJob = useStackJob(hostId);
   const textOf = (file: StackFile) => edits.get(file.path) ?? file.text ?? "";
   const edited: EditedStackFile[] = (files?.files ?? []).flatMap((file) =>
@@ -261,6 +281,65 @@ export function ComposePanel({
   const job = stackJob.job;
   const failed = job !== null && job.status === JOB_STATUS.failed;
   const hasPrevious = files.files.some((file) => file.hasPrevious);
+  const nameOf = (path: string) => (path.startsWith(`${files.folder}/`) ? path.slice(files.folder.length + 1) : path);
+  const editedNames = edited.map(({ path }) => nameOf(path));
+  const previousNames = files.files.filter((file) => file.hasPrevious).map(({ path }) => nameOf(path));
+  // What Compose's own check says a recreate would do, as the line above the buttons says it.
+  const where: BandFact[] = hostLabel === undefined ? [] : [{ tone: FACT_TONE.now, fact: ask.onHost(hostLabel) }];
+  const recreateFacts: BandFact[] = [
+    ...(changed ? [{ tone: FACT_TONE.kept, fact: ask.saves(editedNames) }] : []),
+    ...(check === null || check.problem !== null
+      ? []
+      : [
+          ...(check.recreate.length > 0 ? [{ tone: FACT_TONE.now, fact: text.willRecreate(check.recreate) }] : []),
+          ...(check.added.length > 0 ? [{ tone: FACT_TONE.now, fact: text.willAdd(check.added) }] : []),
+          ...(check.removed.length > 0 ? [{ tone: FACT_TONE.now, fact: text.willRemove(check.removed) }] : []),
+          ...(check.unchanged.length > 0 ? [{ tone: FACT_TONE.kept, fact: text.leftAlone(check.unchanged) }] : []),
+        ]),
+    ...where,
+  ];
+  const changesNothing = check !== null && check.recreate.length + check.added.length + check.removed.length === 0;
+  const questions: Record<Asked, Question> = {
+    [ASKED.discard]: {
+      title: ask.discard,
+      tone: BAND_TONE.danger,
+      icon: "trash",
+      facts: [
+        { tone: FACT_TONE.goes, fact: ask.discardGoes(editedNames) },
+        { tone: FACT_TONE.kept, fact: ask.discardKept },
+      ],
+      confirmLabel: ask.discardButton,
+      go: () => setEdits(new Map()),
+    },
+    [ASKED.putBack]: {
+      title: ask.putBack(project),
+      tone: BAND_TONE.warning,
+      icon: "history",
+      facts: [{ tone: FACT_TONE.goes, fact: ask.putBackGoes(previousNames) }, ...where],
+      warning: ask.putBackMeans,
+      confirmLabel: ask.putBackButton,
+      go: () => restore.mutate(),
+    },
+    [ASKED.rebuild]: {
+      title: ask.rebuild(project),
+      tone: BAND_TONE.warning,
+      icon: "rotateCw",
+      facts: where,
+      warning: ask.rebuildMeans,
+      confirmLabel: ask.rebuildButton,
+      go: () => stackJob.start.mutate({ action: JOB_ACTION.stackRebuild, project }),
+    },
+    [ASKED.recreate]: {
+      title: changed ? ask.saveAndRecreate(project) : ask.recreate(project),
+      tone: BAND_TONE.warning,
+      icon: "rotateCw",
+      facts: recreateFacts,
+      warning: changesNothing ? ask.nothingChanges : ask.recreateMeans,
+      confirmLabel: changed ? text.saveAndRecreate : text.recreate,
+      go: () => void saveAndRecreate(),
+    },
+  };
+  const question = asking === null ? null : questions[asking];
   return (
     <div className="compose-panel">
       <p className="small">
@@ -317,6 +396,22 @@ export function ComposePanel({
           </div>
         )}
         <ErrorNotice error={asked.error ?? save.error ?? restore.error ?? stackJob.start.error} />
+        {!readOnly && question !== null && (
+          <ConfirmBand
+            key={asking}
+            title={question.title}
+            tone={question.tone}
+            icon={question.icon}
+            facts={question.facts}
+            {...(question.warning === undefined ? {} : { warning: question.warning })}
+            confirmLabel={question.confirmLabel}
+            onCancel={() => setAsking(null)}
+            onConfirm={() => {
+              setAsking(null);
+              question.go();
+            }}
+          />
+        )}
         {!readOnly && (
           <div className="compose-foot">
             {!changed && onClose !== undefined && (
@@ -326,21 +421,21 @@ export function ComposePanel({
             )}
             <span className="compose-grow" />
             {changed && (
-              <button type="button" className="danger" onClick={() => setEdits(new Map())}>
+              <button type="button" className="danger" onClick={() => setAsking(ASKED.discard)}>
                 {text.discard}
               </button>
             )}
             {hasPrevious && (failed || !changed) && (
-              <button type="button" disabled={restore.isPending || stackJob.running} onClick={() => restore.mutate()}>
+              <button
+                type="button"
+                disabled={restore.isPending || stackJob.running}
+                onClick={() => setAsking(ASKED.putBack)}
+              >
                 {text.putBack}
               </button>
             )}
             {files.builds && (
-              <button
-                type="button"
-                disabled={stackJob.running || changed}
-                onClick={() => stackJob.start.mutate({ action: JOB_ACTION.stackRebuild, project })}
-              >
+              <button type="button" disabled={stackJob.running || changed} onClick={() => setAsking(ASKED.rebuild)}>
                 {text.rebuild}
               </button>
             )}
@@ -351,7 +446,7 @@ export function ComposePanel({
               type="button"
               className="primary"
               disabled={!canSave || stackJob.running}
-              onClick={() => void saveAndRecreate()}
+              onClick={() => setAsking(ASKED.recreate)}
             >
               {changed ? text.saveAndRecreate : text.recreate}
             </button>

@@ -325,6 +325,70 @@ it("forgets the last person's data before showing anything to another signed in 
   expect(router.state.location.pathname).toBe(PATHS.home);
 });
 
+// This browser's tabs of the dashboard, as they hear one another: what one says reaches every other, never itself.
+class FakeTabs {
+  static open: FakeTabs[] = [];
+  static said: unknown[] = [];
+  onmessage: ((message: { data: unknown }) => void) | null = null;
+  constructor(readonly name: string) {
+    FakeTabs.open.push(this);
+  }
+  postMessage(data: unknown) {
+    FakeTabs.said.push(data);
+    for (const other of FakeTabs.open) if (other !== this && other.name === this.name) other.onmessage?.({ data });
+  }
+  close() {
+    FakeTabs.open = FakeTabs.open.filter((tab) => tab !== this);
+  }
+}
+const withOtherTabs = () => {
+  FakeTabs.open = [];
+  FakeTabs.said = [];
+  vi.stubGlobal("BroadcastChannel", FakeTabs);
+};
+
+it("goes back to sign-in the moment another tab of this browser signs out, forgetting what it had fetched", async () => {
+  withOtherTabs();
+  const fetch = show();
+  client.setQueryData(["private-detail", "one"], { secret: "synthetic-private-data" });
+  await screen.findByRole("list", { name: "Connections" });
+
+  // The other tab's sign-out was confirmed: it says so, and says nothing else.
+  act(() => new FakeTabs("autoheal-session").postMessage("signed-out"));
+
+  expect(await screen.findByText("Sign in")).toBeTruthy();
+  expect(client.getQueryData(SESSION_QUERY_KEY)).toBeNull();
+  expect(
+    client
+      .getQueryCache()
+      .getAll()
+      .map((query) => query.queryKey),
+  ).toEqual([SESSION_QUERY_KEY]);
+  // No request of its own had to be refused first.
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("ignores any other word from another tab, and tells the other tabs only once its own sign-out is confirmed", async () => {
+  withOtherTabs();
+  const fetch = show();
+  act(() => new FakeTabs("autoheal-session").postMessage("anything-else"));
+  act(() => new FakeTabs("another-channel").postMessage("signed-out"));
+  expect(client.getQueryData(SESSION_QUERY_KEY)).toEqual(session);
+  FakeTabs.said = [];
+
+  // A sign-out that could not be confirmed is not announced: the other tabs may still be signed in.
+  fetch
+    .mockRejectedValueOnce(new TypeError("Network unavailable"))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  await screen.findByRole("alert");
+  expect(FakeTabs.said).toEqual([]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(await screen.findByText("Sign in")).toBeTruthy();
+  expect(FakeTabs.said).toEqual(["signed-out"]);
+});
+
 it("keeps the signed-in page, session and private queries after network failure, then clears them on retry success", async () => {
   const fetch = show();
   fetch

@@ -112,16 +112,9 @@ export class PasskeyService {
     return this.databaseHandle.database;
   }
 
+  /** From the dashboard's address alone: the stored passkeys are not looked at, so the answer cannot tell of them. */
   status(): PasskeyStatusView {
-    if (this.relyingParty === null) {
-      return { usable: false, offered: false };
-    }
-    const any = this.database
-      .select({ id: passkeys.id })
-      .from(passkeys)
-      .where(eq(passkeys.relyingPartyId, this.relyingParty.id))
-      .get();
-    return { usable: true, offered: any !== undefined };
+    return { usable: this.relyingParty !== null };
   }
 
   /** The challenge for signing in; any passkey made here may answer it, so no name is asked first. */

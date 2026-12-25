@@ -18,7 +18,7 @@ import { type InspectorTabRequest, ContainerInspector } from "../pages/container
 import { VolumesHeading, VolumesChip, HostVolumes } from "../pages/host-volumes.js";
 import { hostContainersQuery, hostJobsQuery, hostTasksQuery } from "../queries.js";
 import { updateRunQuery, waitInRun } from "../update-runs.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { AskBand } from "./ask-band.js";
 import { ErrorNotice, Loading } from "./common.js";
 import { WebLink } from "./container-actions.js";
 import {
@@ -29,6 +29,7 @@ import {
   stateOf,
   WorkingState,
   RestartsUsed,
+  useRestartsReset,
   UpForCell,
   ImageCell,
   PortsCell,
@@ -38,6 +39,7 @@ import {
 import { type Reach, RowActions, PanelReach, ReachPanel } from "./container-row-actions.js";
 import { useContainerSelection } from "./filters.js";
 import { BulkBar, BULK_TEXT, toggled } from "./host-bulk-bar.js";
+import { BAND_TONE, ConfirmBand } from "./confirm-band.js";
 import { Icon } from "./icons.js";
 import { MaintenanceBadge } from "./maintenance-dialog.js";
 import { useContainerActions } from "./container-table-actions.js";
@@ -71,7 +73,6 @@ export function HostContainers({
   // Goes up each time a person clicks the page's Containers tab, which leads back to this list.
   containersAsked?: number;
 }) {
-  const asking = useAskInPlace();
   const query = hostContainersQuery(host.id);
   const containers = useQuery(query);
   const jobs = useQuery(hostJobsQuery(host.id));
@@ -102,6 +103,9 @@ export function HostContainers({
   const [reach, setReach] = useState<{ name: string; kind: Reach } | null>(null);
   const [backingUp, setBackingUp] = useState<{ name: string; mode: BackupDialogMode } | null>(null);
   const [logsAsked, setLogsAsked] = useState<{ name: string; request: InspectorTabRequest } | null>(null);
+  // The container whose used-up restarts wait for a yes before they are reset.
+  const [budgetAsked, setBudgetAsked] = useState<string | null>(null);
+  const restartsReset = useRestartsReset(host.id);
   const reachingOf = (name: string) => (reach?.name === name ? reach.kind : null);
   // The one being worked on keeps its row in view: the last thing opened, if two are.
   const pinnedName = reach?.name ?? selection.open;
@@ -114,12 +118,8 @@ export function HostContainers({
   // Once an action is asked, from a row or for the ticked ones, no tick stays behind to be acted on again by mistake.
   const clearTicks = () => setTicked(new Set());
   const bulk = useBulkAction(host.id, clearTicks);
-  const { updateAsked, setUpdateAsked, canUpdate, ask, updateConfirmed, choose } = useContainerActions({
-    hostId: host.id,
-    bulk,
-    asking,
-    onSaved: saved.show,
-  });
+  const { updateAsked, setUpdateAsked, canUpdate, ask, askedFirst, answerAsked, updateConfirmed, choose } =
+    useContainerActions({ hostId: host.id, bulk, onSaved: saved.show });
   const list = containers.data;
   const text = TEXT.hostContainers;
   const showingContainers = panel === HOST_PANEL.containers;
@@ -129,6 +129,19 @@ export function HostContainers({
     (container) => matches(container, words) && SHOWS[show](container, working),
   );
   const groups = groupsOf(found);
+  // One container's question goes under its own row while that row is shown; any other under the bar.
+  const askedRow =
+    askedFirst?.targets.length === 1 && found.some(({ name }) => name === askedFirst.targets[0]!.name)
+      ? askedFirst.targets[0]!.name
+      : null;
+  const askBand = askedFirst !== null && (
+    <AskBand
+      key={`${askedFirst.action} ${askedFirst.targets.map(({ name }) => name).join(" ")}`}
+      asked={askedFirst}
+      onCancel={() => answerAsked(false)}
+      onConfirm={() => answerAsked(true)}
+    />
+  );
   // A stack job's line goes once, under its stack's header; any other job's under its row, as does a stack's own
   // container when it is shown on its own.
   const lineOwner = (job: { stack: string | null }, groupStack: string | null) =>
@@ -177,7 +190,6 @@ export function HostContainers({
           </h2>
         )}
         <SavedNote shown={saved.shown} />
-        {asking.question}
         <label className="find">
           {text.find}
           <input
@@ -252,6 +264,7 @@ export function HostContainers({
           onClear={clearTicks}
           onLookAtVolumes={() => openPanel(HOST_PANEL.volumes)}
         />
+        {askedRow === null && askBand}
         {list === undefined && (containers.error ? <ErrorNotice error={containers.error} /> : <Loading />)}
         {list !== undefined && (
           <div className="table-wrap container-table">
@@ -352,6 +365,7 @@ export function HostContainers({
                                 pinnedName === container.name,
                                 job,
                                 motion.motions.get(container.name),
+                                askedRow === container.name || budgetAsked === container.name,
                               )}
                               aria-busy={job !== null}
                             >
@@ -398,7 +412,12 @@ export function HostContainers({
                               <td className={job === null ? stateTone(container) : undefined}>
                                 {job === null ? stateOf(container) : <WorkingState job={job} />}
                                 {waits !== null && <div className="state-note muted">{waits}</div>}
-                                <RestartsUsed host={host} name={container.name} />
+                                <RestartsUsed
+                                  host={host}
+                                  name={container.name}
+                                  reset={restartsReset}
+                                  onAsk={() => setBudgetAsked(container.name)}
+                                />
                               </td>
                               <UpForCell container={container} />
                               <td>
@@ -432,6 +451,29 @@ export function HostContainers({
                                 />
                               </td>
                             </tr>
+                            {askedRow === container.name && (
+                              <tr className="ask-band-row">
+                                <td colSpan={COLUMN_COUNT}>{askBand}</td>
+                              </tr>
+                            )}
+                            {budgetAsked === container.name && (
+                              <tr className="ask-band-row">
+                                <td colSpan={COLUMN_COUNT}>
+                                  <ConfirmBand
+                                    title={TEXT.actions.askBand.resetTitle(container.name)}
+                                    tone={BAND_TONE.warning}
+                                    icon="rotateCw"
+                                    warning={TEXT.actions.askBand.resetMeans}
+                                    confirmLabel={TEXT.actions.askBand.resetButton}
+                                    onCancel={() => setBudgetAsked(null)}
+                                    onConfirm={() => {
+                                      setBudgetAsked(null);
+                                      restartsReset.mutate(container.name);
+                                    }}
+                                  />
+                                </td>
+                              </tr>
+                            )}
                             {job !== null && job.progress !== null && lineOwner(job, group.stack) && (
                               <tr className="update-stream-row">
                                 <td colSpan={COLUMN_COUNT}>

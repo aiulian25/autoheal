@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type { CheckpointException, MountCoverage } from "../shared/protocol.js";
+import { coverageOnHost, dataMountsOf, isUnreviewedShared } from "./data-coverage.js";
+
+export { dataMountsOf };
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
 import type { VolumeCopyReport } from "../commands/volume-copy.js";
@@ -9,6 +13,7 @@ import {
   JOB_OUTCOMES,
   MOUNT_TYPE_BIND,
   MOUNT_TYPE_VOLUME,
+  VOLUME_COPY_LEAVE_RUNTIME_OBJECTS,
   VOLUME_COPY_MESSAGES,
   VOLUME_COPY_OUTCOME,
   VOLUME_COPY_OUTCOMES,
@@ -21,6 +26,8 @@ import type { DockerClient, DockerVolume } from "./docker-client.js";
 import type { ContainerDetails } from "./incident-report.js";
 
 export interface VolumeCheckpointsDependencies {
+  // The mounts of a container that a person reviewed and said to leave out of copies; none where nobody has.
+  exceptions?: (name: string) => readonly CheckpointException[];
   docker: Pick<
     DockerClient,
     | "inspect"
@@ -50,6 +57,8 @@ const volumeCopyReportSchema = z.object({
   bytes: z.number().int().min(0),
   availableBytes: z.number().min(0),
   reason: z.string().nullable(),
+  mount: z.number().int().min(0).optional(),
+  runtimeObjects: z.number().int().min(0).optional(),
 });
 
 /** What a roll back did with the data kept before the update: when it was kept, and what went wrong. */
@@ -90,15 +99,65 @@ const manifestSchema = z.object({
         source: z.string().min(1),
         target: z.string().min(1),
         volume: z.string().min(1),
+        // Copied but for its sockets and named pipes, as a person reviewed: passed over when it goes back, too.
+        leavesRuntimeObjects: z.boolean().optional(),
       }),
     )
     .min(1),
+  // What this copy does not hold, so nobody takes it for the whole: the mounts a person said to leave out, and how
+  // many sockets and named pipes were left out of the rest. Absent from copies made before either could be.
+  leftOut: z.array(z.object({ target: z.string().min(1), source: z.string().min(1) })).optional(),
+  runtimeObjectsLeftOut: z.number().int().min(0).optional(),
 });
 
 type CopyPair = { from: HelperMount; to: HelperMount };
+
+/** What stands in the way of copying a container's data aside, found without stopping it. */
+export interface CopyBlocker {
+  // Why, in the copy's own fixed words, with the mount it is in where one mount is at fault.
+  reason: string;
+  // What else is true of that mount: it lies inside another of the container's own, by their paths on the host.
+  notes: string[];
+}
+
+// What a copy takes: all but the mounts a person reviewed that still hold other apps' data; and of those it takes,
+// which go without their sockets and named pipes.
+function planOf(every: readonly DataMount[], coverage: readonly MountCoverage[]): CopyPlan {
+  const standingOf = (mount: DataMount) => coverage.find(({ target }) => target === mount.target);
+  const mounts = every.filter((mount) => standingOf(mount)?.leftOut !== true);
+  return {
+    mounts,
+    leftOut: every.filter((mount) => standingOf(mount)?.leftOut === true),
+    runtimePlaces: mounts.flatMap((mount, place) => (standingOf(mount)?.leavesRuntimeObjects === true ? [place] : [])),
+  };
+}
+
+const BIND_PATH_SEPARATOR = "/";
+// A bind mount whose folder on the host lies inside another the same container mounts: its files are in both.
+const outerMountOf = (mount: DataMount, mounts: readonly DataMount[]) =>
+  mounts.find(
+    (other) =>
+      other !== mount &&
+      mount.type === MOUNT_TYPE_BIND &&
+      other.type === MOUNT_TYPE_BIND &&
+      mount.source.startsWith(`${other.source.replace(/\/+$/, "")}${BIND_PATH_SEPARATOR}`),
+  );
 interface RestorePlan extends RestoredData {
   pairs: CopyPair[];
+  // The pairs, by their place, whose sockets and named pipes were left out when the copy was made.
+  runtimePlaces: number[];
 }
+
+// What of a container's writable mounts a copy takes, what it leaves out whole, and which it takes but for their
+// sockets and named pipes.
+interface CopyPlan {
+  mounts: DataMount[];
+  leftOut: DataMount[];
+  runtimePlaces: number[];
+}
+
+const runtimeArgument = (places: readonly number[]) =>
+  places.length === 0 ? [] : [`${VOLUME_COPY_LEAVE_RUNTIME_OBJECTS}${places.join(",")}`];
 
 /** No service is safe only for a container without writable persistent mounts; `reason` says why there is none. */
 export function unavailableCheckpoint(
@@ -112,18 +171,6 @@ export function unavailableCheckpoint(
     complete: mounts.length === 0,
     outcome: mounts.length === 0 ? "" : JOB_OUTCOMES.checkpointSkipped(reason),
   };
-}
-
-const SKIPPED_TARGETS: ReadonlySet<string> = new Set(CHECKPOINT.skippedTargets);
-
-/** A container's writable volumes and bind mounts: the data an update may change. */
-export function dataMountsOf(details: ContainerDetails): DataMount[] {
-  return (details.Mounts ?? []).flatMap((mount) => {
-    const type = mount.Type === MOUNT_TYPE_VOLUME || mount.Type === MOUNT_TYPE_BIND ? mount.Type : null;
-    const source = type === MOUNT_TYPE_VOLUME ? mount.Name : mount.Source;
-    const writable = mount.RW !== false && !SKIPPED_TARGETS.has(mount.Destination);
-    return type !== null && writable ? [{ type, source: source ?? "", target: mount.Destination }] : [];
-  });
 }
 
 // The helper's last line says how it went; anything else is what it printed instead.
@@ -160,17 +207,63 @@ export class VolumeCheckpoints {
   }
 
   /**
+   * Looks at a container's data as it runs, changing nothing, for what would stop a copy of it: the checks a copy
+   * makes once the container is stopped, made first, so a change that cannot be protected stops nothing. Data over
+   * the size limit is none of them: a change goes ahead without a copy then. Null when nothing stands in the way.
+   */
+  async survey(name: string, details: ContainerDetails): Promise<CopyBlocker | null> {
+    const { limitBytes } = this.dependencies;
+    const every = dataMountsOf(details);
+    const blocked = (reason: string, notes: string[] = []): CopyBlocker => ({ reason, notes });
+    if (every.length === 0) return null;
+    if (limitBytes === 0) return blocked(JOB_OUTCOMES.checkpointOff);
+    if (details.Id === undefined || every.some((mount) => mount.source === ""))
+      return blocked(VOLUME_COPY_MESSAGES.incomplete);
+    // A directory that holds other apps' data waits for a person: copied and put back it would overwrite theirs.
+    const coverage = await this.coverage(name, details);
+    const shared = coverage.find(isUnreviewedShared);
+    if (shared !== undefined)
+      return blocked(VOLUME_COPY_MESSAGES.sharedUnreviewed(shared.target, shared.sharedWithCount, shared.sharedWith));
+    const { mounts, runtimePlaces } = planOf(every, coverage);
+    if (mounts.length === 0) return null;
+    const report = await this.copy(
+      VOLUME_COPY_VERB.survey,
+      runtimeArgument(runtimePlaces),
+      mounts.map((from) => ({ from })),
+    ).catch((error: unknown) => ({
+      outcome: VOLUME_COPY_OUTCOME.failed,
+      reason: describeError(error),
+      mount: undefined,
+    }));
+    if (report.outcome === VOLUME_COPY_OUTCOME.clear) return null;
+    const reason = report.reason ?? VOLUME_COPY_MESSAGES.noReport;
+    const mount = report.mount === undefined ? undefined : mounts[report.mount];
+    if (mount === undefined) return blocked(reason);
+    const outer = outerMountOf(mount, every);
+    const inside = every.filter((other) => outerMountOf(other, every) === mount);
+    // A socket or pipe among its own files is something a person may allow: where to is said with it.
+    const reviewable = reason === VOLUME_COPY_MESSAGES.runtimeObjects ? [VOLUME_COPY_MESSAGES.reviewOnMounts] : [];
+    return blocked(VOLUME_COPY_MESSAGES.inMount(reason, mount.target), [
+      ...reviewable,
+      ...(outer === undefined ? [] : [VOLUME_COPY_MESSAGES.insideAnother(mount.target, outer.target)]),
+      ...inside.map((inner) => VOLUME_COPY_MESSAGES.insideAnother(inner.target, mount.target)),
+    ]);
+  }
+
+  /**
    * Copies a stopped container's data aside. A completion manifest is published only after every copy succeeds.
    * The caller decides whether incomplete coverage may proceed (never for automatic undo).
    */
   async take(name: string, details: ContainerDetails): Promise<TakenCheckpoint> {
     const { docker, limitBytes } = this.dependencies;
-    const mounts = dataMountsOf(details);
+    // A shared directory a person reviewed is neither copied nor, later, put back: its own data still is.
+    const { mounts, leftOut, runtimePlaces } = await this.copyPlan(name, details);
+    const said = leftOut.length === 0 ? "" : JOB_OUTCOMES.checkpointLeftOut(leftOut.map(({ target }) => target));
     const result = (complete: boolean, outcome: string): TakenCheckpoint => ({
       containerId: details.Id ?? null,
       mounts,
       complete,
-      outcome,
+      outcome: `${outcome}${said}`,
     });
     if (mounts.length === 0) {
       return result(true, "");
@@ -200,7 +293,12 @@ export class VolumeCheckpoints {
         from: mount,
         to: { type: MOUNT_TYPE_VOLUME, source: volumes[index]! } as const,
       }));
-      const report = await this.copy(VOLUME_COPY_VERB.keep, [String(limitBytes)], pairs);
+      const report = await this.copy(
+        VOLUME_COPY_VERB.keep,
+        [String(limitBytes), ...runtimeArgument(runtimePlaces)],
+        pairs,
+      );
+      const objects = report.runtimeObjects ?? 0;
       if (report.outcome === VOLUME_COPY_OUTCOME.kept && report.fidelity === CHECKPOINT.fidelity) {
         await docker.createVolume(manifest, {
           [CHECKPOINT.ofLabel]: name,
@@ -210,10 +308,18 @@ export class VolumeCheckpoints {
             version: 2,
             fidelity: CHECKPOINT.fidelity,
             limitations: CHECKPOINT.fidelityLimitations,
-            mounts: mounts.map((mount, index) => ({ ...mount, volume: volumes[index]! })),
+            mounts: mounts.map((mount, index) => ({
+              ...mount,
+              volume: volumes[index]!,
+              ...(runtimePlaces.includes(index) ? { leavesRuntimeObjects: true } : {}),
+            })),
+            // What this copy does not hold is written into it: nothing is left out without a record.
+            leftOut: leftOut.map(({ target, source }) => ({ target, source })),
+            runtimeObjectsLeftOut: objects,
           }),
         });
-        return result(true, JOB_OUTCOMES.checkpointTaken(mounts.length, sizeText(report.bytes)));
+        const taken = JOB_OUTCOMES.checkpointTaken(mounts.length, sizeText(report.bytes));
+        return result(true, objects === 0 ? taken : `${taken}${JOB_OUTCOMES.checkpointRuntimeLeftOut(objects)}`);
       }
       await this.removeEach(volumes);
       const oversized = report.outcome === VOLUME_COPY_OUTCOME.tooBig || report.outcome === VOLUME_COPY_OUTCOME.noRoom;
@@ -243,7 +349,7 @@ export class VolumeCheckpoints {
       }
       const report = await this.copy(
         VOLUME_COPY_VERB.restore,
-        [],
+        runtimeArgument(plan.runtimePlaces),
         plan.pairs,
         async () => {
           const attached = await this.verify(name, parked);
@@ -264,12 +370,26 @@ export class VolumeCheckpoints {
     return { at, problem };
   }
 
+  /** What a copy of this container's data would cover, mount by mount, and what a person said to leave out. */
+  coverage(name: string, details: ContainerDetails): Promise<MountCoverage[]> {
+    return coverageOnHost(this.dependencies.docker, details, this.dependencies.exceptions?.(name) ?? []);
+  }
+
+  // What a copy of it takes and leaves. With nothing reviewed for it there is nothing to leave out, and no other
+  // container to look at.
+  private async copyPlan(name: string, details: ContainerDetails): Promise<CopyPlan> {
+    const every = dataMountsOf(details);
+    if ((this.dependencies.exceptions?.(name) ?? []).length === 0)
+      return { mounts: every, leftOut: [], runtimePlaces: [] };
+    return planOf(every, await this.coverage(name, details));
+  }
+
   private async restorePlan(name: string, parked: ContainerDetails): Promise<RestorePlan> {
-    const mounts = dataMountsOf(parked);
+    const { mounts } = await this.copyPlan(name, parked);
     if (mounts.length === 0) {
-      return { at: null, problem: null, pairs: [] };
+      return { at: null, problem: null, pairs: [], runtimePlaces: [] };
     }
-    const invalid = { at: null, problem: VOLUME_COPY_MESSAGES.incomplete, pairs: [] };
+    const invalid = { at: null, problem: VOLUME_COPY_MESSAGES.incomplete, pairs: [], runtimePlaces: [] };
     try {
       if (parked.Id === undefined) {
         return invalid;
@@ -295,6 +415,8 @@ export class VolumeCheckpoints {
         return invalid;
       }
       const pairs: CopyPair[] = [];
+      // As the copy was made, not as things are reviewed now: what it left out is what is passed over going back.
+      const runtimePlaces: number[] = [];
       for (const mount of mounts) {
         const entry = coverage.find(
           (candidate) =>
@@ -310,11 +432,12 @@ export class VolumeCheckpoints {
         ) {
           return invalid;
         }
+        if (entry.leavesRuntimeObjects === true) runtimePlaces.push(pairs.length);
         pairs.push({ from: { type: MOUNT_TYPE_VOLUME, source: volume.Name }, to: mount });
       }
-      return { at, problem: null, pairs };
+      return { at, problem: null, pairs, runtimePlaces };
     } catch (error) {
-      return { at: null, problem: describeError(error), pairs: [] };
+      return { at: null, problem: describeError(error), pairs: [], runtimePlaces: [] };
     }
   }
 
@@ -351,7 +474,8 @@ export class VolumeCheckpoints {
   private async copy(
     verb: (typeof VOLUME_COPY_VERB)[keyof typeof VOLUME_COPY_VERB],
     commandArguments: readonly string[],
-    pairs: readonly { from: HelperMount; to: HelperMount }[],
+    // A survey gives only what to read: nothing is mounted to write to.
+    pairs: readonly { from: HelperMount; to?: HelperMount }[],
     beforeStart?: () => Promise<unknown>,
     restoreOwner?: string,
   ): Promise<VolumeCopyReport> {
@@ -379,7 +503,7 @@ export class VolumeCheckpoints {
       HostConfig: {
         Mounts: pairs.flatMap(({ from, to }, index) => [
           mountOf(from, `${CHECKPOINT.fromTarget}/${index}`, true),
-          mountOf(to, `${CHECKPOINT.toTarget}/${index}`, false),
+          ...(to === undefined ? [] : [mountOf(to, `${CHECKPOINT.toTarget}/${index}`, false)]),
         ]),
         ReadonlyRootfs: true,
         CapDrop: [HOST_HELPER.allCapabilities],
@@ -394,6 +518,15 @@ export class VolumeCheckpoints {
       await beforeStart?.();
       await docker.start(helper);
       await this.untilExited(helper);
+      // Killed for its memory, it said nothing: which bound it reached is said for it.
+      if ((await docker.inspect(helper))?.State.OOMKilled === true) {
+        return {
+          outcome: VOLUME_COPY_OUTCOME.failed,
+          bytes: 0,
+          availableBytes: 0,
+          reason: VOLUME_COPY_MESSAGES.outOfMemory,
+        };
+      }
       return reportIn(await docker.logs(helper, false));
     } finally {
       await docker.remove(helper).catch(() => undefined);

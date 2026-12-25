@@ -4,7 +4,7 @@ import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import { HOST_STATE, REGISTRY_CREDENTIALS } from "../../../src/shared/constants.js";
 import type { RegistryCredentialTestView, RegistryCredentialView } from "../../../src/shared/registry-credentials.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { useConfirmBand } from "./confirm-band.js";
 import { ErrorNotice, Loading } from "./common.js";
 import { TEXT } from "../constants.js";
 import { hostsQuery, registryCredentialsQuery } from "../queries.js";
@@ -44,7 +44,7 @@ const requestFrom = (form: FormData): CredentialRequest => ({
  */
 export function RegistryCredentialsCard() {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const credentials = useQuery(registryCredentialsQuery);
   const hosts = useQuery(hostsQuery);
   const [tested, setTested] = useState<{ id: string; answer: RegistryCredentialTestView } | null>(null);
@@ -90,7 +90,14 @@ export function RegistryCredentialsCard() {
     event.currentTarget.reset();
   };
   const confirmRemove = (credential: RegistryCredentialView) => {
-    asking.confirm(text.removeConfirm(scopeOf(credential)), () => remove.mutate(credential.id));
+    asking.ask(
+      text.removeConfirm(scopeOf(credential)),
+      text.removeFor(scopeOf(credential)),
+      () => remove.mutate(credential.id),
+      {
+        at: credential.id,
+      },
+    );
   };
   const list = credentials.data ?? [];
   const fleet = (hosts.data ?? []).filter(({ label }) => label !== "");
@@ -114,6 +121,7 @@ export function RegistryCredentialsCard() {
               {text.remove}
             </button>
           </div>
+          {asking.bandAt(credential.id)}
           <form
             className="key-form"
             onSubmit={submitRotation(credential)}
@@ -157,7 +165,6 @@ export function RegistryCredentialsCard() {
           )}
         </div>
       ))}
-      {asking.question}
       <ErrorNotice error={addCredential.error ?? rotate.error ?? remove.error ?? check.error} />
       <form className="step-form" onSubmit={submit} aria-label={text.add}>
         <h4>{text.add}</h4>

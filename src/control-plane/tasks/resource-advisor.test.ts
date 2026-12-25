@@ -14,10 +14,19 @@ import {
   type ResourceAdviceView,
   type TaskSummaryView,
 } from "../../shared/api.js";
-import { BYTES_PER_MEBIBYTE, MILLISECONDS_PER_DAY, RESOURCE_ADVICE } from "../../shared/constants.js";
+import {
+  BYTES_PER_MEBIBYTE,
+  METRICS_FRESH_MILLISECONDS,
+  METRICS_INTERVAL_MILLISECONDS,
+  MILLISECONDS_PER_DAY,
+  MILLISECONDS_PER_MINUTE,
+  RESOURCE_ADVICE,
+} from "../../shared/constants.js";
 import { TREND } from "../../shared/metric-trends.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
-import { memoryAdvice } from "./resource-advisor.js";
+import { containerUsage, heartbeatWith, containerSnapshot } from "../../../test/support/inventory.js";
+import type { ContainerUsageView } from "../../shared/api.js";
+import { memoryAdvice, throttleAdvice } from "./resource-advisor.js";
 
 const MEBIBYTES = (count: number) => count * BYTES_PER_MEBIBYTE;
 
@@ -36,6 +45,48 @@ describe("a memory limit from what a container used", () => {
     expect(advice.suggestedBytes % RESOURCE_ADVICE.roundingBytes).toBe(0);
 
     expect(memoryAdvice(week.slice(0, RESOURCE_ADVICE.minimumBuckets - 1))).toBeNull();
+  });
+});
+
+describe("a CPU limit that holds a container back", () => {
+  const NOW = 1_800_000_000_000;
+  // Readings every five seconds over the last `minutes`, each with this limit and throttled this much.
+  const readings = (minutes: number, cpuLimitCores: number | null, throttledPercent: number | null) =>
+    Array.from({ length: (minutes * MILLISECONDS_PER_MINUTE) / METRICS_INTERVAL_MILLISECONDS + 1 }, (_each, index) => {
+      const { name: _name, ...usage } = containerUsage({ cpuLimitCores, throttledPercent });
+      return { ...usage, at: NOW - index * METRICS_INTERVAL_MILLISECONDS } satisfies ContainerUsageView;
+    }).toReversed();
+
+  it("says its limit, how much of a quarter of an hour it was held back, and a step up to try", () => {
+    expect(throttleAdvice(readings(15, 0.5, 40), NOW)).toEqual({
+      limitCores: 0.5,
+      throttledPercent: 40,
+      suggestedCores: 0.75,
+    });
+    // Rounded up to a quarter of a CPU, never down to the limit it has.
+    expect(throttleAdvice(readings(15, 0.7, 90), NOW)?.suggestedCores).toBe(1.25);
+    // Half an hour of history is judged on its last quarter only.
+    const calmLately = [...readings(30, 0.5, 90).slice(0, 180), ...readings(15, 0.5, 5)];
+    expect(throttleAdvice(calmLately, NOW)).toBeNull();
+  });
+
+  it("is at its mark from a quarter of the time, and not below it", () => {
+    expect(throttleAdvice(readings(15, 0.5, RESOURCE_ADVICE.throttle.percent), NOW)).not.toBeNull();
+    expect(throttleAdvice(readings(15, 0.5, RESOURCE_ADVICE.throttle.percent - 1), NOW)).toBeNull();
+    expect(throttleAdvice(readings(15, 0.5, 10), NOW)).toBeNull();
+  });
+
+  it("waits for readings over most of the quarter of an hour", () => {
+    expect(throttleAdvice(readings(5, 0.5, 40), NOW)).toBeNull();
+    expect(throttleAdvice(readings(11, 0.5, 40), NOW)).toBeNull();
+    expect(throttleAdvice(readings(12, 0.5, 40), NOW)).not.toBeNull();
+    expect(throttleAdvice([], NOW)).toBeNull();
+  });
+
+  it("says nothing of a container with no limit, or one that had none for part of the time", () => {
+    expect(throttleAdvice(readings(15, null, null), NOW)).toBeNull();
+    const limitedLately = [...readings(15, null, null).slice(0, 90), ...readings(7, 0.5, 80)];
+    expect(throttleAdvice(limitedLately, NOW)).toBeNull();
   });
 });
 
@@ -133,6 +184,7 @@ describe("the resource advisor", () => {
     expect(advice).toEqual({
       memory: { percentileBytes: MEBIBYTES(800), suggestedBytes: MEBIBYTES(1024), buckets: 288 },
       oomKills: 3,
+      cpu: null,
     });
 
     // A week later the kills have aged out of the window, and the task closes by itself. The session has expired by
@@ -148,6 +200,80 @@ describe("the resource advisor", () => {
     const advice = (
       await admin.get(apiPath(API_ROUTES.containerResourceAdvice, { hostId, containerName: "pg" }))
     ).json<ResourceAdviceView>();
-    expect(advice).toEqual({ memory: null, oomKills: 0 });
+    expect(advice).toEqual({ memory: null, oomKills: 0, cpu: null });
+  });
+
+  describe("with a container its CPU limit holds back", () => {
+    const HELD_BACK = "burn on Alder is held back by its CPU limit";
+    const cpuLimitKey = () => `cpu-limit:${hostId}:burn`;
+    const runner = (url: string, payload: object) =>
+      controlPlane.runnerApp.inject({ method: "POST", url, headers: { authorization: `Bearer ${token}` }, payload });
+    // A reading as often as still counts as fresh, for so many minutes, the host reporting itself as it does: fewer
+    // than a runner sends, which the runner API would count as too many from one test.
+    const readFor = async (minutes: number, containers: ReturnType<typeof containerUsage>[]) => {
+      const beat = heartbeatWith({
+        dryRun: false,
+        containers: containers.map(({ name }) => containerSnapshot({ name })),
+      });
+      for (let passed = 0; passed <= minutes * MILLISECONDS_PER_MINUTE; passed += METRICS_FRESH_MILLISECONDS) {
+        if (passed % MILLISECONDS_PER_MINUTE === 0)
+          expect((await runner(RUNNER_ROUTES.heartbeat, beat)).statusCode).toBe(200);
+        const sent = await runner(RUNNER_ROUTES.metrics, { host: null, containers });
+        expect(sent.statusCode).toBeLessThan(300);
+        controlPlane.clock.now += METRICS_FRESH_MILLISECONDS;
+      }
+      controlPlane.clock.now -= METRICS_FRESH_MILLISECONDS;
+    };
+    const burn = containerUsage({ name: "burn", cpuLimitCores: 0.25, throttledPercent: 96 });
+    const calm = containerUsage({ name: "calm", cpuLimitCores: 2, throttledPercent: 0 });
+    const openKeys = () => controlPlane.services.tasksService.openDetectorKeys();
+
+    it("opens a low task once it was held back for a quarter of an hour, and says it in its advice", async () => {
+      await readFor(10, [burn, calm]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).not.toContain(cpuLimitKey());
+
+      await readFor(6, [burn, calm]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+      expect(openKeys()).not.toContain(`cpu-limit:${hostId}:calm`);
+      const [task] = (await admin.get(API_ROUTES.tasks))
+        .json<TaskSummaryView[]>()
+        .filter((each) => each.title === HELD_BACK);
+      expect(task).toMatchObject({ priority: "low" });
+      const detail = (await admin.get(apiPath(API_ROUTES.task, { taskId: task!.id }))).json<{ description: string }>();
+      expect(detail.description).toContain("its limit of 0.25 CPUs held it back 96% of the time");
+      expect(detail.description).toContain("Try 0.5 CPUs (cpus: 0.5)");
+      const advice = (
+        await admin.get(apiPath(API_ROUTES.containerResourceAdvice, { hostId, containerName: "burn" }))
+      ).json<ResourceAdviceView>();
+      expect(advice.cpu).toEqual({ limitCores: 0.25, throttledPercent: 96, suggestedCores: 0.5 });
+    });
+
+    it("closes once the container is gone, or its limit no longer holds it back", async () => {
+      await readFor(16, [burn]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+      // Gone: the host still reports, without it.
+      await readFor(1, [calm]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).not.toContain(cpuLimitKey());
+
+      await readFor(16, [burn]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+      await readFor(16, [{ ...burn, cpuLimitCores: 1, throttledPercent: 2 }]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).not.toContain(cpuLimitKey());
+    });
+
+    it("keeps the task while its host sends no readings: silence says nothing of the container", async () => {
+      await readFor(16, [burn]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+      controlPlane.clock.now += 60 * MILLISECONDS_PER_MINUTE;
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+    });
   });
 });

@@ -103,6 +103,15 @@ it("keeps the recovery codes and the backup passphrase until Done, though the se
   await waitFor(() => expect(screen.queryByText(PASSPHRASE)).toBeNull(), FIRST_PAGE_LOAD);
   // Home is the dashboard itself, not an error page in its place.
   expect(await screen.findByRole("navigation", { name: TEXT.nav.label })).toBeTruthy();
+  // Nothing of the setup is left in the app's memory once its page has closed: not the new secret, the code typed,
+  // the recovery codes or the passphrase.
+  const kept = JSON.stringify(
+    client
+      .getMutationCache()
+      .getAll()
+      .map(({ state }) => [state.variables, state.data]),
+  );
+  for (const once of [PASSPHRASE, ...CODES, "MADEUPKEY", "123456"]) expect(kept).not.toContain(once);
   // Saved: the setup page is no longer anyone's to see.
   await router.navigate(PATHS.totpSetup);
   await waitFor(() => expect(router.state.location.pathname).toBe(PATHS.home));

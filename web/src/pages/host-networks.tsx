@@ -13,6 +13,7 @@ import {
 } from "../../../src/shared/networks.js";
 import { api } from "../api-client.js";
 import { ErrorNotice, Loading } from "../components/common.js";
+import { ConfirmBand, FACT_TONE, type BandFact } from "../components/confirm-band.js";
 import { isWaiting } from "../components/container-actions.js";
 import { Icon } from "../components/icons.js";
 import { INVENTORY_REFRESH_MILLISECONDS, JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
@@ -66,6 +67,9 @@ const inOrder = (networks: readonly NetworkReport[]) =>
       first.name.localeCompare(second.name),
   );
 
+const rowClass = (ticked: boolean, asked: boolean) =>
+  [ticked ? "selected" : null, asked ? "asked-first" : null].filter((name) => name !== null).join(" ") || undefined;
+
 const NOT_USED: readonly NetworkState[] = [
   NETWORK_STATE.leftBehind,
   NETWORK_STATE.empty,
@@ -79,6 +83,36 @@ const FILTERS = {
   dockerOwn: (network: NetworkReport) => networkState(network) === NETWORK_STATE.dockerOwn,
 };
 type Filter = keyof typeof FILTERS;
+
+// Where a removal was asked from, which is where its question shows: a network's own row, the bar that acts on the
+// ticked ones, or the button that clears what was left behind.
+const ASKED_FROM = { row: "row", bar: "bar", cleanUp: "clean_up" } as const;
+interface AskedRemoval {
+  names: readonly string[];
+  from: (typeof ASKED_FROM)[keyof typeof ASKED_FROM];
+}
+
+// Still there, and nothing running on it: what a removal asked a moment ago may still take.
+const canGo = (network: NetworkReport) => !isLocked(network) && !network.members.some((member) => member.running);
+
+// What goes, and what each is now: read again from the list each time it is shown, not from when it was asked.
+function removalFacts(asked: readonly NetworkReport[], hostLabel: string): BandFact[] {
+  const [only] = asked;
+  const empty = asked.every((network) => network.members.length === 0);
+  const nothingOn: BandFact[] = empty ? [{ tone: FACT_TONE.now, fact: text.ask.nothingOn(asked.length) }] : [];
+  if (asked.length === 1 && only !== undefined) {
+    return [
+      { tone: FACT_TONE.goes, fact: text.ask.goesNetwork },
+      { tone: FACT_TONE.now, fact: `${madeByOf(only)} · ${text.ask.onHost(hostLabel)}` },
+      ...nothingOn,
+    ];
+  }
+  return [
+    { tone: FACT_TONE.goes, fact: text.ask.goesThese(asked.map(({ name }) => name)) },
+    { tone: FACT_TONE.now, fact: text.ask.onHost(hostLabel) },
+    ...nothingOn,
+  ];
+}
 const FILTER_NAMES = Object.keys(FILTERS) as Filter[];
 
 /** Every Docker network on a host: what is on each, who made it, and what was left behind to clear in one click. */
@@ -99,7 +133,7 @@ export function HostNetworks({
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [opened, setOpened] = useState<string | null>(null);
-  const [asking, setAsking] = useState<NetworkReport | null>(null);
+  const [asking, setAsking] = useState<AskedRemoval | null>(null);
   const [creating, setCreating] = useState(false);
   useEffect(() => {
     if (leftAsked > 0) setFilter("notUsed");
@@ -126,6 +160,35 @@ export function HostNetworks({
   const chosen = networks.filter((network) => ticked.has(network.name));
   const words = find.trim().toLowerCase();
   const shown = inOrder(networks.filter(FILTERS[filter]).filter(({ name }) => name.toLowerCase().includes(words)));
+  // The question keeps to the networks it named, as they are now: one gone since, or with something running on it
+  // since, is no longer part of it, and with none left there is nothing to ask.
+  const asked = networks.filter((network) => asking?.names.includes(network.name) === true && canGo(network));
+  const stoppedNeedIt = asked.flatMap((network) => network.members.map(({ name }) => name));
+  const askedRow =
+    asking?.from === ASKED_FROM.row && asked.length === 1 && shown.some(({ name }) => name === asked[0]!.name)
+      ? asked[0]!.name
+      : null;
+  const band = asked.length > 0 && (
+    <ConfirmBand
+      key={asked.map(({ name }) => name).join(" ")}
+      title={asked.length === 1 ? text.ask.removeOne(asked[0]!.name) : text.ask.removeMany(asked.length)}
+      icon="trash"
+      facts={removalFacts(asked, host.label)}
+      {...(stoppedNeedIt.length > 0 ? { warning: text.ask.stoppedNeed(stoppedNeedIt) } : {})}
+      confirmLabel={asked.length === 1 ? text.ask.removeButtonOne : text.ask.removeButtonMany(asked.length)}
+      busy={removal.isPending}
+      onCancel={() => setAsking(null)}
+      onConfirm={() =>
+        remove(
+          asked.map(({ name }) => name),
+          stoppedNeedIt.length > 0,
+        )
+      }
+    />
+  );
+  // Under the bar when the bar asked; else under its row, or by the list's own buttons when that row is not shown.
+  const underBar = askedRow === null && asking?.from === ASKED_FROM.bar && band;
+  const byButtons = askedRow === null && asking?.from !== ASKED_FROM.bar && band;
   const lastJob = data.lastJob;
   const answered = lastJob !== null && removal.data?.id === lastJob.id && !isWaiting(lastJob);
   const failed = answered && lastJob.status === JOB_STATUS.failed;
@@ -156,7 +219,7 @@ export function HostNetworks({
                 type="button"
                 className="primary"
                 disabled={removal.isPending}
-                onClick={() => remove(cleanable.map(({ name }) => name))}
+                onClick={() => setAsking({ names: cleanable.map(({ name }) => name), from: ASKED_FROM.cleanUp })}
               >
                 {text.cleanUp(cleanable.length)}
               </button>
@@ -168,6 +231,7 @@ export function HostNetworks({
           </span>
         )}
       </div>
+      {byButtons}
       {!canChange && <p className="small muted">{text.watchOnly}</p>}
       {chosen.length > 0 && (
         <div className="bulk-bar action-bar" role="group" aria-label={text.barLabel}>
@@ -179,30 +243,13 @@ export function HostNetworks({
             type="button"
             className="danger"
             disabled={removal.isPending}
-            onClick={() => remove(chosen.map(({ name }) => name))}
+            onClick={() => setAsking({ names: chosen.map(({ name }) => name), from: ASKED_FROM.bar })}
           >
             {text.remove(chosen.length)}
           </button>
         </div>
       )}
-      {asking !== null && (
-        <div className="notice warning row spread" role="alert">
-          <span>
-            {text.stoppedAsk(
-              asking.name,
-              asking.members.map(({ name }) => name),
-            )}
-          </span>
-          <span className="row">
-            <button type="button" onClick={() => setAsking(null)}>
-              {text.keepIt}
-            </button>
-            <button type="button" className="danger" onClick={() => remove([asking.name], true)}>
-              {text.removeAnyway}
-            </button>
-          </span>
-        </div>
-      )}
+      {underBar}
       {answered && (
         <p className={failed ? "text-danger small" : "small"} role="status">
           {lastJob.outcome}{" "}
@@ -239,7 +286,7 @@ export function HostNetworks({
                 const open = opened === network.name;
                 const tickable = !isLocked(network) && network.members.length === 0;
                 const row = (
-                  <tr key={network.name} className={ticked.has(network.name) ? "selected" : undefined}>
+                  <tr key={network.name} className={rowClass(ticked.has(network.name), askedRow === network.name)}>
                     {canChange && (
                       <td className="tick-column">
                         {tickable && (
@@ -267,14 +314,23 @@ export function HostNetworks({
                         busy={removal.isPending}
                         onToggle={() => setOpened(open ? null : network.name)}
                         onOpen={() => setOpened(network.name)}
-                        onRemove={() => (network.members.length > 0 ? setAsking(network) : remove([network.name]))}
+                        onRemove={() => setAsking({ names: [network.name], from: ASKED_FROM.row })}
                       />
                     </td>
                   </tr>
                 );
-                if (!open) return [row];
+                const question =
+                  askedRow === network.name
+                    ? [
+                        <tr key={`${network.name}-ask`} className="ask-band-row">
+                          <td colSpan={canChange ? COLUMNS + 1 : COLUMNS}>{band}</td>
+                        </tr>,
+                      ]
+                    : [];
+                if (!open) return [row, ...question];
                 return [
                   row,
+                  ...question,
                   <tr key={`${network.name}-panel`}>
                     <td colSpan={canChange ? COLUMNS + 1 : COLUMNS}>
                       <NetworkPanel host={host} network={network} networks={networks} canChange={canChange} />

@@ -152,16 +152,21 @@ describe("an SSH host's files, read over its session", () => {
     const overSsh = await readHostHealth({ hostRoot: "/", filesystems: [], packages: "check", files });
 
     // Only what a runner asks of its own machine, or of statfs, differs.
-    const { cpuCount, kernel, architecture, disks, packages, ...rest } = overSsh;
+    const { cpuCount, kernel, architecture, disks, disksNotInView, packages, ...rest } = overSsh;
     const {
       cpuCount: _localCpus,
       kernel: _localKernel,
       architecture: _localArchitecture,
       disks: _localDisks,
+      disksNotInView: localNotInView,
       packages: localPackages,
       ...localRest
     } = local;
     expect(rest).toEqual(localRest);
+    // Over SSH every disk the host has mounted is seen. The copy read through a folder has only a folder where
+    // /mnt/data is mounted, as a runner whose view does not follow later mounts would, and says so.
+    expect(disksNotInView).toEqual([]);
+    expect(localNotInView).toEqual(["/mnt/data"]);
     // Its kernel is the host's: the kernel waiting is newer than the host's own, not this machine's.
     expect(packages).toEqual({ ...localPackages, kernelWaiting: "6.8.0-88-generic" });
     expect({ cpuCount, kernel, architecture }).toEqual({

@@ -19,6 +19,7 @@ import {
 import { api } from "../api-client.js";
 import { ERROR_TEXT, INVENTORY_REFRESH_MILLISECONDS, JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { Bar, ErrorNotice } from "./common.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE, type BandFact } from "./confirm-band.js";
 import { bringUnderListHeader } from "../container-motion.js";
 import { ComposePanel, stackDriftKey, useStackJob } from "./compose-panel.js";
 import { StackDriftPanel } from "./stack-drift.js";
@@ -31,6 +32,24 @@ const stackText = TEXT.stacks;
 const PANEL = { compose: "compose", update: "update", logs: "logs", remove: "remove", drift: "drift" } as const;
 const DRIFT_REFRESH_MILLISECONDS = 60_000;
 type Panel = (typeof PANEL)[keyof typeof PANEL];
+// What interrupts the whole stack waits for a yes, in a band under its header.
+const ASKED = { restart: "restart", stop: "stop" } as const;
+type Asked = (typeof ASKED)[keyof typeof ASKED];
+const namesOf = (containers: readonly ContainerView[]) => containers.map(({ name }) => name);
+
+// Which of its containers it reaches and which it leaves, and on which host: a restart takes those Autoheal may
+// change, a stop those that run.
+function interruptionFacts(asked: Asked, members: readonly ContainerView[]): BandFact[] {
+  const reached = members.filter(asked === ASKED.restart ? (member) => member.handsOff === null : isStoppable);
+  const left = members.filter((member) => !reached.includes(member));
+  const [first] = members;
+  const reaches = asked === ASKED.restart ? stackText.ask.restarts : stackText.ask.stops;
+  return [
+    { tone: FACT_TONE.now, fact: reaches(namesOf(reached)) },
+    ...(left.length === 0 ? [] : [{ tone: FACT_TONE.kept, fact: stackText.ask.leftAlone(namesOf(left)) }]),
+    ...(first === undefined ? [] : [{ tone: FACT_TONE.now, fact: stackText.ask.onHost(first.hostLabel) }]),
+  ];
+}
 const workingLine = (action: string, stack: string) =>
   stackText.working[action as keyof typeof stackText.working]?.(stack) ?? stack;
 
@@ -91,6 +110,7 @@ export function StackHead({
 }) {
   const queryClient = useQueryClient();
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [asking, setAsking] = useState<Asked | null>(null);
   const bar = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (panel !== null && bar.current !== null) bringUnderListHeader(bar.current);
@@ -124,6 +144,7 @@ export function StackHead({
   const stoppable = members.some(isStoppable);
   const canChange = !keptByHost;
   const job = stackJob.job;
+  const hostLabel = members[0]?.hostLabel;
   const toggle = (next: Panel) => setPanel(panel === next ? null : next);
   const panelButton = (next: Panel, label: string, aria: string, danger = false) => (
     <button
@@ -184,7 +205,7 @@ export function StackHead({
             className="quiet stack-restart"
             aria-label={text.restartLabel(stack)}
             disabled={busy}
-            onClick={() => start.mutate()}
+            onClick={() => setAsking(ASKED.restart)}
           >
             {text.restart}
           </button>
@@ -196,7 +217,7 @@ export function StackHead({
               className="quiet stack-restart"
               aria-label={stackText.labels.stop(stack)}
               disabled={busy}
-              onClick={() => stackJob.start.mutate({ action: JOB_ACTION.stackStop, project: stack })}
+              onClick={() => setAsking(ASKED.stop)}
             >
               {stackText.actions.stop}
             </button>
@@ -229,10 +250,33 @@ export function StackHead({
         )}
         <ErrorNotice error={start.error ?? stackJob.start.error} />
       </div>
+      {asking !== null && !busy && (
+        <ConfirmBand
+          key={asking}
+          title={asking === ASKED.restart ? stackText.ask.restart(stack) : stackText.ask.stop(stack)}
+          tone={BAND_TONE.warning}
+          icon={asking === ASKED.restart ? "rotateCw" : "square"}
+          facts={interruptionFacts(asking, members)}
+          warning={asking === ASKED.restart ? stackText.ask.restartMeans : stackText.ask.stopMeans}
+          confirmLabel={asking === ASKED.restart ? stackText.ask.restartButton : stackText.ask.stopButton}
+          onCancel={() => setAsking(null)}
+          onConfirm={() => {
+            setAsking(null);
+            if (asking === ASKED.restart) start.mutate();
+            else stackJob.start.mutate({ action: JOB_ACTION.stackStop, project: stack });
+          }}
+        />
+      )}
       {panel !== null && (
         <div className="stack-panel">
           {panel === PANEL.compose && (
-            <ComposePanel hostId={hostId} project={stack} readOnly={keptByHost} onClose={() => setPanel(null)} />
+            <ComposePanel
+              hostId={hostId}
+              project={stack}
+              readOnly={keptByHost}
+              {...(hostLabel === undefined ? {} : { hostLabel })}
+              onClose={() => setPanel(null)}
+            />
           )}
           {panel === PANEL.update && (
             <StackUpdatePanel

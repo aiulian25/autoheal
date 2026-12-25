@@ -31,7 +31,7 @@ describe("a person's own views and board", () => {
   });
 
   it("is nothing at all until someone opts in", async () => {
-    expect(await stored()).toEqual({ views: [], board: null });
+    expect(await stored()).toEqual({ views: [], board: null, hostCards: {}, installDomain: null });
     expect(adminRow()).toBeUndefined();
   });
 
@@ -74,6 +74,89 @@ describe("a person's own views and board", () => {
     expect((await save({ ...VIEW, name: "One too many" })).statusCode).toBe(409);
     // Updating one already there still works at the limit.
     expect((await save({ ...VIEW, name: "View 0", search: "db" })).statusCode).toBe(200);
+  });
+
+  describe("a host's cards as arranged", () => {
+    const cards = (hostId: string, body: object) => admin.put(apiPath(API_ROUTES.accountHostCards, { hostId }), body);
+    const ARRANGED_CARDS = { pinned: ["system"], hidden: ["history", "control"] };
+
+    it("are kept with the account for each host apart, survive signing out, and leave no entry once nothing is chosen", async () => {
+      expect((await cards("h1", ARRANGED_CARDS)).json<ViewPreferences>().hostCards).toEqual({ h1: ARRANGED_CARDS });
+      await cards("h2", { pinned: [], hidden: ["updates"] });
+      await admin.post(API_ROUTES.logout);
+      // Signed out, nothing of it can be read.
+      expect((await admin.get(API_ROUTES.accountViewPreferences)).statusCode).toBe(401);
+      expect((await cards("h1", ARRANGED_CARDS)).statusCode).toBe(401);
+
+      plane.clock.now += TOTP_PERIOD_SECONDS * 1000;
+      await admin.signIn("admin", NEW_ADMIN_PASSWORD);
+      await admin.post(API_ROUTES.secondFactor, { code: currentCode(secret, plane.clock.now) });
+      expect((await stored()).hostCards).toEqual({ h1: ARRANGED_CARDS, h2: { pinned: [], hidden: ["updates"] } });
+
+      await cards("h1", { pinned: [], hidden: [] });
+      expect((await stored()).hostCards).toEqual({ h2: { pinned: [], hidden: ["updates"] } });
+    });
+
+    it("take card names only, within their bounds, and leave views and the board alone", async () => {
+      await save();
+      await admin.put(API_ROUTES.accountBoardArrangement, ARRANGED);
+      expect((await cards("h1", { ...ARRANGED_CARDS, label: "Alder" })).statusCode).toBe(400);
+      expect((await cards("h1", { pinned: [42], hidden: [] })).statusCode).toBe(400);
+      expect(
+        (await cards("h1", { pinned: ["x".repeat(VIEW_LIMITS.cardIdCharacters + 1)], hidden: [] })).statusCode,
+      ).toBe(400);
+      const tooMany = Array.from({ length: VIEW_LIMITS.arrangedCards + 1 }, (_unused, index) => `card-${index}`);
+      expect((await cards("h1", { pinned: tooMany, hidden: [] })).statusCode).toBe(400);
+      expect((await cards("h".repeat(VIEW_LIMITS.hostIdCharacters + 1), ARRANGED_CARDS)).statusCode).toBe(400);
+      expect((await stored()).hostCards).toEqual({});
+
+      expect((await cards("h1", ARRANGED_CARDS)).statusCode).toBe(200);
+      const after = await stored();
+      expect(after.views).toHaveLength(1);
+      expect(after.board).toEqual(ARRANGED);
+    });
+
+    it("keep no more hosts than the limit: the one arranged longest ago goes", async () => {
+      for (let index = 0; index <= VIEW_LIMITS.arrangedHosts; index += 1) {
+        await cards(`host-${index}`, { pinned: [], hidden: ["history"] });
+      }
+      const kept = Object.keys((await stored()).hostCards);
+      expect(kept).toHaveLength(VIEW_LIMITS.arrangedHosts);
+      expect(kept).not.toContain("host-0");
+      expect(kept).toContain(`host-${VIEW_LIMITS.arrangedHosts}`);
+    });
+  });
+
+  describe("the domain apps are installed under", () => {
+    const remember = (body: object) => admin.put(API_ROUTES.accountInstallDomain, body);
+
+    it("is kept with the account, read only when signed in, and forgotten when emptied", async () => {
+      expect((await stored()).installDomain).toBeNull();
+      expect((await remember({ domain: " apps.example.test " })).json<ViewPreferences>().installDomain).toBe(
+        "apps.example.test",
+      );
+      await admin.post(API_ROUTES.logout);
+      expect((await admin.get(API_ROUTES.accountViewPreferences)).statusCode).toBe(401);
+      expect((await remember({ domain: "other.example.test" })).statusCode).toBe(401);
+
+      plane.clock.now += TOTP_PERIOD_SECONDS * 1000;
+      await admin.signIn("admin", NEW_ADMIN_PASSWORD);
+      await admin.post(API_ROUTES.secondFactor, { code: currentCode(secret, plane.clock.now) });
+      expect((await stored()).installDomain).toBe("apps.example.test");
+
+      await remember({ domain: "" });
+      expect((await stored()).installDomain).toBeNull();
+    });
+
+    it("takes a domain's length and nothing beside it, leaving the rest of the preferences alone", async () => {
+      await save();
+      expect((await remember({ domain: "x".repeat(VIEW_LIMITS.domainCharacters + 1) })).statusCode).toBe(400);
+      expect((await remember({ domain: "apps.example.test", host: "h1" })).statusCode).toBe(400);
+      expect((await remember({})).statusCode).toBe(400);
+      expect((await stored()).installDomain).toBeNull();
+      expect((await remember({ domain: "apps.example.test" })).statusCode).toBe(200);
+      expect((await stored()).views).toHaveLength(1);
+    });
   });
 
   it("refuses a board that leaves out a column, repeats one, or shows none", async () => {
@@ -128,7 +211,7 @@ describe("a person's own views and board", () => {
       ["no record at all", "null"],
     ])("treats %s as nothing saved, and can save over it", async (_name, text) => {
       writeStored(text);
-      expect(await stored()).toEqual({ views: [], board: null });
+      expect(await stored()).toEqual({ views: [], board: null, hostCards: {}, installDomain: null });
       expect((await save()).statusCode).toBe(200);
       expect((await stored()).views).toHaveLength(1);
     });

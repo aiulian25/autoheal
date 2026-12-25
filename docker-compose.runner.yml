@@ -19,8 +19,9 @@ services:
     volumes:
       # Root-equivalent. ":ro" would not make the API read-only, so it is not pretended here.
       - /var/run/docker.sock:/var/run/docker.sock
-      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait.
-      - /:/host/root:ro
+      # The host's own files, read-only: its name, disk usage, and whether a reboot or updates wait. "rslave" follows a
+      # disk the host mounts later.
+      - /:/host/root:ro,rslave
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 192m

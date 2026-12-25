@@ -1,6 +1,5 @@
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useState } from "react";
 import {
   API_ROUTES,
   apiPath,
@@ -22,9 +21,17 @@ import {
   type LifecycleStatus,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE, type BandFact, type BandTone } from "../components/confirm-band.js";
 import { ErrorNotice, Loading, TimeAgo } from "../components/common.js";
-import { Icon } from "../components/icons.js";
+import { Icon, type IconName } from "../components/icons.js";
+import {
+  SelectAll,
+  SelectedCount,
+  toggledAll,
+  UpdateCardHead,
+  UpdateFold,
+  UpdateNote,
+} from "../components/update-card.js";
 import { JOB_REFRESH_MILLISECONDS, REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { day } from "../format.js";
 import { liveAware } from "../live-health.js";
@@ -118,6 +125,42 @@ function Lifecycle({ lifecycle }: { lifecycle: LifecycleView | null }) {
   return <p className={`notice ${LIFECYCLE_NOTICES[status]}`}>{text}</p>;
 }
 
+/** The reboot a package asks for, asked by its button: every container on the host stops and starts again. */
+export function RebootBand({
+  hostLabel,
+  onCancel,
+  onConfirm,
+}: {
+  hostLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const text = TEXT.hostPackages.ask;
+  return (
+    <ConfirmBand
+      title={text.reboot(hostLabel)}
+      tone={BAND_TONE.warning}
+      icon="power"
+      warning={text.rebootMeans}
+      confirmLabel={text.rebootButton}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />
+  );
+}
+
+const PACKAGE_ASK = { install: "install", repair: "repair", remove: "remove" } as const;
+type PackageAsk = (typeof PACKAGE_ASK)[keyof typeof PACKAGE_ASK];
+interface PackageQuestion {
+  title: string;
+  tone: BandTone;
+  icon: IconName;
+  facts: BandFact[];
+  warning?: string;
+  confirmLabel: string;
+  go: () => void;
+}
+
 /**
  * The reboot warning, where the host's page starts: what waits for a reboot, the reboot itself where the
  * host's .env allows it, and hiding the warning until the page is opened again. While the host has yet to say whether
@@ -126,7 +169,7 @@ function Lifecycle({ lifecycle }: { lifecycle: LifecycleView | null }) {
 export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel: string }) {
   const packages = useHostPackages(hostId);
   const run = useHostPackageJob(hostId);
-  const asking = useAskInPlace();
+  const [asking, setAsking] = useState(false);
   const busy = useHostPackageBusy(hostId, packages.data, packages.isError);
   const [hidden, setHidden] = useState(false);
   const view = packages.data;
@@ -134,9 +177,6 @@ export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel
     return null;
   }
   const needed = needsRebootNow(view);
-  const reboot = () => {
-    asking.confirm(TEXT.hostPackages.confirmReboot(hostLabel), () => run.mutate(NEEDED_REBOOT));
-  };
   const details = needed
     ? TEXT.hostPackages.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null)
     : TEXT.hostPackages.waitingForHostCheck;
@@ -152,12 +192,21 @@ export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel
         <p>{TEXT.hostPackages.rebootWarning}</p>
         {details !== "" && <p className="small muted">{details}</p>}
         {rebootLine !== undefined && rebootLine !== null && <p className="small">{rebootLine}</p>}
-        {needed && asking.question}
+        {needed && asking && (
+          <RebootBand
+            hostLabel={hostLabel}
+            onCancel={() => setAsking(false)}
+            onConfirm={() => {
+              setAsking(false);
+              run.mutate(NEEDED_REBOOT);
+            }}
+          />
+        )}
         <ErrorNotice error={run.error} />
       </div>
       <div className="banner-actions">
         {needed && mayChangePackages(view) && (
-          <button type="button" disabled={busy} onClick={reboot}>
+          <button type="button" disabled={busy} onClick={() => setAsking(true)}>
             {TEXT.hostPackages.rebootNow}
           </button>
         )}
@@ -197,46 +246,33 @@ function packagesLine(view: HostPackagesView, overSsh: boolean): string {
     : text.someWaitForYou(window.windowStart, window.windowEnd);
 }
 
-// When the list is from, and what it found; nothing where the host's .env keeps its packages off.
+// Under the card's title: how many of the listed are security fixes, and when the list is from. Nothing of a check
+// where the host's .env keeps its packages off.
 function CheckedLine({ view }: { view: HostPackagesView }) {
+  const text = TEXT.hostPackages;
   if (view.facts === null || view.facts.setting === HOST_PACKAGES.off) {
     return null;
   }
   if (view.checkedAt === null) {
-    const checking = view.running?.action === JOB_ACTION.checkPackages;
-    return <p className="muted small">{checking ? TEXT.hostPackages.firstCheck : TEXT.hostPackages.notChecked}</p>;
+    return <>{view.running?.action === JOB_ACTION.checkPackages ? text.firstCheck : text.notChecked}</>;
   }
+  const security = view.packages.filter((item) => item.security).length;
   return (
-    <p className="small">
-      <span className="muted">
-        {TEXT.hostPackages.checked} <TimeAgo timestamp={view.checkedAt} />
-        {TEXT.separator}
-      </span>
-      {view.packages.length === 0 ? TEXT.hostPackages.upToDate : TEXT.hostPackages.available(view.packages.length)}
-    </p>
-  );
-}
-
-/** One card's buttons, sent up to the bar the page keeps in view: whose they are, and how many they reach. */
-export function UpdateActions({
-  into,
-  title,
-  ticked,
-  children,
-}: {
-  into: HTMLElement | null | undefined;
-  title: string;
-  ticked: number;
-  children: ReactNode;
-}) {
-  if (into === null || into === undefined) return null;
-  return createPortal(
-    <span className="action-group">
-      <strong>{title}</strong>
-      <span className="muted">{TEXT.hostContainers.bulk.ticked(ticked)}</span>
-      {children}
-    </span>,
-    into,
+    <>
+      {security > 0 && (
+        <>
+          <span className="security-count">{text.securityFixes(security)}</span>
+          {TEXT.separator}
+        </>
+      )}
+      {TEXT.updateCard.checked} <TimeAgo timestamp={view.checkedAt} />
+      {view.packages.length === 0 && (
+        <>
+          {TEXT.separator}
+          <span>{text.upToDate}</span>
+        </>
+      )}
+    </>
   );
 }
 
@@ -246,18 +282,13 @@ export function UpdateActions({
  * longer needed, a run as a terminal shows it, and what changed this week. The host's runner has the last
  * word on every job.
  */
-export function HostPackages({
-  hostId,
-  actionsIn,
-}: {
-  hostId: string;
-  // Where the install button goes when a page keeps its buttons in a bar; without one it stays on the card's foot.
-  actionsIn?: HTMLElement | null;
-}) {
+export function HostPackages({ hostId }: { hostId: string }) {
   const packages = useHostPackages(hostId);
-  const asking = useAskInPlace();
+  // An install, a repair or a removal waits for a yes, under the card's buttons.
+  const [asking, setAsking] = useState<PackageAsk | null>(null);
+  const host = useQuery(hostsQuery).data?.find(({ id }) => id === hostId);
   // Where its package setting lives: a runner's .env, or an SSH host's own card.
-  const overSsh = useQuery(hostsQuery).data?.find((host) => host.id === hostId)?.kind === HOST_KIND.ssh;
+  const overSsh = host?.kind === HOST_KIND.ssh;
   const run = useHostPackageJob(hostId);
   const busy = useHostPackageBusy(hostId, packages.data, packages.isError);
   const [unticked, setUnticked] = useState<ReadonlySet<string>>(new Set());
@@ -300,25 +331,80 @@ export function HostPackages({
             ),
         }
       : null;
-  const removeUnused = () => {
-    const lines = view.removable.map(({ name, installed }) => `${name} ${installed}`);
-    asking.confirm(text.confirmRemove(lines), () => ask(JOB_ACTION.autoremovePackages, []));
+  const names = view.packages.map(({ name }) => name);
+  const hostLabel = host?.label ?? "";
+  const total = view.packages.length;
+  const every = selected.length === total;
+  const questions: Record<PackageAsk, PackageQuestion> = {
+    [PACKAGE_ASK.install]: {
+      title: every ? text.ask.installAll(total, hostLabel) : text.ask.installSome(selected.length, total, hostLabel),
+      tone: BAND_TONE.warning,
+      icon: "download",
+      facts: every
+        ? [{ tone: FACT_TONE.now, fact: text.ask.everyOne }]
+        : [
+            { tone: FACT_TONE.now, fact: text.ask.ticked(selected) },
+            { tone: FACT_TONE.kept, fact: text.ask.leftOut(total - selected.length) },
+          ],
+      confirmLabel: every ? text.ask.installAllButton(total) : text.ask.installSomeButton(selected.length),
+      go: () => ask(JOB_ACTION.upgradePackages, selected),
+    },
+    [PACKAGE_ASK.repair]: {
+      title: text.ask.repair(hostLabel),
+      tone: BAND_TONE.warning,
+      icon: "rotateCw",
+      facts: [],
+      warning: text.ask.repairMeans,
+      confirmLabel: text.ask.repairButton,
+      go: () => ask(JOB_ACTION.repairPackages, []),
+    },
+    [PACKAGE_ASK.remove]: {
+      title: text.ask.remove(view.removable.length, hostLabel),
+      tone: BAND_TONE.danger,
+      icon: "trash",
+      facts: [
+        {
+          tone: FACT_TONE.goes,
+          fact: text.ask.removeGoes(view.removable.map(({ name, installed }) => `${name} ${installed}`)),
+        },
+        { tone: FACT_TONE.now, fact: text.ask.removeWhy },
+      ],
+      confirmLabel: text.ask.removeButton(view.removable.length),
+      go: () => ask(JOB_ACTION.autoremovePackages, []),
+    },
   };
-  const tonight = selected.every((name) => view.automatic.includes(name));
-  const install = selection !== null && (
-    <button
-      type="button"
-      disabled={busy || selected.length === 0}
-      onClick={() => ask(JOB_ACTION.upgradePackages, selected)}
-    >
-      {tonight ? text.installNowInstead : text.installNow}
-    </button>
-  );
+  // Nothing left to install or remove by the time it would be answered: nothing to ask.
+  const stillAsked =
+    asking !== null &&
+    !(asking === PACKAGE_ASK.install && selected.length === 0) &&
+    !(asking === PACKAGE_ASK.remove && view.removable.length === 0);
+  const question = stillAsked ? questions[asking] : null;
+  const following = isChangingJob(followedJob);
   return (
-    <section className="card update-card" aria-labelledby="host-packages-title">
+    <section
+      className={`card update-card packages${total > 0 ? " waiting" : ""}`}
+      aria-labelledby="host-packages-title"
+    >
+      <UpdateCardHead
+        icon="server"
+        titleId="host-packages-title"
+        title={text.title}
+        count={total}
+        line={<CheckedLine view={view} />}
+      >
+        {selection !== null && (
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || selected.length === 0}
+            onClick={() => setAsking(PACKAGE_ASK.install)}
+          >
+            {text.review(selected.length)}
+            <Icon name="arrowRight" />
+          </button>
+        )}
+      </UpdateCardHead>
       <div className="update-card-body">
-        <h3 id="host-packages-title">{text.title}</h3>
-        <p className="update-card-line">{packagesLine(view, overSsh)}</p>
         {view.lifecycle !== null && view.lifecycle.status !== LIFECYCLE_STATUS.supported && (
           <Lifecycle lifecycle={view.lifecycle} />
         )}
@@ -326,32 +412,44 @@ export function HostPackages({
           <div className="notice warning row spread">
             <span>{text.needsRepair}</span>
             {canChange && (
-              <button type="button" disabled={busy} onClick={() => ask(JOB_ACTION.repairPackages, [])}>
+              <button type="button" disabled={busy} onClick={() => setAsking(PACKAGE_ASK.repair)}>
                 {text.repair}
               </button>
             )}
           </div>
         )}
         {view.refreshProblem !== null && <p className="notice warning">{text.notRefreshed(view.refreshProblem)}</p>}
-        {isChangingJob(followedJob) ? (
-          <PackageRun job={followedJob} view={view} onBack={() => setFollowed(null)} />
-        ) : (
-          <PackageRows view={view} packages={view.packages} selection={selection} />
-        )}
-        {view.packages.length === 0 && !isChangingJob(followedJob) && <CheckedLine view={view} />}
-        {view.keptBack.length > 0 && (
-          <details className="fold">
-            <summary className="small">{text.keptBack(view.keptBack.length)}</summary>
-            <PackageRows view={view} packages={view.keptBack} selection={null} />
-          </details>
-        )}
-        {view.removable.length > 0 && (
-          <Removable packages={view.removable} canRemove={canChange} busy={busy} onRemove={removeUnused} />
-        )}
+        {following && <PackageRun job={followedJob} view={view} onBack={() => setFollowed(null)} />}
         {isWaiting(view.running) && <p className="muted small">{text.running}</p>}
+      </div>
+      {!following && selection !== null && (
+        <SelectAll
+          total={total}
+          ticked={selected.length}
+          disabled={busy}
+          column={text.type}
+          onToggle={() => setUnticked(toggledAll(names, unticked))}
+        />
+      )}
+      {!following && <PackageRows view={view} packages={view.packages} selection={selection} />}
+      <UpdateNote>{packagesLine(view, overSsh)}</UpdateNote>
+      {view.keptBack.length > 0 && (
+        <UpdateFold icon="clock" title={text.keptBack(view.keptBack.length)}>
+          <p className="small muted">{text.keptBackWhy}</p>
+          <PackageRows view={view} packages={view.keptBack} selection={null} />
+        </UpdateFold>
+      )}
+      {view.removable.length > 0 && (
+        <Removable
+          packages={view.removable}
+          canRemove={canChange}
+          busy={busy}
+          onRemove={() => setAsking(PACKAGE_ASK.remove)}
+        />
+      )}
+      <div className="update-card-body">
         {history && (
           <div className="package-history stack">
-            {view.packages.length > 0 && <CheckedLine view={view} />}
             {view.lifecycle?.status === LIFECYCLE_STATUS.supported && <Lifecycle lifecycle={view.lifecycle} />}
             <RecentJobs jobs={view.recent} />
             {view.facts !== null && managerOf(view) === HOST_PACKAGE_MANAGER.apt && (
@@ -360,18 +458,29 @@ export function HostPackages({
           </div>
         )}
       </div>
-      {install !== false && (
-        <UpdateActions into={actionsIn} title={text.title} ticked={selected.length}>
-          {install}
-        </UpdateActions>
-      )}
       <footer className="update-card-foot">
-        {actionsIn === undefined && install}
         <button type="button" className="link" aria-expanded={history} onClick={() => setHistory(!history)}>
+          <Icon name="history" />
           {text.whatChanged}
         </button>
+        {selection !== null && <SelectedCount ticked={selected.length} total={total} />}
       </footer>
-      {asking.question}
+      {question !== null && (
+        <ConfirmBand
+          key={asking}
+          title={question.title}
+          tone={question.tone}
+          icon={question.icon}
+          facts={question.facts}
+          {...(question.warning === undefined ? {} : { warning: question.warning })}
+          confirmLabel={question.confirmLabel}
+          onCancel={() => setAsking(null)}
+          onConfirm={() => {
+            setAsking(null);
+            question.go();
+          }}
+        />
+      )}
       <ErrorNotice error={run.error ?? packages.error} />
     </section>
   );

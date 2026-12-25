@@ -24,23 +24,12 @@
   right: 0;
   /* Over the host's sticky tabs, which come after it on the page; under a terminal filling the window. */
   z-index: 10;
-  width: min(470px, 86vw);
-  padding: 14px 16px;
+  width: min(560px, 86vw);
+  /* The band's own wash is see-through: it sits on the surface, over the page under it. */
   background: var(--surface);
-  border: var(--border-width) solid var(--border);
-  border-radius: var(--radius-large);
+  border-radius: var(--radius);
   box-shadow: 0 18px 40px rgb(0 0 0 / 0.45);
   animation: power-pop 0.25s ease-out;
-}
-
-.power-confirm p {
-  margin: 0 0 12px;
-  line-height: 1.45;
-}
-
-.power-confirm-buttons {
-  display: flex;
-  gap: 8px;
 }
 
 .power-strip {

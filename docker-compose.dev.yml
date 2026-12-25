@@ -25,7 +25,7 @@ services:
       - join:/join
       - ${DEV_CERTS_DIRECTORY:-./certs}:/certs:ro
       - /var/run/docker.sock:/var/run/docker.sock
-      - /:/host/root:ro
+      - /:/host/root:ro,rslave
       - ${HOME_ASSISTANT_CONFIG_PATH:-/dev/null}:/ha-config:ro,rslave
     tmpfs: [/tmp:size=64m]
     mem_limit: 704m

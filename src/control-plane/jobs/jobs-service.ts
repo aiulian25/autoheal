@@ -492,12 +492,13 @@ export class JobsService {
         outcome: result.outcome,
         output: result.output,
         recoveryBackupId: job.action === JOB_ACTION.restoreContainer ? (result.recoveryBackupId ?? null) : null,
+        tagEnding: job.action === JOB_ACTION.changeTag ? (result.tagEnding ?? null) : null,
       })
       .where(eq(jobs.id, job.id))
       .returning()
       .get()!;
     if (job.taskId !== null) {
-      this.recordEnd(job, result.succeeded, result.outcome);
+      this.recordEnd(finished, result.succeeded, result.outcome);
     }
     // Settled before, as given up on or as cut short, its work on the task ended then: the task was handed back and
     // let go, and may be someone's work again since. What is known after all changes it only by what it shows done.
@@ -678,6 +679,8 @@ export class JobsService {
       succeeded,
       outcome,
       jobId: job.id,
+      // A change of tag: the version asked for and how it ended, so its line says which kind of end it was.
+      ...(job.action === JOB_ACTION.changeTag ? { tag: job.targetTag, ending: job.tagEnding } : {}),
     });
     if (UPDATE_ACTIONS.has(job.action) && succeeded) {
       this.tasks.setByAutoheal(taskId, { status: TASK_STATUS.done });

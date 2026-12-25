@@ -163,8 +163,9 @@ function serve() {
     vi.fn(async (url: string, init?: RequestInit) => {
       const headers = { "content-type": "application/json" };
       if (url === API_ROUTES.accountViewPreferences || url === API_ROUTES.accountBoardArrangement) {
-        if (init?.method === "PUT") preferences = { views: [], board: JSON.parse(String(init.body)) };
-        if (init?.method === "DELETE") preferences = { views: [], board: null };
+        if (init?.method === "PUT")
+          preferences = { views: [], board: JSON.parse(String(init.body)), hostCards: {}, installDomain: null };
+        if (init?.method === "DELETE") preferences = { views: [], board: null, hostCards: {}, installDomain: null };
         if (init?.method !== undefined && init.method !== "GET") boardWrites.push(init.method);
         return new Response(JSON.stringify(preferences), { headers });
       }
@@ -173,7 +174,7 @@ function serve() {
   );
 }
 
-let preferences: ViewPreferences = { views: [], board: null };
+let preferences: ViewPreferences = { views: [], board: null, hostCards: {}, installDomain: null };
 let boardWrites: string[] = [];
 
 function renderBoard() {
@@ -233,7 +234,7 @@ describe("the board", () => {
     const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
 
     afterEach(() => {
-      preferences = { views: [], board: null };
+      preferences = { views: [], board: null, hostCards: {}, installDomain: null };
       boardWrites = [];
     });
 
@@ -255,6 +256,8 @@ describe("the board", () => {
       preferences = {
         views: [],
         board: { order: ["needsYou", "done", "noticed", "autoheal"], hidden: ["autoheal"] },
+        hostCards: {},
+        installDomain: null,
       };
       renderBoard();
       await screen.findByRole("region", { name: "Done" });
@@ -301,6 +304,8 @@ describe("the board", () => {
       preferences = {
         views: [],
         board: { order: ["noticed", "autoheal", "needsYou", "done"], hidden: ["noticed", "autoheal", "done"] },
+        hostCards: {},
+        installDomain: null,
       };
       renderBoard();
       fireEvent.click(await screen.findByRole("button", { name: text.open }));

@@ -227,8 +227,12 @@ describe("a container's files, in the dashboard", () => {
     await waitFor(() => expect(asked).toContainEqual({ operation: "rename", path: "/notes.txt", to: "/todo.txt" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
-    const removing = screen.getByRole("group", { name: "Remove /notes.txt? A folder goes with everything in it." });
-    fireEvent.click(within(removing).getByRole("button", { name: TEXT.yes }));
+    const removing = screen.getByRole("group", { name: "Remove notes.txt?" });
+    expect(within(removing).getByText("goes: /notes.txt")).toBeTruthy();
+    // A file, not a folder: nothing more goes with it.
+    expect(within(removing).queryByRole("note")).toBeNull();
+    expect(asked).not.toContainEqual({ operation: "remove", path: "/notes.txt" });
+    fireEvent.click(within(removing).getByRole("button", { name: "Remove file" }));
     await waitFor(() => expect(asked).toContainEqual({ operation: "remove", path: "/notes.txt" }));
 
     const upload = screen.getByLabelText("Upload");
@@ -236,5 +240,20 @@ describe("a container's files, in the dashboard", () => {
     await waitFor(() =>
       expect(asked).toContainEqual({ operation: "write", path: "/hello.txt", content: base64FromText("hello") }),
     );
+
+    // An upload over a file that is there asks first, and a no writes nothing.
+    const over = { operation: "write", path: "/notes.txt", content: base64FromText("new") };
+    fireEvent.change(upload, { target: { files: [new File(["new"], "notes.txt")] } });
+    const replacing = await screen.findByRole("group", { name: "Replace notes.txt?" });
+    expect(within(replacing).getByText("goes: what /notes.txt holds now")).toBeTruthy();
+    fireEvent.click(within(replacing).getByRole("button", { name: "Cancel" }));
+    expect(asked).not.toContainEqual(over);
+    fireEvent.change(upload, { target: { files: [new File(["new"], "notes.txt")] } });
+    fireEvent.click(
+      within(await screen.findByRole("group", { name: "Replace notes.txt?" })).getByRole("button", {
+        name: "Replace file",
+      }),
+    );
+    await waitFor(() => expect(asked).toContainEqual(over));
   });
 });

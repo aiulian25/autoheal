@@ -19,7 +19,7 @@ import {
   type JarvisView,
 } from "../../../src/shared/jarvis.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { CopyButton, ErrorNotice, TimeAgo } from "../components/common.js";
 import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { timeOfDay } from "../format.js";
@@ -334,7 +334,7 @@ function OwnAutomations({ view, secret, onTest, testing, sent }: OwnProps) {
 /** The assistant in Home Assistant: three steps to set it up, a test question that proves answers come back, and what it may ask. */
 export function JarvisCard() {
   const queryClient = useQueryClient();
-  const inPlace = useAskInPlace();
+  const inPlace = useConfirmBand();
   const refresh = () => queryClient.invalidateQueries({ queryKey: jarvisQuery.queryKey });
   const [secret, setSecret] = useState<string | null>(null);
   const [sent, setSent] = useState<{ delivered: boolean } | null>(null);
@@ -379,7 +379,7 @@ export function JarvisCard() {
   const view = jarvis.data;
   if (view === undefined) return <ErrorNotice error={jarvis.error} />;
   const confirmDisconnect = () => {
-    inPlace.confirm(text.disconnectConfirm(view.name), () => disconnect.mutate());
+    inPlace.ask(text.disconnectConfirm(view.name), text.disconnect, () => disconnect.mutate());
   };
   return (
     <SettingsFold
@@ -481,7 +481,7 @@ export function JarvisCard() {
           </button>
         </div>
       )}
-      {inPlace.question}
+      {inPlace.bandAt()}
       <ErrorNotice error={connect.error ?? testQuestion.error ?? test.error ?? pause.error ?? disconnect.error} />
     </SettingsFold>
   );

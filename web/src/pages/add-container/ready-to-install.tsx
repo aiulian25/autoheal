@@ -1,5 +1,9 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { type HostView } from "../../../../src/shared/api.js";
+import { API_ROUTES, type HostView } from "../../../../src/shared/api.js";
+import type { ViewPreferences } from "../../../../src/shared/view-preferences.js";
+import { api } from "../../api-client.js";
+import { viewPreferencesQuery } from "../../queries.js";
 import {
   composeOf,
   databaseNameOf,
@@ -15,7 +19,6 @@ import { Loading, PlainText } from "../../components/common.js";
 import { TEXT } from "../../constants.js";
 import { RunnerBehind, isRunnerHost } from "../runner-behind.js";
 import {
-  rememberedDomain,
   withDomain,
   identityRow,
   versionName,
@@ -30,7 +33,6 @@ import {
   togglePublish,
   toggleNetwork,
   restartOptions,
-  rememberDomain,
   lanAddressOf,
 } from "./install-options.js";
 import { ChoiceRow, Row, TextEditor, Choices } from "./choices.js";
@@ -80,12 +82,25 @@ export function ReadyToInstall({
 }) {
   const { spec } = draft;
   const [showFiles, setShowFiles] = useState(false);
-  const [domain, setDomain] = useState(draft.baseUrlVariable === null ? "" : rememberedDomain());
+  const queryClient = useQueryClient();
+  // The domain the person's account remembers from the last install, offered until another is typed here.
+  const remembered = useQuery(viewPreferencesQuery).data?.installDomain ?? "";
+  const [typed, setTyped] = useState<string | null>(null);
+  const domain = draft.baseUrlVariable === null ? "" : (typed ?? remembered);
   useEffect(() => {
-    if (draft.baseUrlVariable !== null && domain !== "")
-      onChange(withDomain(spec, draft.baseUrlVariable, `${spec.slug}.${domain}`));
-    // Once, as it opens, from the domain this browser remembers.
-  }, []);
+    if (draft.baseUrlVariable !== null && typed === null && remembered !== "")
+      onChange(withDomain(spec, draft.baseUrlVariable, `${spec.slug}.${remembered}`));
+    // Once it is known, and only while nothing was typed over it.
+  }, [remembered]);
+  // Kept with the account, and only once the install is asked for: a domain typed and abandoned is kept nowhere.
+  const remember = useMutation({
+    mutationFn: (used: string) => api<ViewPreferences>("PUT", API_ROUTES.accountInstallDomain, { domain: used }),
+    onSuccess: (saved) => queryClient.setQueryData(viewPreferencesQuery.queryKey, saved),
+  });
+  const install = () => {
+    if (typed !== null && typed !== remembered) remember.mutate(typed);
+    onInstall();
+  };
   const blocked = checks.some(isBlocking) || checks.length === 0;
   const who = identityRow(draft);
   const reach = reachOf(spec, draft, domain, host.health?.address ?? null);
@@ -221,11 +236,10 @@ export function ReadyToInstall({
                         label={text.domain}
                         initial={domain}
                         close={close}
-                        onSave={(typed) => {
-                          setDomain(typed);
-                          rememberDomain(typed);
+                        onSave={(saved) => {
+                          setTyped(saved);
                           onChange(
-                            withDomain(spec, draft.baseUrlVariable!, typed === "" ? "" : `${spec.slug}.${typed}`),
+                            withDomain(spec, draft.baseUrlVariable!, saved === "" ? "" : `${spec.slug}.${saved}`),
                           );
                         }}
                       />
@@ -285,7 +299,7 @@ export function ReadyToInstall({
         <button type="button" className="link" onClick={() => setShowFiles(!showFiles)}>
           {showFiles ? text.hideFiles : text.showFiles}
         </button>
-        <button type="button" className="primary" disabled={blocked || checking || installing} onClick={onInstall}>
+        <button type="button" className="primary" disabled={blocked || checking || installing} onClick={install}>
           {text.install}
         </button>
       </div>

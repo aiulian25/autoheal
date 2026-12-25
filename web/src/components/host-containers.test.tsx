@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type HostView, type StackRestartView } from "../../../src/shared/api.js";
 import { containerUsage } from "../../../test/support/inventory.js";
@@ -81,6 +82,7 @@ describe("the sidecar runner's own row", () => {
     const row = (await screen.findByRole("button", { name: "autoheal" })).closest("tr")!;
 
     fireEvent.click(within(row).getByRole("button", { name: TEXT.ssh.updateRunner }));
+    sayYesToBand();
 
     await sent(fetch, apiPath(API_ROUTES.hostActions, { hostId: "h1" }), "POST", { action: "update_runner" });
     expect(await within(row).findByText(TEXT.hostContainers.runnerUpdating)).toBeTruthy();
@@ -239,6 +241,11 @@ describe("a host's containers and what each does", () => {
     // One stopped and one running but unhealthy: only one of the three is up.
     expect(within(header).getByText("1 of 3 up")).toBeTruthy();
     fireEvent.click(within(header).getByRole("button", { name: "Restart stack attic" }));
+    // A restart of the whole stack waits for a yes, under its header, naming what it restarts.
+    const question = within(header).getByRole("group", { name: "Restart stack attic?" });
+    expect(within(question).getByText("restarts 3: attic, attic-postgres, attic-redis")).toBeTruthy();
+    expect(fetch).not.toHaveBeenCalledWith(restartPath, expect.objectContaining({ method: "POST" }));
+    fireEvent.click(within(question).getByRole("button", { name: "Restart stack" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith(restartPath, expect.objectContaining({ method: "POST" })));
     expect(await within(header).findByText("Restarting attic-postgres, 1 of 3")).toBeTruthy();
     expect((within(header).getByRole("button", { name: "Restart stack attic" }) as HTMLButtonElement).disabled).toBe(
@@ -325,8 +332,22 @@ describe("a host's containers and what each does", () => {
     const button = (name: string) => within(parked).getByRole("button", { name }) as HTMLButtonElement;
     expect(button("Start BentoPDF-autoheal-old").disabled).toBe(false);
     fireEvent.click(button("Remove BentoPDF-autoheal-old"));
-    const question = screen.getByRole("group", { name: "Remove BentoPDF-autoheal-old? Volumes are kept." });
-    fireEvent.click(within(question).getByRole("button", { name: TEXT.yes }));
+    // Asked in a band directly under that row, which says what goes and what is kept, with the safe answer in hand.
+    const question = screen.getByRole("group", { name: "Remove BentoPDF-autoheal-old?" });
+    expect(parked.nextElementSibling?.contains(question)).toBe(true);
+    expect(parked.className).toContain("asked-first");
+    expect(within(question).getByText(TEXT.actions.askBand.goesContainer)).toBeTruthy();
+    expect(within(question).getByText(TEXT.actions.askBand.keptIts)).toBeTruthy();
+    expect(document.activeElement).toBe(within(question).getByRole("button", { name: TEXT.actions.askBand.cancel }));
+    fireEvent.click(within(question).getByRole("button", { name: TEXT.actions.askBand.cancel }));
+    expect(screen.queryByRole("group", { name: "Remove BentoPDF-autoheal-old?" })).toBeNull();
+    expect(parked.className).not.toContain("asked-first");
+    fireEvent.click(button("Remove BentoPDF-autoheal-old"));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Remove BentoPDF-autoheal-old?" })).getByRole("button", {
+        name: "Remove BentoPDF-autoheal-old",
+      }),
+    );
     const actions = apiPath(API_ROUTES.containerActions, { hostId: "h1", containerName: "BentoPDF-autoheal-old" });
     await sent(fetch, actions, "POST", { action: "remove" });
   });
@@ -379,6 +400,13 @@ describe("a host's containers and what each does", () => {
     expect(within(runner).queryByText(/looks at it again/)).toBeNull();
 
     fireEvent.click(within(bento).getByRole("button", { name: text.resetLabel("BentoPDF") }));
+    // Under its row, in amber: a reset lets Autoheal restart it by itself again.
+    const question = screen.getByRole("group", { name: "Reset the restarts of BentoPDF?" });
+    expect(bento.nextElementSibling?.contains(question)).toBe(true);
+    expect(bento.className).toContain("asked-first");
+    expect(within(question).getByRole("note").textContent).toBe(TEXT.actions.askBand.resetMeans);
+    expect(fetch).not.toHaveBeenCalledWith(resetPath, expect.objectContaining({ method: "POST" }));
+    fireEvent.click(within(question).getByRole("button", { name: "Reset restarts" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith(resetPath, expect.objectContaining({ method: "POST" })));
     expect(await within(bento).findByText(/reset: clears with its next report/)).toBeTruthy();
     expect(within(bento).queryByRole("button", { name: text.resetLabel("BentoPDF") })).toBeNull();
@@ -455,4 +483,54 @@ it("opens networks and volumes in place of the list, keeps its ticks, and comes 
   fireEvent.click(within(shows).getByRole("button", { name: /^All/ }));
   expect(screen.getByRole("heading", { name: new RegExp(`^${TEXT.hostContainers.title}`) })).toBeTruthy();
   expect((screen.getByRole("checkbox", { name: "Tick attic" }) as HTMLInputElement).checked).toBe(true);
+});
+
+it("asks before restarting several ticked containers, and never before restarting one", async () => {
+  const fetch = serve({ [API_ROUTES.containers]: CONTAINERS });
+  show(<HostContainers host={alder(false)} />);
+  const restarts = () =>
+    fetch.mock.calls.filter(
+      ([, init]) => init?.method === "POST" && init.body === JSON.stringify({ action: "restart" }),
+    );
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Tick attic" }));
+  const bar = screen.getByRole("group", { name: TEXT.hostContainers.bulk.label });
+  fireEvent.click(within(bar).getByRole("button", { name: TEXT.hostContainers.bulk.buttons.restart(1) }));
+  expect(screen.queryByRole("group", { name: /^Restart/ })).toBeNull();
+  await waitFor(() => expect(restarts()).toHaveLength(1));
+
+  // The bar's ticks clear once it has asked: both are ticked afresh.
+  await waitFor(() =>
+    expect((screen.getByRole("checkbox", { name: "Tick attic" }) as HTMLInputElement).checked).toBe(false),
+  );
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tick attic" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tick BentoPDF" }));
+  const both = await within(bar).findByRole("button", { name: TEXT.hostContainers.bulk.buttons.restart(2) });
+  await waitFor(() => expect((both as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(both);
+  const question = screen.getByRole("group", { name: "Restart 2 containers?" });
+  expect(question.className).toContain("ask-band-warning");
+  expect(within(question).getByText(/attic.*BentoPDF/)).toBeTruthy();
+  expect(within(question).getByRole("note").textContent).toBe(TEXT.actions.askBand.restartMeans);
+  expect(restarts()).toHaveLength(1);
+  fireEvent.click(within(question).getByRole("button", { name: "Restart 2" }));
+  await waitFor(() => expect(restarts()).toHaveLength(3));
+});
+
+it("asks about several ticked containers under the bar that acts on them, naming each", async () => {
+  serve({ [API_ROUTES.containers]: CONTAINERS });
+  show(<HostContainers host={alder(false)} />);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Tick attic" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tick BentoPDF" }));
+  const bar = screen.getByRole("group", { name: TEXT.hostContainers.bulk.label });
+  fireEvent.click(within(bar).getByRole("button", { name: TEXT.hostContainers.bulk.buttons.remove(2) }));
+
+  const question = screen.getByRole("group", { name: TEXT.actions.askBand.remove.titleMany(2) });
+  expect(bar.nextElementSibling).toBe(question);
+  expect(within(question).getByText(/^goes: .*attic/)).toBeTruthy();
+  expect(within(question).getByText(/^goes: .*BentoPDF/)).toBeTruthy();
+  expect(within(question).getByText(TEXT.actions.askBand.keptTheirs)).toBeTruthy();
+  // No row is marked: the question is about them all.
+  expect(document.querySelector("tr.asked-first")).toBeNull();
+  fireEvent.keyDown(question, { key: "Escape" });
+  expect(screen.queryByRole("group", { name: TEXT.actions.askBand.remove.titleMany(2) })).toBeNull();
 });

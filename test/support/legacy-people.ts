@@ -24,7 +24,9 @@ export const withoutOnePersonRule = (handle: DatabaseHandle) => handle.sqlite.ex
 export const BEFORE_ONE_PERSON = onePersonMigration.version - 1;
 
 // What schemas since then added to tables that file already had: bringing it up to date adds each again.
-const ADDED_SINCE = "ALTER TABLE login_attempts DROP COLUMN step; DROP INDEX network_flows_by_pair;";
+const ADDED_SINCE =
+  "ALTER TABLE login_attempts DROP COLUMN step; DROP INDEX network_flows_by_pair; DROP TABLE checkpoint_exceptions; " +
+  "ALTER TABLE jobs DROP COLUMN tag_ending;";
 
 /** A file made now, put back as that schema left it: no rule against a second person, grants and delegated jobs kept. */
 export function asBeforeOnePerson(handle: DatabaseHandle) {

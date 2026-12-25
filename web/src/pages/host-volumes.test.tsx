@@ -95,13 +95,16 @@ const headed = (
   </>
 );
 
+let client: QueryClient;
 function show(element = headed) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(SESSION_QUERY_KEY, session);
   render(<QueryClientProvider client={client}>{element}</QueryClientProvider>);
 }
 const ready = () => screen.findByRole("region", { name: /Volumes/ });
 const row = (text: string) => screen.getByText(text).closest("tr")!;
+// The question that waits for a yes, by what it asks.
+const asked = (question: string) => screen.getByRole("group", { name: question });
 const removal = (names: string[], evenWithData = false) => ({
   url: ACTIONS_URL,
   body: { action: "remove_volumes", volumeRemoval: { names, evenWithData } },
@@ -136,7 +139,7 @@ describe("a host's volumes", () => {
     show();
     fireEvent.click(await screen.findByRole("button", { name: "Clean up 1 empty" }));
     await waitFor(() => expect(posts).toEqual([removal(["936121521c033724"])]));
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("group", { name: /^Remove/ })).toBeNull();
   });
 
   it("asks before removing data, saying how much, and only then says yes to the host", async () => {
@@ -144,17 +147,59 @@ describe("a host's volumes", () => {
     await ready();
     fireEvent.click(within(row("charon_data")).getByRole("button", { name: "Remove charon_data" }));
 
-    const question = screen.getByRole("alert");
-    expect(question.textContent).toContain("Remove charon_data? Its 1.2 GB goes for good.");
-    expect(question.textContent).toContain("Made by the Compose file of charon.");
+    // Under its own row, which is marked: what goes, whose it was and where, and that nothing brings it back.
+    const question = asked("Remove volume charon_data?");
+    expect(row("charon_data").nextElementSibling?.contains(question)).toBe(true);
+    expect(row("charon_data").className).toContain("asked-first");
+    expect(within(question).getByText("goes: its 1.2 GB")).toBeTruthy();
+    expect(within(question).getByText("Compose: charon · on OrionBx3")).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe("What it holds cannot be brought back.");
+    expect(document.activeElement).toBe(within(question).getByRole("button", { name: "Cancel" }));
     expect(posts).toEqual([]);
-    fireEvent.click(within(question).getByRole("button", { name: "Keep it" }));
-    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Remove volume charon_data?" })).toBeNull();
+    expect(row("charon_data").className).not.toContain("asked-first");
     expect(posts).toEqual([]);
 
     fireEvent.click(within(row("charon_data")).getByRole("button", { name: "Remove charon_data" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove, data and all" }));
+    fireEvent.click(
+      within(asked("Remove volume charon_data?")).getByRole("button", { name: "Remove volume and its data" }),
+    );
     await waitFor(() => expect(posts).toEqual([removal(["charon_data"], true)]));
+  });
+
+  it("still offers a look inside from the question, which stays while the volume is read", async () => {
+    look = {
+      error: null,
+      partial: false,
+      entries: [{ path: "config.json", folder: false, sizeBytes: 1, modifiedAt: 1 }],
+    };
+    show();
+    await ready();
+    fireEvent.click(within(row("charon_data")).getByRole("button", { name: "Remove charon_data" }));
+    fireEvent.click(within(asked("Remove volume charon_data?")).getByRole("button", { name: "Look inside" }));
+    const files = await screen.findByRole("group", { name: "What the volume holds" });
+    expect(within(files).getByText("config.json")).toBeTruthy();
+    expect(asked("Remove volume charon_data?")).toBeTruthy();
+    expect(posts).toEqual([]);
+  });
+
+  it("drops its question when a container is attached to the volume meanwhile", async () => {
+    show();
+    await ready();
+    fireEvent.click(within(row("charon_data")).getByRole("button", { name: "Remove charon_data" }));
+    asked("Remove volume charon_data?");
+    view = {
+      volumes: VOLUMES.map((each) =>
+        each.name === "charon_data"
+          ? { ...each, members: [{ name: "charon", running: true, destination: "/data" }] }
+          : each,
+      ),
+      lastJob: null,
+    };
+    await client.invalidateQueries();
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Remove volume charon_data?" })).toBeNull());
+    expect(posts).toEqual([]);
   });
 
   it("asks too about what was never counted, what has a name, and another tool's", async () => {
@@ -162,13 +207,20 @@ describe("a host's volumes", () => {
     await ready();
     const ask = (name: string, label: string) => {
       fireEvent.click(within(row(label)).getByRole("button", { name: `Remove ${name}` }));
-      const line = screen.getByRole("alert").textContent;
-      fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
-      return line;
+      const question = asked(`Remove volume ${name}?`);
+      const said = { text: question.textContent, yes: within(question).getAllByRole("button").at(-1)!.textContent };
+      fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+      return said;
     };
-    expect(ask("uncounted", "uncounted")).toContain("has not been counted");
-    expect(ask("old-backups", "old-backups")).toContain("It is empty, but someone may want it.");
-    expect(ask("other-tool-cache", "other-tool-cache")).toContain("Other Tool made it and may need it.");
+    const uncounted = ask("uncounted", "uncounted");
+    expect(uncounted.text).toContain("goes: what it holds, which has not been counted");
+    expect(uncounted.text).toContain("What it holds cannot be brought back.");
+    expect(uncounted.yes).toBe("Remove volume and its data");
+    const emptyNamed = ask("old-backups", "old-backups");
+    expect(emptyNamed.text).toContain("goes: the volume, which is empty");
+    expect(emptyNamed.text).toContain("It is empty, but someone may want it.");
+    expect(emptyNamed.yes).toBe("Remove volume");
+    expect(ask("other-tool-cache", "other-tool-cache").text).toContain("Other Tool made it and may need it.");
     expect(posts).toEqual([]);
   });
 
@@ -197,8 +249,36 @@ describe("a host's volumes", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Tick charon_data" }));
     expect(within(bar).queryByText("all empty, no question")).toBeNull();
     fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
-    expect(screen.getByRole("alert").textContent).toContain("Remove 2 volumes? Their 1.2 GB goes for good.");
+    // Asked under the bar that acts on them; no row is marked, and there is no single volume to look inside.
+    const question = asked("Remove 2 volumes?");
+    expect(bar.nextElementSibling).toBe(question);
+    expect(document.querySelector("tr.asked-first")).toBeNull();
+    expect(within(question).getByText("goes: 936121521c033724 and charon_data")).toBeTruthy();
+    expect(within(question).getByText("goes: 1.2 GB in the 2 counted")).toBeTruthy();
+    expect(within(question).getByText("on OrionBx3")).toBeTruthy();
+    expect(within(question).queryByRole("button", { name: "Look inside" })).toBeNull();
     expect(posts).toEqual([]);
+    fireEvent.keyDown(question, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Remove 2 volumes?" })).toBeNull();
+
+    fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
+    fireEvent.click(
+      within(asked("Remove 2 volumes?")).getByRole("button", { name: "Remove 2 volumes and their data" }),
+    );
+    await waitFor(() => expect(posts).toEqual([removal(["936121521c033724", "charon_data"], true)]));
+  });
+
+  it("says what is known of several and how many were never counted, apart: not counted is not nothing", async () => {
+    show();
+    await ready();
+    for (const name of ["charon_data", "uncounted"])
+      fireEvent.click(screen.getByRole("checkbox", { name: `Tick ${name}` }));
+    const bar = screen.getByRole("group", { name: "Act on the ticked volumes" });
+    fireEvent.click(within(bar).getByRole("button", { name: "Remove 2" }));
+    const question = asked("Remove 2 volumes?");
+    expect(within(question).getByText("goes: 1.2 GB in the one counted")).toBeTruthy();
+    expect(within(question).getByText("goes: what 1 other holds, not counted")).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe("What they hold cannot be brought back.");
   });
 
   it("opens one in place, and looks inside only when asked, one folder at a time", async () => {

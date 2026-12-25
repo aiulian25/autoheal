@@ -1,5 +1,12 @@
-import { COMPOSE_IMPORT, DOCKER_RUN_FLAGS, PROJECT_PAGE } from "../shared/constants.js";
-import { imageFromAddress, isValidImage, projectOf, type ProjectHints, type ProjectPage } from "../shared/install.js";
+import { COMPOSE_IMPORT, DOCKER_RUN_FLAGS, PROJECT_FORGES, PROJECT_PAGE } from "../shared/constants.js";
+import {
+  imageFromAddress,
+  isValidImage,
+  projectOf,
+  type ProjectHints,
+  type ProjectPage,
+  type ProjectSource,
+} from "../shared/install.js";
 
 // A stranger's README is data, nothing more: read for what it names, each piece checked, never run. Its host paths
 // are not taken, and neither is anything that gives a container power over its host; what was left out is said.
@@ -83,6 +90,9 @@ export function hintsInReadme(readme: string): { hints: ProjectHints | null; com
   return { hints: null, composeImages: [...new Set(composeImages)] };
 }
 
+// Where a project's site keeps one of its files, as it is on its default branch.
+const rawOf = ({ forge, owner, name }: ProjectSource, file: string) => PROJECT_FORGES[forge].raw(owner, name, file);
+
 const plainHints = (image: string): ProjectHints => ({ image, ports: [], volumes: [], environment: [], leftOut: [] });
 
 // A configuration file whole, or that it went past what is read: one character more says there was more.
@@ -126,8 +136,9 @@ async function textOf(
 }
 
 /**
- * What a project's page says to run. A registry's own page names its image outright; a GitHub project is read, its
- * README first, then a Compose file; failing those, an image under the project's own name is tried by the caller.
+ * What a project's page says to run. A registry's own page names its image outright; a project on GitHub, GitLab or
+ * Codeberg is read, its README first, then a Compose file; failing those, an image under the project's own name is
+ * tried by the caller.
  */
 export async function readProjectPage(
   address: string,
@@ -139,7 +150,7 @@ export async function readProjectPage(
   if (image !== null) return { kind: "found", hints: plainHints(image) };
   const project = projectOf(address);
   if (project === null) return { kind: "unknownSite" };
-  const raw = (file: string) => `${PROJECT_PAGE.rawBase}/${project.owner}/${project.name}/HEAD/${file}`;
+  const raw = (file: string) => rawOf(project, file);
   let saysCompose = false;
   let namedImages: string[] = [];
   if (wantedFile === null) {
@@ -161,7 +172,7 @@ export async function readProjectPage(
   if (text === PROJECT_FILE_TOO_LARGE) return { kind: "composeTooLarge" };
   if (file !== undefined && text !== null) {
     const folder = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
-    return { kind: "compose", text, files, file, folder, owner: project.owner, name: project.name };
+    return { kind: "compose", text, files, file, folder, ...project };
   }
   // No Compose file of its own: the images its README's Compose example names, the one to propose or several to choose
   // from. Either way it is a person's to review; nothing goes ahead by itself.
@@ -169,10 +180,7 @@ export async function readProjectPage(
   const [named] = namedImages;
   if (named !== undefined) return { kind: "found", hints: plainHints(named) };
   if (saysCompose) return { kind: "composeOnly" };
-  return {
-    kind: "guess",
-    candidates: [`ghcr.io/${project.owner}/${project.name}:latest`, `${project.owner}/${project.name}:latest`],
-  };
+  return { kind: "guess", candidates: PROJECT_FORGES[project.forge].imageGuesses(project.owner, project.name) };
 }
 
 const rank = (path: string) => {
@@ -180,39 +188,47 @@ const rank = (path: string) => {
   return at < 0 ? COMPOSE_IMPORT.simplestFirst.length : at;
 };
 
-function pathsIn(listing: string | null): string[] | null {
+type Listing = (typeof PROJECT_FORGES)[keyof typeof PROJECT_FORGES]["listing"];
+
+// The files a site's list names: GitHub and Codeberg wrap them as a tree, GitLab gives the entries themselves.
+function pathsIn(listing: string | null, shape: Listing): string[] | null {
   if (listing === null) return null;
   try {
-    const tree = (JSON.parse(listing) as { tree?: { path?: unknown; type?: unknown }[] }).tree;
-    if (tree === undefined) return null;
-    return tree.flatMap((entry) => (entry.type === "blob" && typeof entry.path === "string" ? [entry.path] : []));
+    const parsed: unknown = JSON.parse(listing);
+    const entries = shape === "tree" ? (parsed as { tree?: unknown }).tree : parsed;
+    if (!Array.isArray(entries)) return null;
+    return (entries as { path?: unknown; type?: unknown }[]).flatMap((entry) =>
+      entry.type === "blob" && typeof entry.path === "string" ? [entry.path] : [],
+    );
   } catch {
     return null;
   }
 }
 
-// The Compose files a project keeps for installing, simplest first. GitHub lists them; if it will not (it limits how
-// often it answers), the usual names are tried.
+// The Compose files a project keeps for installing, simplest first. Its site lists them; if it will not (GitHub
+// limits how often it answers), or lists in pages and names none in the first, the usual names are tried.
 async function composeFilesOf(
-  project: { owner: string; name: string },
+  project: ProjectSource,
   fetchImplementation: typeof fetch,
   deadline?: AbortSignal,
 ): Promise<string[]> {
+  const forge = PROJECT_FORGES[project.forge];
   const listing = await textOf(
     fetchImplementation,
-    COMPOSE_IMPORT.treeUrl(project.owner, project.name),
+    forge.tree(project.owner, project.name),
     COMPOSE_IMPORT.listingCharacters,
     deadline,
   );
-  const paths = pathsIn(listing);
+  const paths = pathsIn(listing, forge.listing);
   const found = (paths ?? [])
     .filter((path) => COMPOSE_IMPORT.fileName.test(path) && !COMPOSE_IMPORT.notForInstalling.test(path))
     .sort((a, b) => rank(a) - rank(b) || a.length - b.length || a.localeCompare(b))
     .slice(0, COMPOSE_IMPORT.filesOffered);
-  if (paths !== null) return found;
+  const mayBePastTheList = forge.listsInPages && found.length === 0;
+  if (paths !== null && !mayBePastTheList) return found;
   const usual: string[] = [];
   for (const file of PROJECT_PAGE.composeFiles) {
-    const raw = `${PROJECT_PAGE.rawBase}/${project.owner}/${project.name}/HEAD/${file}`;
+    const raw = rawOf(project, file);
     if ((await textOf(fetchImplementation, raw, PROJECT_PAGE.readCharacters, deadline)) !== null) usual.push(file);
   }
   return usual;
@@ -220,7 +236,7 @@ async function composeFilesOf(
 
 /** The settings a project's Compose file expects: its own `.env`, or the example it keeps to be copied to one. */
 export async function readProjectSettings(
-  page: { owner: string; name: string; folder: string },
+  page: ProjectSource & { folder: string },
   fetchImplementation: typeof fetch = fetch,
   deadline?: AbortSignal,
 ): Promise<string | null | typeof PROJECT_FILE_TOO_LARGE> {
@@ -233,7 +249,7 @@ export async function readProjectSettings(
 
 /** A file beside a project's Compose file, such as the env file it names. Never outside the project. */
 export async function readProjectFile(
-  page: { owner: string; name: string; folder: string },
+  page: ProjectSource & { folder: string },
   file: string,
   fetchImplementation: typeof fetch = fetch,
   deadline?: AbortSignal,
@@ -241,6 +257,5 @@ export async function readProjectFile(
   const relative = file.replace(/^\.\//, "");
   if (relative.startsWith("/") || relative.split("/").includes("..")) return null;
   const path = page.folder === "" ? relative : `${page.folder}/${relative}`;
-  const url = `${PROJECT_PAGE.rawBase}/${page.owner}/${page.name}/HEAD/${path}`;
-  return wholeTextOf(fetchImplementation, url, deadline);
+  return wholeTextOf(fetchImplementation, rawOf(page, path), deadline);
 }

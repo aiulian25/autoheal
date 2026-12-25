@@ -15,7 +15,7 @@ import {
   RUNBOOK_SCOPES,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { Badge, ErrorNotice, Loading, PageHeader, PlainText, TimeAgo } from "../components/common.js";
 import { incidentLink } from "../components/incident-parts.js";
 import { RulesTabs } from "../components/section-tabs.js";
@@ -210,7 +210,7 @@ export function RunbookDetailPage() {
 }
 
 function RunbookDetail({ runbookId }: { runbookId: string }) {
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [draft, setDraft] = useState<string | null>(null);
@@ -308,14 +308,18 @@ function RunbookDetail({ runbookId }: { runbookId: string }) {
             <button
               type="button"
               className="danger"
-              onClick={() => asking.confirm(TEXT.runbooks.archiveConfirm(view.title), () => archive.mutate())}
+              onClick={() =>
+                asking.ask(TEXT.runbooks.archiveConfirm(view.title), TEXT.runbooks.archive, () => archive.mutate(), {
+                  icon: "archive",
+                })
+              }
             >
               {TEXT.runbooks.archive}
             </button>
           </div>
         </section>
       )}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={save.error ?? publish.error ?? archive.error ?? replay.error} />
     </div>
   );

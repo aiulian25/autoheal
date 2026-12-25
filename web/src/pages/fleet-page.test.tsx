@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -375,7 +376,7 @@ describe("the fleet page", () => {
     expect(within(rowan).getByText("change_tag on gitea (step 7, 2026-10-04 06:20)")).toBeTruthy();
     expect(within(rowan).getByText(TEXT.heldBack.advice.replaced("gitea"))).toBeTruthy();
     fireEvent.click(within(rowan).getByRole("button", { name: TEXT.heldBack.clear }));
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     const clear = apiPath(API_ROUTES.sshHostInterrupted, { hostId: "h2" });
     await waitFor(() =>
       expect(fetch.mock.calls.some(([url, init]) => url === clear && init?.method === "DELETE")).toBe(true),

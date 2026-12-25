@@ -200,6 +200,7 @@ export const SETTINGS_TEXT = {
       defaultServerCapital: "The default server",
       addressPlaceholder: "http://192.168.10.178:11434",
       removeServer: "Remove",
+      removeServerNamed: (name: string) => `Remove ${name}`,
       removeServerConfirm: (name: string, hosts: readonly string[]) =>
         hosts.length === 0 ? `Remove ${name}?` : `Remove ${name}? ${hosts.join(", ")} will go back to the default.`,
       usingDefaultForNow: (server: string) => `Not answering. Its hosts are using ${server} for now.`,
@@ -337,6 +338,11 @@ export const SETTINGS_TEXT = {
       trusted: (peer: string, client: string) =>
         `Your request came through ${peer}, a trusted proxy, so Autoheal counts it as from ${client}.`,
       trust: (peer: string) => `Trust ${peer}`,
+      trustConfirm: (peer: string, client: string) =>
+        `Trust ${peer} as a proxy? Autoheal will take its word for whom each request is for, and count yours as from ${client}.`,
+      removeConfirm: (address: string) =>
+        `Stop trusting ${address}? Everyone who comes through it counts as that address: sessions, the audit log and the sign-in limits record it.`,
+      removeNamed: (address: string) => `Stop trusting ${address}`,
       remove: "Remove",
       newAddress: "Add an address or a range",
       placeholder: "10.0.0.1 or 10.0.0.0/24",
@@ -358,6 +364,8 @@ export const SETTINGS_TEXT = {
       runs: (image: string, since: string | null) =>
         since === null ? `Running image ${image}.` : `Running image ${image}, started ${since}.`,
       update: "Update Autoheal",
+      updateConfirm: (reference: string) =>
+        `Update Autoheal to ${reference} now? The dashboard is away while the new container starts; hosts keep healing on their own meanwhile.`,
       last: "Last update",
       notHere: "not available here",
       runsShort: (image: string) => `runs ${image}`,
@@ -385,6 +393,7 @@ export const SETTINGS_TEXT = {
     tokenSet: "token set",
     save: "Save",
     remove: "Remove",
+    removeNamed: (name: string) => `Stop using ${name}`,
     removeConfirm: (name: string) => `Stop using ${name}?`,
     test: "Send a test",
     deliveryHealth: {
@@ -450,6 +459,7 @@ export const SETTINGS_TEXT = {
       ].join("\n");
     },
     revoke: "Revoke",
+    revokeNamed: (name: string) => `Revoke ${name}`,
     revokeConfirm: (name: string) => `Revoke the key ${name}? What reads with it stops getting Autoheal's numbers.`,
   },
 } as const;

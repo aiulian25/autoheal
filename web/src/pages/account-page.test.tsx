@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -99,7 +100,13 @@ describe("your account", () => {
     await waitFor(() =>
       expect(sent(fetch, "DELETE")).toEqual([[apiPath(API_ROUTES.accountSession, { sessionId: PHONE_SESSION }), null]]),
     );
+    // It says how many go and what closes with them, and nothing is ended before the yes.
     fireEvent.click(screen.getByRole("button", { name: "Sign out everywhere else" }));
+    const before = sent(fetch, "DELETE").length;
+    const band = sayYesToBand();
+    expect(band.getAttribute("aria-label")).toMatch(/^Sign out (the 1 other session|all \d+ other sessions)\?$/);
+    expect(within(band).getByRole("note").textContent).toContain("container shells close");
+    expect(before).toBe(1);
     await waitFor(() => expect(sent(fetch, "DELETE").at(-1)).toEqual([API_ROUTES.accountOtherSessions, null]));
   });
 

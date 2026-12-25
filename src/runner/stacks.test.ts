@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { dataMountsOf } from "./data-coverage.js";
+import type { ContainerDetails } from "./incident-report.js";
 import {
   chmodSync,
   existsSync,
@@ -12,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPOSE_EDIT_PROBLEMS, PROVENANCE_MESSAGES, STACK_OUTCOMES } from "../shared/constants.js";
 import type { StackAnswer } from "../shared/stacks.js";
@@ -1569,6 +1571,26 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     tooMuchData?: boolean;
     // Compose cannot even make the new version, as when its image cannot be pulled.
     pullFailsOnNew?: boolean;
+    // What that other container mounts, where it is not the same data.
+    writerMounts?: object[];
+    // Where it mounts what a person said to leave out of copies.
+    leftOutOfCopy?: string[];
+    // What a look at its data, while it still runs, finds in the way of a copy.
+    blocked?: { reason: string; notes: string[] };
+    // Once stopped, Compose cannot start the old version again.
+    cannotStartAgain?: boolean;
+    // Compose starts the old version again, and it exits at once.
+    exitsOnceStartedAgain?: boolean;
+    // Compose says the new version is up, and left the container it had, on the old image, running and well.
+    composeKeepsOld?: boolean;
+    // What Compose answers when told to stop the old version, and whether it really stops.
+    stopOnOld?: { exitCode: number | null; output: string; stops: boolean };
+    // It was stopped already when the change began.
+    stoppedBefore?: boolean;
+    // Once the files are on the new version, Docker has no such container.
+    vanishesOnNew?: boolean;
+    // Done once its data has been copied aside, before the files are written.
+    afterCopy?: (folder: string) => void;
   }
 
   // The real scripts on real files, under a test's own folder; only Compose and Docker are faked.
@@ -1583,6 +1605,16 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     provenance,
     tooMuchData = false,
     pullFailsOnNew = false,
+    blocked,
+    writerMounts,
+    leftOutOfCopy = [],
+    cannotStartAgain = false,
+    exitsOnceStartedAgain = false,
+    composeKeepsOld = false,
+    stopOnOld = STOPS,
+    stoppedBefore = false,
+    vanishesOnNew = false,
+    afterCopy = () => undefined,
   }: TagHostOptions = {}) {
     const root = mkdtempSync(join(tmpdir(), "autoheal-retag-"));
     roots.push(root);
@@ -1594,7 +1626,8 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     const commands: string[] = [];
     const onDiskImage = () => imageIn(readFileSync(composeFile, "utf8"));
     // As Compose's stop and up leave it, and the version its container was made from.
-    let running = true;
+    let running = !stoppedBefore;
+    let startedAgain = false;
     let madeFrom = "wiki:2.0";
     const resolved = (script: string) => {
       const edited = /printf %s '([^']+)' \| base64 -d > "\$work\/0"/.exec(script)?.[1];
@@ -1610,18 +1643,24 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
         return { exitCode: 0, output: `${marker}\n${encoded(JSON.stringify(resolved(script)))}` };
       }
       if (script.includes("docker compose version")) {
-        const command = / (stop|up -d --no-deps|up --no-start --no-deps) (.*) 2>&1/.exec(script);
+        const command = / (stop|start|up -d --no-deps|up --no-start --no-deps) (.*) 2>&1/.exec(script);
         if (command !== null) commands.push(`${command[1]} ${command[2]}`);
-        const upping = command?.[1] === "up -d --no-deps";
+        const upping = command?.[1] === "up -d --no-deps" || command?.[1] === "start";
+        const making = command?.[1] === "up --no-start --no-deps";
         if (upping && pullFailsOnNew && onDiskImage() === "wiki:2.1") {
           return { exitCode: 1, output: "pull access denied for wiki" };
         }
+        if (upping && cannotStartAgain && onDiskImage() === "wiki:2.0") {
+          return { exitCode: 1, output: "driver failed programming external connectivity" };
+        }
         if (upping) {
           running = true;
-          madeFrom = onDiskImage();
+          startedAgain = true;
         }
+        // Compose makes the container anew for another version, unless it leaves the one it had.
+        if ((upping || making) && command?.[1] !== "start" && !composeKeepsOld) madeFrom = onDiskImage();
         if (command?.[1] !== "stop") return { exitCode: 0, output: "" };
-        const answer = onDiskImage() === "wiki:2.1" ? stopOnNew : STOPS;
+        const answer = onDiskImage() === "wiki:2.1" ? stopOnNew : stopOnOld;
         if (answer instanceof Error) throw answer;
         if (answer.stops) running = false;
         return { exitCode: answer.exitCode, output: answer.output };
@@ -1633,6 +1672,8 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     // unhealthy.
     const stateOf = () => {
       if (!running) return { Running: false, Status: "exited", ExitCode: 0 };
+      if (exitsOnceStartedAgain && startedAgain)
+        return { Running: false, Status: "exited", ExitCode: 1, FinishedAt: "2026-11-07T10:00:00Z" };
       const failing = !holdsOnNew && onDiskImage() === "wiki:2.1";
       if (!failing) return { Running: true, Status: "running" };
       if (unhealthyOnNew) return { Running: true, Status: "running", Health: { Status: "unhealthy" } };
@@ -1643,7 +1684,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       ({
         Id: madeFrom === "wiki:2.0" ? "Wiki" : "Wiki-made-on-2.1",
         Name: "/Wiki",
-        Config: { Labels: member("Wiki", "wiki", HASH_A).Labels, Image: onDiskImage() },
+        Config: { Labels: member("Wiki", "wiki", HASH_A).Labels, Image: madeFrom },
         Mounts: mounts,
         State: stateOf(),
         RestartCount: 0,
@@ -1652,7 +1693,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       Id: "Indexer",
       Name: "/Indexer",
       Config: { Labels: {} },
-      Mounts: mounts,
+      Mounts: writerMounts ?? mounts,
       State: { Running: true, Status: "running" },
     } as never;
     const outsider: ContainerSummary = { Id: "Indexer", Names: ["/Indexer"], State: "running", Status: "Up" };
@@ -1673,24 +1714,40 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
             read: async () => provenance.found,
           };
     const keeper = {
-      take: vi.fn(async () => {
+      // Looked at while it runs, before anything is stopped or written.
+      survey: vi.fn(async () => {
+        // Nothing has been stopped for the change yet: it is as it was.
+        expect(running).toBe(!stoppedBefore);
+        expect(onDiskImage()).toBe("wiki:2.0");
+        return blocked ?? null;
+      }),
+      take: vi.fn(async (_name: string, taken: ContainerDetails) => {
         // Copied while the old version is still what the files say.
         expect(onDiskImage()).toBe("wiki:2.0");
         if (tooMuchData)
           return { containerId: "Wiki", mounts: [], complete: false, oversized: true as const, outcome: "" };
-        return { containerId: "Wiki", mounts: [], complete: keeps, outcome: keeps ? "" : " The copy failed." };
+        // What a copy holds: every writable mount but one a person said to leave out.
+        const held = dataMountsOf(taken).filter(({ target }) => !leftOutOfCopy.includes(target));
+        afterCopy(folder);
+        return { containerId: "Wiki", mounts: held, complete: keeps, outcome: keeps ? "" : " The copy failed." };
       }),
       restore: vi.fn(async () => ({ at: 1, problem: null })),
       discard: vi.fn(async () => undefined),
     };
     const stacks = new Stacks({
       docker: {
-        containerSummaries: async () => [member("Wiki", "wiki", HASH_A), ...(sharedWriter ? [outsider] : [])],
+        containerSummaries: async () => [
+          member("Wiki", "wiki", HASH_A, stoppedBefore ? "exited" : "running"),
+          ...(sharedWriter ? [outsider] : []),
+        ],
         networks: async () => [],
         inspectImage: async () =>
           provenance === undefined ? null : ({ Id: "sha256:new", RepoDigests: [`wiki@${PULLED}`] } as never),
         pull: async (reference: string) => void pulled.push(reference),
-        inspect: async (reference: string) => (reference === "Indexer" ? indexer : details()),
+        inspect: async (reference: string) => {
+          if (reference === "Indexer") return indexer;
+          return vanishesOnNew && onDiskImage() === "wiki:2.1" ? null : details();
+        },
       },
       provenance: provenanceSource,
       hostScript,
@@ -1712,6 +1769,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       stacks,
       keeper,
       commands,
+      composePath: composeFile,
       composeText: () => readFileSync(composeFile, "utf8"),
       previousText: () => readFileSync(`${composeFile}${PREVIOUS_SUFFIX}`, "utf8"),
       pulled,
@@ -1728,6 +1786,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       succeeded: true,
       outcome: STACK_OUTCOMES.tagChanged(["Wiki"], "2.1", STACK_OUTCOMES.tagLine("docker-compose.yml")),
       output: null,
+      tagEnding: "moved",
     });
     expect(host.composeText()).toBe(TAGGED.replace("wiki:2.0", "wiki:2.1"));
     expect(host.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
@@ -1758,6 +1817,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
         succeeded: true,
         outcome: STACK_OUTCOMES.tagChanged(["Wiki"], "2.1", STACK_OUTCOMES.tagLine("docker-compose.yml")),
         output: null,
+        tagEnding: "moved",
       });
     });
 
@@ -1775,6 +1835,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
         succeeded: false,
         outcome: STACK_OUTCOMES.tagLeftOnNew(["Wiki"], "2.0", "Wiki: the new container stopped (exit 1)"),
         output: null,
+        tagEnding: "needs_you",
       });
     });
   });
@@ -1791,6 +1852,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
         succeeded: false,
         outcome: STACK_OUTCOMES.tagPutBack(["Wiki"], "2.0", "pull access denied for wiki"),
         output: null,
+        tagEnding: "recovered",
       });
     });
   });
@@ -1813,6 +1875,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
         succeeded: false,
         outcome: STACK_OUTCOMES.tagNotPutBack("Wiki: it reports unhealthy", STACK_OUTCOMES.writerStillRunning("Wiki")),
         output: refusal,
+        tagEnding: "needs_you",
       });
       expect(host.keeper.restore).not.toHaveBeenCalled();
       expect(host.keeper.discard).not.toHaveBeenCalled();
@@ -1831,6 +1894,24 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       expect(host.composeText()).toBe(ON_NEW);
     });
 
+    it("puts its own data back though another container writes the directory a person left out of the copy", async () => {
+      const PROJECTS = { Type: "bind", Source: "/srv/docker", Destination: "/srv/docker", RW: true };
+      const host = tagHost({
+        holdsOnNew: false,
+        mounts: [...WIKI_DATA, PROJECTS],
+        leftOutOfCopy: ["/srv/docker"],
+        sharedWriter: true,
+        // It writes its own folder inside that directory, and nothing the copy holds.
+        writerMounts: [{ Type: "bind", Source: "/srv/docker/indexer", Destination: "/data", RW: true }],
+      });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.outcome).toContain("were put back on 2.0");
+      expect(host.keeper.restore).toHaveBeenCalledTimes(1);
+      expect(host.composeText()).toBe(TAGGED);
+    });
+
     it("leaves the data alone while another container that uses it keeps running", async () => {
       const host = tagHost({ holdsOnNew: false, mounts: WIKI_DATA, sharedWriter: true });
 
@@ -1843,6 +1924,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
           STACK_OUTCOMES.writerStillRunning("Indexer"),
         ),
         output: null,
+        tagEnding: "needs_you",
       });
       expect(host.keeper.restore).not.toHaveBeenCalled();
       expect(host.composeText()).toBe(ON_NEW);
@@ -1905,14 +1987,180 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
     });
   });
 
-  it("changes nothing when its data could not be copied aside, and starts it again", async () => {
-    const host = tagHost({ keeps: false });
+  describe("what Compose says it did, checked against what is there", () => {
+    it("is no success while the container is healthy on its old image, and keeps the copy until the change is undone", async () => {
+      const host = tagHost({ composeKeepsOld: true, mounts: WIKI_DATA });
+      let droppedWhileOnNew = false;
+      host.keeper.discard.mockImplementation(async () => {
+        droppedWhileOnNew ||= host.composeText() !== TAGGED;
+      });
 
-    const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
 
-    expect(ran).toMatchObject({ succeeded: false, outcome: STACK_OUTCOMES.tagNoCopy(" The copy failed.") });
-    expect(host.composeText()).toBe(TAGGED);
-    expect(host.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
+      expect(ran).toEqual({
+        succeeded: false,
+        outcome: STACK_OUTCOMES.tagPutBack(["Wiki"], "2.0", "Wiki still runs wiki:2.0, not wiki:2.1"),
+        output: null,
+        tagEnding: "recovered",
+      });
+      // The files are back on the old version, and the copy was only dropped once they were.
+      expect(host.composeText()).toBe(TAGGED);
+      expect(host.keeper.restore).toHaveBeenCalledTimes(1);
+      expect(droppedWhileOnNew).toBe(false);
+    });
+
+    it("is no success when the container is not there afterwards, even one that was to stay stopped", async () => {
+      const host = tagHost({ stoppedBefore: true, vanishesOnNew: true });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.succeeded).toBe(false);
+      expect(ran.outcome).toContain("Wiki is no longer there");
+    });
+
+    it("starts again only what ran when a stop fails part-way, and says the tag was not changed", async () => {
+      const failing = { exitCode: 1, output: "cannot stop container: timeout", stops: true };
+      const host = tagHost({ stopOnOld: failing });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran).toMatchObject({
+        succeeded: false,
+        outcome: STACK_OUTCOMES.tagNotChanged("cannot stop container: timeout"),
+        tagEnding: "blocked",
+      });
+      expect(host.commands).toEqual(["stop 'wiki'", "start 'wiki'"]);
+      expect(host.composeText()).toBe(TAGGED);
+      expect(host.keeper.take).not.toHaveBeenCalled();
+
+      // One that was stopped before is not started by the recovery.
+      const stopped = tagHost({ stopOnOld: failing, stoppedBefore: true });
+      await stopped.stacks.changeTag("Wiki", "2.1", stopped.keeper);
+      expect(stopped.commands).toEqual(["stop 'wiki'"]);
+    });
+
+    it("says it needs a person when what a failed stop left down does not start again", async () => {
+      const host = tagHost({
+        stopOnOld: { exitCode: 1, output: "cannot stop container: timeout", stops: true },
+        exitsOnceStartedAgain: true,
+      });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.succeeded).toBe(false);
+      expect(ran.outcome).toMatch(
+        /^The tag was not changed: cannot stop container: timeout\. What was stopped for it did not come back \(.+\): it needs you\.$/,
+      );
+      expect(ran.tagEnding).toBe("needs_you");
+    });
+
+    it("looks that it is back before saying so when the files could not be written", async () => {
+      const readOnly = (folder: string) => chmodSync(folder, 0o500);
+      const writable = (host: ReturnType<typeof tagHost>) => chmodSync(dirname(host.composePath), 0o700);
+      const back = tagHost({ afterCopy: readOnly });
+      const ran = await back.stacks.changeTag("Wiki", "2.1", back.keeper).finally(() => writable(back));
+      expect(ran.succeeded).toBe(false);
+      expect(ran.outcome).toMatch(/^The tag was not changed: /);
+      expect(ran.outcome).not.toContain("did not come back");
+      expect(ran.tagEnding).toBe("blocked");
+      expect(back.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
+
+      const down = tagHost({ afterCopy: readOnly, cannotStartAgain: true });
+      const left = await down.stacks.changeTag("Wiki", "2.1", down.keeper).finally(() => writable(down));
+      expect(left.outcome).toContain("What was stopped for it did not come back");
+      expect(left.outcome).toContain("it needs you");
+      expect(left.tagEnding).toBe("needs_you");
+    });
+  });
+
+  describe("when its data cannot be copied aside", () => {
+    const TOO_MANY = {
+      reason: "checkpoint metadata exceeds the supported entry limit, in what it mounts at /srv",
+      notes: ["/app/data lies inside what it also mounts at /srv"],
+    };
+
+    it("stops nothing, writes nothing and copies nothing when that shows while it still runs", async () => {
+      const host = tagHost({ blocked: TOO_MANY, mounts: WIKI_DATA });
+      const phases: string[] = [];
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper, {
+        enter: (phase) => void phases.push(phase),
+      });
+
+      expect(ran).toEqual({
+        succeeded: false,
+        outcome:
+          "Its data cannot be copied aside first (checkpoint metadata exceeds the supported entry limit, in what it mounts at /srv; /app/data lies inside what it also mounts at /srv), so nothing was stopped and nothing was changed.",
+        output: null,
+        tagEnding: "blocked",
+      });
+      // The service ran throughout and the file is as it was.
+      expect(host.commands).toEqual([]);
+      expect(host.composeText()).toBe(TAGGED);
+      expect(host.keeper.take).not.toHaveBeenCalled();
+      expect(host.keeper.discard).not.toHaveBeenCalled();
+      expect(phases).toEqual([]);
+    });
+
+    it("names the other running containers that write the same data", async () => {
+      const host = tagHost({ blocked: { ...TOO_MANY, notes: [] }, mounts: WIKI_DATA, sharedWriter: true });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.outcome).toContain("another container writes there too (Indexer)");
+      expect(host.commands).toEqual([]);
+    });
+
+    it("says it is back as it was when the copy fails only once it was stopped, having checked that it is", async () => {
+      const host = tagHost({ keeps: false });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran).toMatchObject({
+        succeeded: false,
+        outcome: STACK_OUTCOMES.tagNoCopyBack(" The copy failed."),
+        tagEnding: "blocked",
+      });
+      expect(host.keeper.survey).toHaveBeenCalledTimes(1);
+      expect(host.composeText()).toBe(TAGGED);
+      expect(host.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
+    });
+
+    it("says it needs a person when what was stopped for the copy does not come back", async () => {
+      const host = tagHost({ keeps: false, cannotStartAgain: true });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.succeeded).toBe(false);
+      expect(ran.outcome).toBe(
+        STACK_OUTCOMES.tagNoCopyNotBack(" The copy failed.", "driver failed programming external connectivity"),
+      );
+      expect(ran.outcome).toContain("did not come back");
+      expect(ran.tagEnding).toBe("needs_you");
+      expect(host.composeText()).toBe(TAGGED);
+    });
+
+    it("leaves one that was stopped before the change stopped, and never starts it to recover", async () => {
+      const host = tagHost({ keeps: false, stoppedBefore: true });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran).toMatchObject({ succeeded: false, outcome: STACK_OUTCOMES.tagNoCopyBack(" The copy failed.") });
+      // Made again, never started.
+      expect(host.commands).toEqual(["stop 'wiki'", "up --no-start --no-deps 'wiki'"]);
+    });
+
+    it("does not take Compose's word that it started: one that exits again at once needs a person too", async () => {
+      const host = tagHost({ keeps: false, exitsOnceStartedAgain: true });
+
+      const ran = await host.stacks.changeTag("Wiki", "2.1", host.keeper);
+
+      expect(ran.succeeded).toBe(false);
+      expect(ran.outcome).toContain("did not come back");
+      expect(ran.outcome).toContain("it needs you");
+      expect(ran.tagEnding).toBe("needs_you");
+      expect(host.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
+    });
   });
 
   it("stops nothing and writes nothing for a container whose files hold no tag it can change", async () => {

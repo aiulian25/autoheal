@@ -29,7 +29,7 @@ import {
   type ArrangedCard,
   type MovableCard,
 } from "../components/arranged-cards.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { Badge, ErrorNotice, Loading, TimeAgo } from "../components/common.js";
 import { incidentLink } from "../components/incident-parts.js";
 import {
@@ -60,7 +60,14 @@ import { JoinCodeCard } from "./host-join-code.js";
 import { RunnerBehind, isRunnerHost } from "./runner-behind.js";
 import { PowerButtons, PowerStrip } from "./host-power.js";
 import { CheckUpdates, TerminalButton } from "./host-page-actions.js";
-import { DiskWarning, DockerLost, InPlaceWaiting, ContainersStale, ReportTrimmed } from "./host-notices.js";
+import {
+  DiskWarning,
+  DisksNotInView,
+  DockerLost,
+  InPlaceWaiting,
+  ContainersStale,
+  ReportTrimmed,
+} from "./host-notices.js";
 import { HostTabs } from "./host-tabs.js";
 
 const taskLink = (taskId: string) => apiPath(PATHS.task, { taskId });
@@ -147,13 +154,13 @@ function HostIncidents({ hostId }: { hostId: string }) {
 /** Taking the host off the dashboard: its runner keeps healing on its own, and stops reporting here. */
 function RevokeHost({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const revoke = useMutation({
     mutationFn: () => api("POST", apiPath(API_ROUTES.hostRevoke, { hostId: host.id })),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey }),
   });
   const confirmRevoke = () => {
-    asking.confirm(TEXT.hosts.revokeConfirm(host.label), () => revoke.mutate());
+    asking.ask(TEXT.hosts.revokeConfirm(host.label), TEXT.hosts.revokeTitle(host.label), () => revoke.mutate());
   };
   return (
     <section className="card revoke-host" aria-labelledby="revoke-host-title">
@@ -164,7 +171,7 @@ function RevokeHost({ host }: { host: HostView }) {
       <button type="button" className="danger" disabled={revoke.isPending} onClick={confirmRevoke}>
         {TEXT.hosts.revoke}
       </button>
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={revoke.error} />
     </section>
   );
@@ -396,6 +403,7 @@ export function HostPage() {
       <InPlaceWaiting host={host} />
       <ContainersStale host={host} />
       <ReportTrimmed host={host} />
+      <DisksNotInView host={host} />
       {isRunnerHost(host) && <RunnerBehind host={host} />}
       <HostTabs
         containers={host.containerCount}

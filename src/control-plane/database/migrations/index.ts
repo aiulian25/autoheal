@@ -53,6 +53,8 @@ import { onePersonMigration } from "./0079-one-person.js";
 import { nobodyActsForTheOwnerMigration } from "./0080-nobody-acts-for-the-owner.js";
 import { signInStepMigration } from "./0081-sign-in-step.js";
 import { networkFlowPairsMigration } from "./0082-network-flow-pairs.js";
+import { checkpointExceptionsMigration } from "./0083-checkpoint-exceptions.js";
+import { tagChangeEndingMigration } from "./0084-tag-change-ending.js";
 import { searchMigration } from "./0027-search.js";
 import { notificationDeliveriesMigration } from "./0026-notification-deliveries.js";
 import { topologyMigration } from "./0025-topology.js";
@@ -172,6 +174,8 @@ export const MIGRATIONS: readonly Migration[] = [
   nobodyActsForTheOwnerMigration,
   signInStepMigration,
   networkFlowPairsMigration,
+  checkpointExceptionsMigration,
+  tagChangeEndingMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.length;

@@ -131,6 +131,19 @@ describe("DockerClient over the unix socket", () => {
     expect(engine.buildCachePrunes).toEqual(["all=1"]);
   });
 
+  it("says what Docker did for an image removal: a name taken off is not the image deleted", async () => {
+    engine.images.push({ Id: "sha256:0123", RepoTags: ["tika:2", "apache/tika:2"], Size: 1, Created: 1 });
+
+    expect(await docker.removeImage("tika:2")).toEqual({ untagged: ["tika:2"], deleted: [] });
+    expect((await docker.images()).map(({ Id }) => Id)).toEqual(["sha256:0123"]);
+    expect(await docker.removeImage("apache/tika:2")).toEqual({
+      untagged: ["apache/tika:2"],
+      deleted: ["sha256:0123"],
+    });
+    expect(await docker.images()).toEqual([]);
+    await expect(docker.removeImage("tika:2")).rejects.toMatchObject({ status: 404 });
+  });
+
   it("says the engine's version", async () => {
     expect(await docker.version()).toBe("29.9.2");
   });

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ContainerView } from "../../../src/shared/api.js";
@@ -168,12 +168,25 @@ it("joins a network with a click, and shows what it is on as the runner answers"
   expect(posted).toEqual([{ name: "npm", joined: true }]);
 });
 
-it("takes it off a network with another click, and says why when it cannot", async () => {
+it("asks before taking it off a network, warning when that is its only one, and says why when it cannot", async () => {
   answers[NETWORKS] = { error: "This is its only network.", settings: null, details: null };
   show();
   await screen.findByText("node server.js");
   open(/^Network/);
   fireEvent.click(await screen.findByRole("button", { name: "newt" }));
+  const question = screen.getByRole("group", { name: "Disconnect app from newt?" });
+  expect(within(question).getByRole("note").textContent).toContain("app's only network");
+  expect(posted).toEqual([]);
+  fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("group", { name: "Disconnect app from newt?" })).toBeNull();
+  expect(posted).toEqual([]);
+
+  fireEvent.click(screen.getByRole("button", { name: "newt" }));
+  fireEvent.click(
+    within(screen.getByRole("group", { name: "Disconnect app from newt?" })).getByRole("button", {
+      name: "Disconnect",
+    }),
+  );
   expect(await screen.findByText("This is its only network.")).toBeTruthy();
   expect(posted).toEqual([{ name: "newt", joined: false }]);
   expect(screen.getByRole("button", { name: "newt" }).getAttribute("aria-pressed")).toBe("true");

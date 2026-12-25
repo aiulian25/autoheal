@@ -114,6 +114,7 @@ import { lookInsideVolume } from "./volume-look.js";
 import { VolumeSizes, volumesReport } from "./volumes.js";
 import { unusedImagesReport } from "./unused-images.js";
 import { VolumeCheckpoints } from "./volume-checkpoints.js";
+import { coverageOnHost } from "./data-coverage.js";
 
 /** What the runner reaches besides the control plane: a Docker engine, the host's files, and commands on the host. */
 export interface RunnerPorts {
@@ -477,7 +478,12 @@ export async function createRuntime(
           return self.Image;
         }
       : imageOnHost(transport, ports.helperImageReference);
-  const checkpoints = new VolumeCheckpoints({ docker, helperImage, limitBytes: config.checkpointLimitBytes });
+  const checkpoints = new VolumeCheckpoints({
+    docker,
+    helperImage,
+    limitBytes: config.checkpointLimitBytes,
+    exceptions: (name) => runtime.fromControlPlane?.control?.checkpointExceptions?.[name] ?? [],
+  });
   const containerBackups = new ContainerBackups({
     docker,
     stacks,
@@ -489,6 +495,7 @@ export async function createRuntime(
         ? Promise.reject(new Error(BACKUP_TEXT.gone))
         : controlPlane.openBackupKey(jobId, sealedKey, manifest),
     reportProgress: (jobId, update) => controlPlane?.reportJobProgress(jobId, { update }) ?? Promise.resolve(),
+    reportOutput: (jobId, output) => controlPlane?.reportJobProgress(jobId, { output }) ?? Promise.resolve(),
   });
   await containerBackups.recover().catch(() => undefined);
   runtime.containerBackups = containerBackups;
@@ -1076,6 +1083,8 @@ export function createContainerAccess(runtime: RunnerRuntime) {
   const settings = new SettingsReader({
     docker,
     settings: config,
+    coverage: (name, details) =>
+      coverageOnHost(docker, details, runtime.fromControlPlane?.control?.checkpointExceptions?.[name] ?? []),
     reportInventory: () => void runtime.lifecycle.run(() => heartbeat(runtime)),
   });
   const dependencies: ContainerAccessDependencies = {

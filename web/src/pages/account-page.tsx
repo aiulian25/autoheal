@@ -15,7 +15,7 @@ import { api } from "../api-client.js";
 import { asksFirst, chooseAskFirst } from "../ask-first.js";
 import { ChoiceCard, choicesOf } from "../components/choice-card.js";
 import { CurrentCodeForm } from "../components/current-code-form.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { BAND_TONE, useConfirmBand } from "../components/confirm-band.js";
 import { Badge, ErrorNotice, Loading, PasswordInput, TimeAgo } from "../components/common.js";
 import { SettingsSubpage } from "../components/section-tabs.js";
 import { SESSION_QUERY_KEY, SETTINGS_SECTIONS, TEXT, THEMES, type Theme } from "../constants.js";
@@ -37,13 +37,10 @@ const passkeysQuery = {
   queryFn: () => api<PasskeyView[]>("GET", API_ROUTES.accountPasskeys),
 } as const;
 
-// The list, and whether the sign-in page offers a passkey, follow every change.
+// The list follows every change.
 function useRefreshPasskeys() {
   const queryClient = useQueryClient();
-  return () => {
-    void queryClient.invalidateQueries({ queryKey: passkeysQuery.queryKey });
-    void queryClient.invalidateQueries({ queryKey: passkeyStatusQuery.queryKey });
-  };
+  return () => void queryClient.invalidateQueries({ queryKey: passkeysQuery.queryKey });
 }
 
 function useRefreshAccount() {
@@ -331,7 +328,7 @@ function AddPasskey() {
 
 function PasskeyRow({ passkey }: { passkey: PasskeyView }) {
   const refreshPasskeys = useRefreshPasskeys();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const [renaming, setRenaming] = useState(false);
   const path = apiPath(API_ROUTES.accountPasskey, { passkeyId: passkey.id });
   const rename = useMutation({
@@ -347,7 +344,9 @@ function PasskeyRow({ passkey }: { passkey: PasskeyView }) {
     rename.mutate(valueOf(new FormData(event.currentTarget), "name"));
   };
   const confirmRemove = () => {
-    asking.confirm(TEXT.passkeys.confirmRemove(passkey.name), () => remove.mutate());
+    asking.ask(TEXT.passkeys.confirmRemove(passkey.name), TEXT.passkeys.removeNamed(passkey.name), () =>
+      remove.mutate(),
+    );
   };
   return (
     <li className="stack">
@@ -398,7 +397,7 @@ function PasskeyRow({ passkey }: { passkey: PasskeyView }) {
       {passkey.otherAddress !== null && (
         <span className="small muted">{TEXT.passkeys.otherAddress(passkey.otherAddress)}</span>
       )}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={rename.error ?? remove.error} />
     </li>
   );
@@ -440,7 +439,9 @@ function Sessions({ sessions }: { sessions: AccountSessionView[] }) {
     mutationFn: () => api("DELETE", API_ROUTES.accountOtherSessions),
     onSuccess: refreshAccount,
   });
-  const hasOthers = sessions.some((session) => !session.current);
+  const others = sessions.filter((session) => !session.current).length;
+  const hasOthers = others > 0;
+  const asking = useConfirmBand();
   return (
     <section className="card">
       <h3>{TEXT.account.sessions}</h3>
@@ -485,11 +486,23 @@ function Sessions({ sessions }: { sessions: AccountSessionView[] }) {
       </div>
       {hasOthers && (
         <div className="row">
-          <button type="button" disabled={endOthers.isPending} onClick={() => endOthers.mutate()}>
+          <button
+            type="button"
+            disabled={endOthers.isPending}
+            onClick={() =>
+              asking.ask(
+                TEXT.account.signOutOthersConfirm(others),
+                TEXT.account.signOutOthersButton(others),
+                () => endOthers.mutate(),
+                { tone: BAND_TONE.warning, icon: "power" },
+              )
+            }
+          >
             {TEXT.account.signOutOthers}
           </button>
         </div>
       )}
+      {hasOthers && asking.bandAt()}
       <ErrorNotice error={end.error ?? endOthers.error} />
     </section>
   );

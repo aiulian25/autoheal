@@ -14,6 +14,10 @@ import { oneTimeHandoff, useRefreshSession } from "../session.js";
 
 const valueOf = (form: FormData, name: string) => String(form.get(name) ?? "");
 
+// What a sign-in step was given and answered with (a password, a code, a new authenticator secret, recovery codes) is
+// dropped from the app's memory as soon as its form closes: by default it would be kept for minutes after.
+const FORGOTTEN_WITH_ITS_FORM = { gcTime: 0 } as const;
+
 // The screens before the dashboard opens: the logo above what each asks.
 function AuthScreen({ children }: { children: ReactNode }) {
   return (
@@ -24,10 +28,12 @@ function AuthScreen({ children }: { children: ReactNode }) {
   );
 }
 
-// Offered once someone here has a passkey, and the browser can use one: no name asked first.
+// Offered wherever passkeys can work, at a name and in a browser that has them, whether or not one was ever made here:
+// the page then looks the same to anyone. With none to give, the browser says so and the password stays beside it.
 function PasskeySignIn({ onSignedIn }: { onSignedIn: (session: SessionView) => void }) {
   const status = useQuery(passkeyStatusQuery);
   const signIn = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
     mutationFn: async () => {
       const options = await api<PublicKeyCredentialRequestOptionsJSON>("POST", API_ROUTES.passkeySignInOptions);
       const response = await answerWithPasskey(options);
@@ -35,7 +41,7 @@ function PasskeySignIn({ onSignedIn }: { onSignedIn: (session: SessionView) => v
     },
     onSuccess: onSignedIn,
   });
-  if (status.data?.offered !== true || !browserSupportsWebAuthn()) {
+  if (status.data?.usable !== true || !browserSupportsWebAuthn()) {
     return null;
   }
   return (
@@ -58,6 +64,7 @@ export function LoginPage() {
     void navigate(PATHS.home);
   };
   const login = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
     mutationFn: (form: FormData) =>
       api<SessionView>("POST", API_ROUTES.login, {
         username: valueOf(form, "username"),
@@ -91,6 +98,7 @@ export function LoginPage() {
 export function SecondFactorPage() {
   const refreshSession = useRefreshSession();
   const verify = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
     mutationFn: (code: string) => api("POST", API_ROUTES.secondFactor, { code }),
     onSuccess: refreshSession,
     onError: refreshSession,
@@ -121,6 +129,7 @@ export function ChangePasswordPage() {
   const refreshSession = useRefreshSession();
   const [mismatch, setMismatch] = useState(false);
   const change = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
     mutationFn: (passwords: { currentPassword: string; newPassword: string }) =>
       api("POST", API_ROUTES.changePassword, passwords),
     onSuccess: refreshSession,
@@ -176,8 +185,12 @@ export function AuthenticatorKey({ setup }: { setup: TotpSetupView }) {
 export function TotpSetupPage() {
   const refreshSession = useRefreshSession();
   const navigate = useNavigate();
-  const setup = useMutation({ mutationFn: () => api<TotpSetupView>("POST", API_ROUTES.totpSetup) });
+  const setup = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
+    mutationFn: () => api<TotpSetupView>("POST", API_ROUTES.totpSetup),
+  });
   const confirm = useMutation({
+    ...FORGOTTEN_WITH_ITS_FORM,
     mutationFn: (code: string) => api<TotpEnabledView>("POST", API_ROUTES.totpConfirm, { code }),
     onSuccess: () => {
       oneTimeHandoff.open = true;

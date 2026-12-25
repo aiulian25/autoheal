@@ -89,7 +89,14 @@
   min-width: var(--meter-width);
 }
 
+/* How the last try ended, under its versions: a line of its own, wrapping as it needs. */
+.tag-change-ended {
+  display: block;
+  margin-top: var(--space-1);
+}
+
 /* A row that shows a move is taller, so it keeps some room above and below. */
-.update-row:has(.tag-change) {
+.update-row:has(.tag-change),
+.update-row:has(.tag-change-ended) {
   padding-block: var(--space-3);
 }

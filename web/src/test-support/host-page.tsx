@@ -93,6 +93,7 @@ export const job = (
   outcome: null,
   output: null,
   recoveryBackupId: null,
+  tagChange: null,
   packages: [],
   progress: null,
   stack: null,
@@ -139,6 +140,8 @@ export const answers = {
   openTasks: [] as Record<string, unknown>[],
   taskChanges: [] as [string, string][],
   hostContainers: [] as ContainerView[],
+  // Each host's cards as the person's account keeps them arranged, and every change the page asked to be kept.
+  hostCards: {} as Record<string, { pinned: string[]; hidden: string[] }>,
 };
 
 export function show(packages = packageView, browserHash?: string, shownHost = host) {
@@ -174,7 +177,8 @@ export function show(packages = packageView, browserHash?: string, shownHost = h
         imageCleanup: "off",
         clearBuildCache: false,
         nextCleanupAt: null,
-        lastCleanup: null,
+        cleanups: { scheduled: null, nightly: null, networks: null, fullDisk: null, recent: [] },
+        missedCleanup: null,
         timeZone: null,
       });
     if (url === apiPath(API_ROUTES.hostNetworks, { hostId: host.id })) return json({ networks: [], lastJob: null });
@@ -182,6 +186,12 @@ export function show(packages = packageView, browserHash?: string, shownHost = h
     if (url === apiPath(API_ROUTES.hostImages, { hostId: host.id })) return json({ images: [], lastRemoval: null });
     if (url === apiPath(API_ROUTES.containerUpdates, { hostId: host.id })) return json(null);
     if (url === API_ROUTES.session) return json(session);
+    if (url === apiPath(API_ROUTES.accountHostCards, { hostId: host.id }) && init?.method === "PUT") {
+      answers.hostCards = { ...answers.hostCards, [host.id]: JSON.parse(String(init.body)) };
+    }
+    if (url === API_ROUTES.accountViewPreferences || url.startsWith(`${API_ROUTES.accountViewPreferences}/`)) {
+      return json({ views: [], board: null, hostCards: answers.hostCards, installDomain: null });
+    }
     if (url === API_ROUTES.settings)
       return json({ runnerAddress: "https://192.168.10.83:9443", version: AUTOHEAL_VERSION });
     if (url === API_ROUTES.localHost) return json({ hostId: answers.localHostId, revoked: false });
@@ -216,6 +226,7 @@ export function show(packages = packageView, browserHash?: string, shownHost = h
 export function resetHostPage() {
   answers.localHostId = "h0";
   answers.hostContainers = [];
+  answers.hostCards = {};
   cleanup();
   client?.clear();
   vi.unstubAllGlobals();

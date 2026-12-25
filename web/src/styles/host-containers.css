@@ -211,3 +211,101 @@
   width: var(--icon-button-icon-size);
   height: var(--icon-button-icon-size);
 }
+
+/* A removal, or a stop, asked where it was pressed: the row is marked and a band under it holds the question. */
+tr.asked-first > td {
+  background: var(--danger-wash);
+}
+
+tr.asked-first > td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+tr.ask-band-row > td {
+  padding: 0;
+  border-top: 0;
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.ask-band {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--danger-ring);
+  border-radius: var(--radius);
+  background: var(--danger-wash);
+}
+
+tr.ask-band-row .ask-band {
+  border: 0;
+  border-radius: 0;
+}
+
+.bulk-bar + .ask-band,
+.panel-filters + .ask-band {
+  margin-bottom: var(--space-3);
+}
+
+/* Amber for what interrupts something that runs, such as taking a container off a network. */
+.ask-band.ask-band-warning {
+  border-color: var(--warning-ring);
+  background: var(--warning-wash);
+}
+
+.ask-band-warning .ask-band-tile {
+  border-color: var(--warning-ring);
+  color: var(--warning);
+}
+
+/* What must be known before saying yes, beside the two answers. */
+.ask-band-caution {
+  flex: 1 1 16rem;
+  color: var(--warning);
+  white-space: normal;
+}
+
+.ask-band-tile {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: var(--border-width) solid var(--danger-ring);
+  border-radius: var(--radius);
+  color: var(--danger);
+}
+
+.ask-band-what {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  white-space: normal;
+}
+
+.ask-band-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-small);
+}
+
+.ask-band-fact {
+  padding: 0 var(--space-2);
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-large);
+  color: var(--text-soft);
+}
+
+.ask-band-fact.goes {
+  border-color: var(--danger-ring);
+  color: var(--danger);
+}
+
+.ask-band-fact.kept {
+  border-color: var(--good-ring);
+  color: var(--good);
+}

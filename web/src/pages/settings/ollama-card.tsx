@@ -1,4 +1,4 @@
-import { useAskInPlace } from "../../components/ask-in-place.js";
+import { useConfirmBand } from "../../components/confirm-band.js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { API_ROUTES, type OllamaModelFacts, type OllamaServerModel } from "../../../../src/shared/api.js";
@@ -30,7 +30,7 @@ function factsText(facts: OllamaModelFacts): string {
 
 export function OllamaCard() {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const servers = useQuery(ollamaServersQuery);
   const refreshOllama = async () => {
     await queryClient.invalidateQueries({ queryKey: ollamaServersQuery.queryKey });
@@ -72,7 +72,9 @@ export function OllamaCard() {
   const answering = status?.reachable === true;
   const loaded = status?.loaded.map((model) => model.name).join(TEXT.listComma) || text.ollama.noModel;
   const confirmUseEnvironment = () => {
-    asking.confirm(text.ollama.useEnvironmentConfirm, () => useEnvironment.mutate());
+    asking.ask(text.ollama.useEnvironmentConfirm, text.ollama.useEnvironment, () => useEnvironment.mutate(), {
+      icon: "history",
+    });
   };
   const extraServers = servers.data?.extras.length ?? 0;
   const state = [
@@ -178,7 +180,7 @@ export function OllamaCard() {
         </div>
       )}
       {view !== undefined && !changing && <OllamaServers defaults={view} />}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={ollama.error ?? settings.error ?? useEnvironment.error} />
     </SettingsFold>
   );

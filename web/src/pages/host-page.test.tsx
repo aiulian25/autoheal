@@ -226,7 +226,7 @@ it("puts a host's old images in its containers' section, right after the contain
   expect(images.previousElementSibling).toBe(containers.querySelector(".host-containers"));
 });
 
-it("hides a section's one card for this browser, its tab with it, and shows it again from the line", async () => {
+it("hides a section's one card, its tab with it, and shows it again from the line, keeping no host's id in the browser", async () => {
   show();
   const tabs = await screen.findByRole("navigation", { name: TEXT.hosts.tabs.label });
   expect(within(tabs).getByRole("link", { name: TEXT.hosts.tabs.dependencies })).toBeTruthy();
@@ -236,6 +236,15 @@ it("hides a section's one card for this browser, its tab with it, and shows it a
   fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.hideCard(DEPENDENCY_MAP_TEXT.title) }));
   expect(document.getElementById(HOST_SECTIONS.dependencies)).toBeNull();
   expect(within(tabs).queryByRole("link", { name: TEXT.hosts.tabs.dependencies })).toBeNull();
+  // The choice goes to the person's account, and nothing about this host is written to the browser's storage.
+  await waitFor(() => expect(answers.hostCards[host.id]?.hidden).toEqual([HOST_CARDS.dependencies]));
+  const kept = [window.localStorage, window.sessionStorage].flatMap((storage) =>
+    Array.from(
+      { length: storage.length },
+      (_unused, index) => `${storage.key(index)}=${storage.getItem(storage.key(index)!)}`,
+    ),
+  );
+  expect(kept.filter((entry) => entry.includes(host.id))).toEqual([]);
 
   fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.show(DEPENDENCY_MAP_TEXT.title) }));
   expect(document.getElementById(HOST_SECTIONS.dependencies)).not.toBeNull();
@@ -249,6 +258,8 @@ it("puts a pinned overview card first after a reload, with the rest in their ord
   fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.start }));
   fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.pinCard(TEXT.hostSystem.title) }));
   fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.done }));
+  // Kept with the account, which the page reads again after the reload.
+  await waitFor(() => expect(answers.hostCards[host.id]?.pinned).toEqual([HOST_CARDS.system]));
 
   cleanup();
   show(packageView, undefined, reporting);
@@ -260,9 +271,9 @@ it("puts a pinned overview card first after a reload, with the rest in their ord
 });
 
 it("leaves what was hidden on another host's page out of this one's, as it was when one choice held for all", async () => {
-  const hidden = JSON.stringify({ pinned: [], hidden: [HOST_CARDS.updates, HOST_CARDS.control] });
-  window.localStorage.setItem(`${CARD_STORAGE_KEY_PREFIX}${CARD_PAGES.host}-another-host`, hidden);
-  window.localStorage.setItem(`${CARD_STORAGE_KEY_PREFIX}${CARD_PAGES.host}`, hidden);
+  const hidden = { pinned: [], hidden: [HOST_CARDS.updates, HOST_CARDS.control] };
+  answers.hostCards = { "another-host": hidden };
+  window.localStorage.setItem(`${CARD_STORAGE_KEY_PREFIX}${CARD_PAGES.host}`, JSON.stringify(hidden));
   show();
   const tabs = await screen.findByRole("navigation", { name: TEXT.hosts.tabs.label });
   expect(within(tabs).getByRole("link", { name: TEXT.hosts.tabs.updates })).toBeTruthy();
@@ -274,10 +285,7 @@ it("leaves what was hidden on another host's page out of this one's, as it was w
 
 it("shows a hidden card a link leads to, and the system card while the host's clock pauses its recovery", async () => {
   const hidden = [HOST_CARDS.updates, HOST_CARDS.system, HOST_CARDS.control];
-  window.localStorage.setItem(
-    `${CARD_STORAGE_KEY_PREFIX}${CARD_PAGES.host}-${host.id}`,
-    JSON.stringify({ pinned: [], hidden }),
-  );
+  answers.hostCards = { [host.id]: { pinned: [], hidden } };
   show(packageView, `#${HOST_SECTIONS.updates}`, { ...host, health: hostHealthWithout, clockSkewSeconds: -754 });
   expect(await screen.findByText(TEXT.hostSystem.title)).toBeTruthy();
   expect(document.getElementById(HOST_SECTIONS.updates)).not.toBeNull();

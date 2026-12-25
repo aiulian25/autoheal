@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, type HostPackagesView, type HostView, type JobView } from "../../../src/shared/api.js";
 import { HOST_PACKAGE_COMMANDS } from "../../../src/shared/constants.js";
@@ -91,6 +91,7 @@ const job = (overrides: Partial<JobView> = {}): JobView => ({
   outcome: null,
   output: null,
   recoveryBackupId: null,
+  tagChange: null,
   packages: ["openssl"],
   progress: null,
   stack: null,
@@ -129,6 +130,17 @@ function show(packages: HostPackagesView, element?: ReactNode, hosts: readonly P
 const posted = (fetch: ReturnType<typeof serve>["fetch"]) =>
   fetch.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => JSON.parse(String(init?.body)));
 
+// The yes to the band an install asks in, which names the host and exactly how many packages go in.
+const sayInstall = () =>
+  fireEvent.click(
+    within(screen.getByRole("group", { name: /^Install .* listed packages? on / })).getByRole("button", {
+      name: /^Install (all )?\d+$/,
+    }),
+  );
+
+// The card's one button, whatever number it names.
+const REVIEW = /^Review \d+ packages?$/;
+
 describe("a host's packages, as drawn, with the details a click away", () => {
   afterEach(() => {
     cleanup();
@@ -144,15 +156,17 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       ),
     ).toBeTruthy();
     const openssl = screen.getByRole("button", { name: "openssl" }).closest("li")!;
-    expect(openssl.textContent).toContain("Secure Sockets Layer toolkit - cryptographic utility");
-    expect(within(openssl).getByText("security")).toBeTruthy();
+    // As drawn: its versions under its name, and its kind at the end of its row.
+    expect(within(openssl).getByText("3.0.13-1 → 3.0.13-2")).toBeTruthy();
+    expect(within(openssl).getByText("Security").className).toContain("security");
+    expect(openssl.textContent).not.toContain("Secure Sockets Layer toolkit");
     fireEvent.click(within(openssl).getByRole("button", { name: "openssl" }));
-    expect(within(openssl).getByText("New version 3.0.13-2").className).toBe("new-version");
-    expect(within(openssl).getByText("installed 3.0.13-1")).toBeTruthy();
+    expect(openssl.textContent).toContain("Secure Sockets Layer toolkit - cryptographic utility");
     expect(within(openssl).getByText("Noble-security").className).toBe("security-source");
     expect(openssl.textContent).toContain("routine · Autoheal, tonight");
 
     const docker = screen.getByRole("button", { name: "docker-ce" }).closest("li")!;
+    expect(within(docker).getByText("Standard").className).not.toContain("security");
     expect(docker.textContent).toContain("held for you");
     fireEvent.click(within(docker).getByRole("button", { name: "docker-ce" }));
     expect(docker.textContent).toContain("container runtime · you");
@@ -176,35 +190,62 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     ).toBeTruthy();
   });
 
-  it("sends its install button to the page's bar when it has one, off the card's foot", async () => {
-    function InABar() {
-      const [bar, setBar] = useState<HTMLElement | null>(null);
-      return (
-        <>
-          <div ref={setBar} data-testid="bar" />
-          <HostPackages hostId="h1" actionsIn={bar} />
-        </>
-      );
-    }
-    const { fetch } = show(view(), <InABar />);
+  it("starts as drawn: how many wait and how many are security fixes, and its one button names the ticked", async () => {
+    const { fetch } = show(view());
 
-    fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
+    const title = await screen.findByRole("heading", { name: "Host packages" });
+    const head = title.closest("header")!;
+    expect(within(head).getByText("2").className).toBe("count-pill");
+    expect(head.textContent).toContain("1 security fix · Checked");
+    expect(within(head).getByRole("button", { name: "Review 2 packages" })).toBeTruthy();
+    expect(title.closest("section")!.className).toContain("waiting");
+    expect(screen.getByText("2 of 2 selected")).toBeTruthy();
 
-    const bar = screen.getByTestId("bar");
-    expect(within(bar).getByRole("button", { name: "Install now" })).toBeTruthy();
-    expect(within(bar).getByText("Host packages")).toBeTruthy();
-    expect(within(bar).getByText(/\d+ ticked/)).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: "Install now" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select docker-ce" }));
+    expect(screen.getByText("1 of 2 selected")).toBeTruthy();
+    fireEvent.click(within(head).getByRole("button", { name: "Review 1 package" }));
+    sayInstall();
     await waitFor(() => expect(posted(fetch)).toHaveLength(1));
+  });
+
+  it("ticks or unticks every package with the one tick over them", async () => {
+    show(view());
+    const all = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Select all (2)" });
+    const one = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Select openssl" });
+    expect(all.checked).toBe(true);
+
+    fireEvent.click(one());
+    expect(all.checked).toBe(false);
+    expect(all.indeterminate).toBe(true);
+    // Some ticked: the one tick ticks the rest.
+    fireEvent.click(all);
+    expect(one().checked).toBe(true);
+    expect(screen.getByText("2 of 2 selected")).toBeTruthy();
+
+    fireEvent.click(all);
+    expect(one().checked).toBe(false);
+    expect(screen.getByText("0 of 2 selected")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
+  });
+
+  it("has no warm colour, count or button once nothing waits, and says so under its title", async () => {
+    show(view({ packages: [] }));
+    const title = await screen.findByRole("heading", { name: "Host packages" });
+    expect(title.closest("section")!.className).not.toContain("waiting");
+    expect(title.closest("header")!.textContent).toContain(TEXT.hostPackages.upToDate);
+    expect(title.closest("header")!.querySelector(".count-pill")).toBeNull();
+    expect(screen.queryByRole("button", { name: REVIEW })).toBeNull();
+    expect(screen.queryByRole("checkbox")).toBeNull();
   });
 
   it("ticks every update to begin with, and installs exactly the ones still ticked", async () => {
     const { fetch } = show(view());
 
-    expect(await screen.findByRole("button", { name: "Install now" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: REVIEW })).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox", { name: "Select docker-ce" }));
     // Only what Autoheal would put in tonight is left: putting it in now is the other way.
-    fireEvent.click(screen.getByRole("button", { name: "Install now instead" }));
+    fireEvent.click(screen.getByRole("button", { name: REVIEW }));
+    sayInstall();
 
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "upgrade_packages", packages: ["openssl"] }]));
   });
@@ -226,8 +267,9 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       if (init?.method === "POST") await pending;
       return respond(url, init);
     });
-    const install = await screen.findByRole<HTMLButtonElement>("button", { name: "Install now" });
+    const install = await screen.findByRole<HTMLButtonElement>("button", { name: REVIEW });
     fireEvent.click(install);
+    sayInstall();
     await waitFor(() => expect(install.disabled).toBe(true));
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reboot now" }).disabled).toBe(true);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Repair dpkg" }).disabled).toBe(true);
@@ -237,7 +279,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(posted(fetch)).toHaveLength(1);
     await act(async () => accept());
     await screen.findByText("Now updating openssl docker-ce ..");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Return to package list" }).disabled).toBe(true);
     expect(screen.getByText(/You can leave this page/)).toBeTruthy();
   });
@@ -258,28 +300,25 @@ describe("a host's packages, as drawn, with the details a click away", () => {
         {visible ? <HostPackages hostId="h1" /> : <p>Another page</p>}
       </QueryClientProvider>
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
+    fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
+    sayInstall();
     await waitFor(() => expect(posted(fetch)).toHaveLength(1));
     rerender(page(false));
     expect(fetch.mock.calls.find(([, init]) => init?.method === "POST")?.[1]?.signal).toBeUndefined();
     rerender(page(true));
-    await waitFor(() =>
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true),
-    );
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true));
     rerender(page(false));
     await act(async () => accept());
     rerender(page(true));
     await screen.findByText("Now updating openssl docker-ce ..");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
 
     const finished = job({ status: "succeeded", completedAt: Date.now(), packages: ["openssl", "docker-ce"] });
     const checking = job({ id: "j2", action: "check_packages", packages: [] });
     await refresh(view({ running: checking, recent: [checking, finished] }));
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     await refresh(view({ recent: [{ ...checking, status: "succeeded" }, finished] }));
-    await waitFor(() =>
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(false),
-    );
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(false));
     expect(posted(fetch)).toHaveLength(1);
   });
 
@@ -289,13 +328,11 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       const running = job({ status });
       const { refresh } = show(view({ running, recent: [running] }));
       await screen.findByText("Now updating openssl ..");
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
       await refresh(
         view({ recent: [{ ...running, status: "failed", outcome: "The package manager refused the update." }] }),
       );
-      await waitFor(() =>
-        expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(false),
-      );
+      await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(false));
       expect(screen.getByRole<HTMLButtonElement>("button", { name: "Return to package list" }).disabled).toBe(false);
     },
   );
@@ -308,9 +345,10 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       if (init?.method === "POST") throw new TypeError("Connection closed after acceptance");
       return response;
     });
-    fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
+    fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
+    sayInstall();
     await screen.findByText("Now updating openssl docker-ce ..");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     expect(posted(fetch)).toHaveLength(1);
   });
 
@@ -327,25 +365,26 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       }
       return response;
     });
-    fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
+    fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
+    sayInstall();
     await screen.findByRole("alert");
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     offline = false;
     await refresh(served.view);
     await screen.findByText("Now updating openssl docker-ce ..");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     await refresh(view({ recent: [job({ status: "succeeded" })] }));
-    await waitFor(() =>
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Install now" }).disabled).toBe(false),
-    );
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(false));
     expect(posted(fetch)).toHaveLength(1);
   });
 
   it("shows the update as a terminal does: what it updates, the command, the output as it grows, how it ended", async () => {
     const { refresh } = show(view());
 
-    fireEvent.click(await screen.findByRole("button", { name: "Install now" }));
+    fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
+
+    sayInstall();
     expect(await screen.findByText("Now updating openssl docker-ce ..")).toBeTruthy();
     const command = HOST_PACKAGE_COMMANDS.apt.upgrade(["openssl", "docker-ce"]).join(" ");
     expect(screen.getByText(`Installing package(s) with command ${command} ..`)).toBeTruthy();
@@ -405,9 +444,33 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     const { fetch } = show(view({ facts: facts({ setting: "check" }), automatic: [] }));
     expect(await screen.findByText(/Tick what to install and install it from here/)).toBeTruthy();
     expect(screen.getAllByRole("checkbox").length).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole("button", { name: /Install now/ }));
+    fireEvent.click(screen.getByRole("button", { name: REVIEW }));
+    sayInstall();
     await waitFor(() => expect(posted(fetch)).toHaveLength(1));
     expect(posted(fetch)[0]).toMatchObject({ action: "upgrade_packages" });
+  });
+
+  it("tells installing a selection from installing every listed package, and asks before a repair", async () => {
+    const { fetch } = show(view({ needsRepair: true }));
+    fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
+    const all = screen.getByRole("group", { name: /^Install all 2 listed packages on / });
+    expect(within(all).getByText(TEXT.hostPackages.ask.everyOne)).toBeTruthy();
+    fireEvent.click(within(all).getByRole("button", { name: "Cancel" }));
+    expect(posted(fetch)).toEqual([]);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select openssl" }));
+    fireEvent.click(screen.getByRole("button", { name: REVIEW }));
+    const some = screen.getByRole("group", { name: /^Install 1 of the 2 listed packages on / });
+    expect(within(some).getByText("goes in: docker-ce")).toBeTruthy();
+    expect(within(some).getByText("left for later: 1 not ticked")).toBeTruthy();
+    fireEvent.click(within(some).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Repair dpkg" }));
+    const repair = screen.getByRole("group", { name: /^Repair dpkg on / });
+    expect(within(repair).getByRole("note").textContent).toBe(TEXT.hostPackages.ask.repairMeans);
+    expect(posted(fetch)).toEqual([]);
+    fireEvent.click(within(repair).getByRole("button", { name: "Repair dpkg" }));
+    await waitFor(() => expect(posted(fetch)).toEqual([{ action: "repair_packages", packages: [] }]));
   });
 
   it("offers to remove what nothing needs any more, naming it first", async () => {
@@ -416,9 +479,11 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(await screen.findByText(/No longer needed \(1\)/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Remove unused (1)" }));
 
-    expect(screen.getByRole("group", { name: /linux-image-6\.8\.0-85-generic 6\.8\.0-85\.85/ })).toBeTruthy();
+    const question = screen.getByRole("group", { name: /^Remove 1 unused package from/ });
+    expect(question.className).toContain("ask-band-danger");
+    expect(within(question).getByText("goes: linux-image-6.8.0-85-generic 6.8.0-85.85")).toBeTruthy();
     expect(posted(fetch)).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    fireEvent.click(within(question).getByRole("button", { name: "Remove 1" }));
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "autoremove_packages", packages: [] }]));
   });
 
@@ -426,7 +491,6 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     show(view());
     fireEvent.click(await screen.findByRole("button", { name: "What changed this week" }));
     expect(screen.getByText(/upgraded curl 8.5.0-2ubuntu10.6/)).toBeTruthy();
-    expect(screen.getByText("2 package updates are available.")).toBeTruthy();
     expect(
       screen.getByText(/^Ubuntu 24\.04 gets security fixes until .*2029\. Support dates as of .*2026\.$/),
     ).toBeTruthy();
@@ -505,9 +569,10 @@ describe("the reboot warning", () => {
     expect(screen.getByText("It waits for libc6. Kernel 6.8.0-90-generic starts at the next boot.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Reboot now" }));
 
-    expect(screen.getByRole("group", { name: /Reboot Alder now\?/ })).toBeTruthy();
+    const question = screen.getByRole("group", { name: "Reboot Alder now?" });
+    expect(within(question).getByRole("note").textContent).toBe(TEXT.hostPackages.ask.rebootMeans);
     expect(posted(fetch)).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    fireEvent.click(within(question).getByRole("button", { name: "Reboot now" }));
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "reboot", packages: [], onlyIfNeeded: true }]));
   });
 

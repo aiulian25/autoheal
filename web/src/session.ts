@@ -2,6 +2,7 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { API_ROUTES, type SessionView } from "../../src/shared/api.js";
 import { HTTP_STATUS } from "../../src/shared/constants.js";
 import { ApiError, api, rememberCsrfToken } from "./api-client.js";
+import { forgetLegacyHostArrangements, forgetLegacyInstallDomain } from "./card-preferences.js";
 import { PATHS, SESSION_QUERY_KEY } from "./constants.js";
 
 /** Every query but the session: what one person's sign-in fetched, which nobody signed in after them may see. */
@@ -19,6 +20,9 @@ async function loadSession({ client }: { client: QueryClient }): Promise<Session
   } catch (error) {
     if (error instanceof ApiError && error.status === HTTP_STATUS.unauthorized) {
       rememberCsrfToken(null);
+      // Nobody is signed in: what an earlier version kept here about the person's hosts and domain goes now.
+      forgetLegacyHostArrangements();
+      forgetLegacyInstallDomain();
       return null;
     }
     throw error;

@@ -12,6 +12,7 @@ import {
 } from "../../../src/shared/volumes.js";
 import { api } from "../api-client.js";
 import { ErrorNotice, Loading } from "../components/common.js";
+import { ConfirmBand, FACT_TONE, type BandFact } from "../components/confirm-band.js";
 import { isWaiting } from "../components/container-actions.js";
 import { Icon } from "../components/icons.js";
 import { INVENTORY_REFRESH_MILLISECONDS, JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
@@ -86,22 +87,56 @@ const FILTERS = {
 type Filter = keyof typeof FILTERS;
 const FILTER_NAMES = Object.keys(FILTERS) as Filter[];
 
-function holdsLine({ sizeBytes }: VolumeReport): string {
-  if (sizeBytes === null) return text.ask.holdsUnknown;
-  return sizeBytes === 0 ? text.ask.holdsNothing : text.ask.holds(sizeText(sizeBytes));
+// Where a removal was asked from, which is where its question shows: a volume's own row, or the bar that acts on the
+// ticked ones.
+const ASKED_FROM = { row: "row", bar: "bar" } as const;
+interface AskedRemoval {
+  names: readonly string[];
+  from: (typeof ASKED_FROM)[keyof typeof ASKED_FROM];
 }
 
-// What the question says: how much goes, and whose it was, in place of a warning that says nothing.
-function askLine(volumes: readonly VolumeReport[]): string {
-  const [only] = volumes;
-  if (only === undefined) return "";
-  if (volumes.length > 1) return text.ask.many(volumes.length, text.ask.holdsMany(sizeText(totalOf(volumes))));
-  const parts = [
-    holdsLine(only),
-    ...(only.ownedBy === null ? [] : [text.ask.other(only.ownedBy)]),
-    ...(only.project === null ? [] : [text.ask.project(only.project)]),
+const isEmpty = ({ sizeBytes }: VolumeReport) => sizeBytes === 0;
+const isCounted = ({ sizeBytes }: VolumeReport) => sizeBytes !== null;
+const rowClass = (ticked: boolean, asked: boolean) =>
+  [ticked ? "selected" : null, asked ? "asked-first" : null].filter((name) => name !== null).join(" ") || undefined;
+
+function goesOf({ sizeBytes }: VolumeReport): string {
+  if (sizeBytes === null) return text.ask.goesNotCounted;
+  return sizeBytes === 0 ? text.ask.goesEmpty : text.ask.goesSize(sizeText(sizeBytes));
+}
+
+// What goes and whose it was. Of several: what is known in all, and how many could not be counted, said apart, as
+// a size nobody counted is not nothing.
+function removalFacts(asked: readonly VolumeReport[], hostLabel: string): BandFact[] {
+  const [only] = asked;
+  if (asked.length === 1 && only !== undefined) {
+    return [
+      { tone: FACT_TONE.goes, fact: goesOf(only) },
+      { tone: FACT_TONE.now, fact: text.ask.madeOn(madeByOf(only), hostLabel) },
+    ];
+  }
+  const counted = asked.filter(isCounted);
+  const notCounted = asked.length - counted.length;
+  return [
+    { tone: FACT_TONE.goes, fact: text.ask.goesThese(asked.map(({ name }) => name)) },
+    ...(counted.length === 0
+      ? []
+      : [{ tone: FACT_TONE.goes, fact: text.ask.goesTotal(sizeText(totalOf(counted)), counted.length) }]),
+    ...(notCounted === 0 ? [] : [{ tone: FACT_TONE.goes, fact: text.ask.notCounted(notCounted) }]),
+    { tone: FACT_TONE.now, fact: text.ask.onHost(hostLabel) },
   ];
-  return text.ask.one(only.name, parts.join(" "));
+}
+
+// What must be known before a yes: another tool's claim on it first, then that nothing brings its data back.
+function cautionOf(asked: readonly VolumeReport[]): string {
+  const [only] = asked;
+  if (asked.length === 1 && only?.ownedBy != null) return text.ask.other(only.ownedBy);
+  return asked.every(isEmpty) ? text.ask.mayBeWanted : text.ask.forGood(asked.length);
+}
+
+function confirmLabelOf(asked: readonly VolumeReport[]): string {
+  if (asked.length > 1) return text.ask.removeMany(asked.length);
+  return asked.every(isEmpty) ? text.ask.removeOne : text.ask.removeOneWithData;
 }
 
 /** Every Docker volume on a host: what it holds, who uses it, and only what cannot hurt cleared in one click. */
@@ -122,7 +157,7 @@ export function HostVolumes({
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [opened, setOpened] = useState<{ name: string; looking: boolean } | null>(null);
-  const [asking, setAsking] = useState<readonly VolumeReport[]>([]);
+  const [asking, setAsking] = useState<AskedRemoval | null>(null);
   const [creating, setCreating] = useState(false);
   useEffect(() => {
     if (leftAsked > 0) setFilter("notUsed");
@@ -135,12 +170,13 @@ export function HostVolumes({
   const remove = (names: readonly string[], evenWithData = false) => {
     removal.mutate({ names, evenWithData });
     setTicked(new Set());
-    setAsking([]);
+    setAsking(null);
   };
   // Nothing to lose goes at once; anything else is asked about first, with the facts.
-  const removeOrAsk = (chosen: readonly VolumeReport[]) => {
-    if (chosen.every(isCleanableVolume)) remove(chosen.map(({ name }) => name));
-    else setAsking(chosen);
+  const removeOrAsk = (chosen: readonly VolumeReport[], from: AskedRemoval["from"]) => {
+    const names = chosen.map(({ name }) => name);
+    if (chosen.every(isCleanableVolume)) remove(names);
+    else setAsking({ names, from });
   };
   if (volumes === null) {
     return (
@@ -154,6 +190,41 @@ export function HostVolumes({
   const chosen = volumes.filter((volume) => ticked.has(volume.name));
   const words = find.trim().toLowerCase();
   const shown = inOrder(volumes.filter(FILTERS[filter]).filter(({ name }) => name.toLowerCase().includes(words)));
+  // The question keeps to the volumes it named, as they are now: one gone since, or with a container on it since, is
+  // no longer part of it, and with none left there is nothing to ask.
+  const asked = volumes.filter((volume) => asking?.names.includes(volume.name) === true && isRemovableVolume(volume));
+  const [onlyAsked] = asked;
+  const askedRow =
+    asking?.from === ASKED_FROM.row && asked.length === 1 && shown.some(({ name }) => name === onlyAsked?.name)
+      ? (onlyAsked?.name ?? null)
+      : null;
+  const band = onlyAsked !== undefined && (
+    <ConfirmBand
+      key={asked.map(({ name }) => name).join(" ")}
+      title={asked.length === 1 ? text.ask.one(onlyAsked.name) : text.ask.many(asked.length)}
+      icon="trash"
+      facts={removalFacts(asked, host.label)}
+      warning={cautionOf(asked)}
+      confirmLabel={confirmLabelOf(asked)}
+      {...(asked.length === 1
+        ? {
+            extra: (
+              <button type="button" onClick={() => setOpened({ name: onlyAsked.name, looking: true })}>
+                {text.ask.lookInside}
+              </button>
+            ),
+          }
+        : {})}
+      busy={removal.isPending}
+      onCancel={() => setAsking(null)}
+      onConfirm={() =>
+        remove(
+          asked.map(({ name }) => name),
+          true,
+        )
+      }
+    />
+  );
   const lastJob = data.lastJob;
   const answered = lastJob !== null && removal.data?.id === lastJob.id && !isWaiting(lastJob);
   const failed = answered && lastJob.status === JOB_STATUS.failed;
@@ -199,39 +270,18 @@ export function HostVolumes({
           <button type="button" className="quiet" onClick={() => setTicked(new Set())}>
             {text.clear}
           </button>
-          <button type="button" className="danger" disabled={removal.isPending} onClick={() => removeOrAsk(chosen)}>
+          <button
+            type="button"
+            className="danger"
+            disabled={removal.isPending}
+            onClick={() => removeOrAsk(chosen, ASKED_FROM.bar)}
+          >
             {text.remove(chosen.length)}
           </button>
           {chosen.every(isCleanableVolume) && <span className="muted">{text.noQuestion}</span>}
         </div>
       )}
-      {asking.length > 0 && (
-        <div className="notice warning row spread" role="alert">
-          <span>{askLine(asking)}</span>
-          <span className="row">
-            <button type="button" onClick={() => setAsking([])}>
-              {text.ask.keep}
-            </button>
-            {asking.length === 1 && (
-              <button type="button" onClick={() => setOpened({ name: asking[0]!.name, looking: true })}>
-                {text.ask.lookInside}
-              </button>
-            )}
-            <button
-              type="button"
-              className="danger"
-              onClick={() =>
-                remove(
-                  asking.map(({ name }) => name),
-                  true,
-                )
-              }
-            >
-              {text.ask.remove}
-            </button>
-          </span>
-        </div>
-      )}
+      {askedRow === null && band}
       {answered && (
         <p className={failed ? "text-danger small" : "small"} role="status">
           {lastJob.outcome}
@@ -264,7 +314,7 @@ export function HostVolumes({
                 const removable = isRemovableVolume(volume);
                 const tickable = removable && volume.ownedBy === null;
                 const row = (
-                  <tr key={volume.name} className={ticked.has(volume.name) ? "selected" : undefined}>
+                  <tr key={volume.name} className={rowClass(ticked.has(volume.name), askedRow === volume.name)}>
                     {canChange && (
                       <td className="tick-column">
                         {tickable && (
@@ -320,7 +370,7 @@ export function HostVolumes({
                                 title={removable ? text.removeOne(volume.name) : text.busy}
                                 aria-label={text.removeOne(volume.name)}
                                 disabled={!removable || removal.isPending}
-                                onClick={() => removeOrAsk([volume])}
+                                onClick={() => removeOrAsk([volume], ASKED_FROM.row)}
                               >
                                 <Icon name="trash" />
                               </button>
@@ -331,9 +381,18 @@ export function HostVolumes({
                     </td>
                   </tr>
                 );
-                if (!open) return [row];
+                const question =
+                  askedRow === volume.name
+                    ? [
+                        <tr key={`${volume.name}-ask`} className="ask-band-row">
+                          <td colSpan={canChange ? COLUMNS + 1 : COLUMNS}>{band}</td>
+                        </tr>,
+                      ]
+                    : [];
+                if (!open) return [row, ...question];
                 return [
                   row,
+                  ...question,
                   <tr key={`${volume.name}-panel`}>
                     <td colSpan={canChange ? COLUMNS + 1 : COLUMNS}>
                       <VolumePanel

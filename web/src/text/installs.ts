@@ -79,7 +79,7 @@ export const INSTALLS_TEXT = {
     keptPasswords: (names: string) =>
       `Left as its project sets them: ${names}. Its app may rely on these without saying so, so changing them could break its login. They stay inside its own private network.`,
     searchLabel: "An app or an image",
-    noMatch: "No app by that name yet. Paste its image name, or the address of its GitHub page.",
+    noMatch: "No app by that name yet. Paste its image name, or the address of its page on GitHub, GitLab or Codeberg.",
     readImage: "Read it, then see how it would be set up",
     readProject: "Read this project's page for how to run it",
     setting: "Setting",

@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   API_ROUTES,
@@ -170,7 +171,19 @@ describe("updates on the attention page", () => {
       expect(sent("PATCH", apiPath(API_ROUTES.task, { taskId: "task-disk" }))).toEqual(['{"snoozed":"day"}']),
     );
 
+    // It sets the container to Ignore and dismisses this incident: both said, and neither done before a yes.
     fireEvent.click(screen.getByRole("button", { name: "Stop watching this container" }));
+    const question = screen.getByRole("group", { name: "Stop watching tika?" });
+    expect(within(question).getByText("from now on: its failures are neither handled nor told")).toBeTruthy();
+    expect(within(question).getByText("now: this incident is dismissed")).toBeTruthy();
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(sent("PUT", apiPath(API_ROUTES.containerControls, { hostId: "h1" }))).toEqual([]);
+    expect(sent("POST", apiPath(API_ROUTES.incidentApproval, { incidentId: "i1" }))).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop watching this container" }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Stop watching tika?" })).getByRole("button", { name: "Stop watching" }),
+    );
     await waitFor(() =>
       expect(sent("POST", apiPath(API_ROUTES.incidentApproval, { incidentId: "i1" }))).toEqual([
         '{"choice":"dismiss"}',
@@ -211,6 +224,7 @@ describe("updates on the attention page", () => {
       output: null,
       packages: [],
       recoveryBackupId: null,
+      tagChange: null,
       progress: null,
       stack: null,
     };
@@ -290,7 +304,7 @@ describe("a host whose runner is held back, on the attention page", () => {
     expect(within(card).getAllByRole("link", { name: "Open Alder" })).toHaveLength(1);
     expect(screen.getByRole("link", { name: new RegExp(TEXT.hosts.heldBack) })).toBeTruthy();
     fireEvent.click(within(card).getByRole("button", { name: TEXT.heldBack.clear }));
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    sayYesToBand();
     await waitFor(() =>
       expect(fetch.mock.calls.some(([url, init]) => url === clear && init?.method === "DELETE")).toBe(true),
     );
@@ -509,7 +523,9 @@ describe("a host's reboot and packages, from their rows on the attention page", 
     expect(screen.getByText("It waits for linux-base. Kernel 6.8.0-90-generic starts at the next boot.")).toBeTruthy();
     expect(screen.queryByText(WAITING)).toBeNull();
     expect(askedFor(fetch)).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: /^Reboot .* now\?$/ })).getByRole("button", { name: "Reboot now" }),
+    );
     await waitFor(() => expect(askedFor(fetch)).toEqual(['{"action":"reboot","packages":[],"onlyIfNeeded":true}']));
   });
 
@@ -559,7 +575,9 @@ describe("a host's reboot and packages, from their rows on the attention page", 
     });
     renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.rebootNow }));
-    fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: /^Reboot .* now\?$/ })).getByRole("button", { name: "Reboot now" }),
+    );
     expect(await screen.findByText(/^Not rebooted: this host does not say now that it needs it\./)).toBeTruthy();
     expect(await screen.findByText(WAITING)).toBeTruthy();
     expect(rebootButton()).toBeNull();
@@ -580,6 +598,12 @@ describe("a host's reboot and packages, from their rows on the attention page", 
     const fetch = serve(board, undefined, heldPackages);
     renderAttention();
     fireEvent.click(await screen.findByRole("button", { name: TEXT.hostPackages.installNow }));
+    // The list is closed: the question names the host, says both packages go in, and that none was looked at.
+    const question = screen.getByRole("group", { name: /^Install all 2 listed packages on / });
+    expect(within(question).getByText(TEXT.hostPackages.ask.everyOne)).toBeTruthy();
+    expect(within(question).getByRole("note").textContent).toBe(TEXT.hostPackages.ask.notOpened);
+    expect(askedFor(fetch)).toEqual([]);
+    fireEvent.click(within(question).getByRole("button", { name: "Install all 2" }));
     await waitFor(() =>
       expect(askedFor(fetch)).toEqual([
         '{"action":"upgrade_packages","packages":["netdata-dashboard","netdata-user"]}',

@@ -8,7 +8,7 @@ import {
   type RouterSettingsView,
 } from "../../../src/shared/network.js";
 import { ApiError, api } from "../api-client.js";
-import { useAskInPlace } from "../components/ask-in-place.js";
+import { useConfirmBand } from "../components/confirm-band.js";
 import { ErrorNotice } from "../components/common.js";
 import { TEXT } from "../constants.js";
 import { routerSettingsQuery } from "../queries.js";
@@ -203,7 +203,7 @@ function ContractForm({ view, onSaved }: { view: RouterSettingsView; onSaved: ()
 /** The router, beside what else Autoheal leans on: its details are a home's own. */
 export function RouterCard() {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const settings = useQuery(routerSettingsQuery);
   const [changing, setChanging] = useState(false);
   const refresh = () => {
@@ -217,7 +217,7 @@ export function RouterCard() {
   const view = settings.data;
   if (view === undefined) return null;
   const confirmRemove = () => {
-    asking.confirm(text.removeConfirm, () => remove.mutate());
+    asking.ask(text.removeConfirm, text.removeNamed, () => remove.mutate());
   };
   return (
     <SettingsFold
@@ -257,7 +257,7 @@ export function RouterCard() {
         </div>
       )}
       {view.configured && !changing && <ContractForm view={view} onSaved={refresh} />}
-      {asking.question}
+      {asking.bandAt()}
       <ErrorNotice error={settings.error ?? remove.error} />
     </SettingsFold>
   );

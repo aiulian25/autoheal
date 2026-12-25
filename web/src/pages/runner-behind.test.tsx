@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { sayYesToBand } from "../test-support/confirm-band.js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type HostView, type SessionView } from "../../../src/shared/api.js";
@@ -65,6 +66,10 @@ it("asks that runner to update itself, naming no image, and says what happens ne
   show("1.0.0+old");
 
   fireEvent.click(screen.getByRole("button", { name: text.updateRunner }));
+  // It names the host and says its reports pause; nothing is asked of the runner before the yes.
+  expect(screen.getByRole("group", { name: "Update the runner on Alder?" })).toBeTruthy();
+  expect(sent).toHaveLength(0);
+  sayYesToBand();
 
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toEqual({

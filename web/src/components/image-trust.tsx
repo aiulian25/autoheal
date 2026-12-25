@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { FormEvent } from "react";
+import { Fragment, type FormEvent } from "react";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
 import { IMAGE_PROVENANCE } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
-import { useAskInPlace } from "./ask-in-place.js";
+import { useConfirmBand } from "./confirm-band.js";
 import { ErrorNotice, Loading } from "./common.js";
 import { TEXT } from "../constants.js";
 import { imageTrustQuery, type ImageTrustView } from "../queries.js";
@@ -25,9 +25,13 @@ function trustState(publishers: number, rules: number): string {
  * Who an admin trusts to publish an image, and where Autoheal waits for a signed one. Nothing here is secret: a
  * public key is what opens a signature, never what makes one.
  */
+// Where a publisher's or a rule's question is drawn: beside its own row.
+const publisherKey = (name: string) => `publisher ${name}`;
+const ruleKey = (id: string) => `rule ${id}`;
+
 export function ImageTrustCard() {
   const queryClient = useQueryClient();
-  const asking = useAskInPlace();
+  const asking = useConfirmBand();
   const trust = useQuery(imageTrustQuery);
   const refresh = () => queryClient.invalidateQueries({ queryKey: imageTrustQuery.queryKey });
   const addPublisher = useMutation({
@@ -75,22 +79,29 @@ export function ImageTrustCard() {
       {view === undefined && (trust.error ? <ErrorNotice error={trust.error} /> : <Loading />)}
       {view !== undefined && publishers.length === 0 && <p className="muted">{text.none}</p>}
       {publishers.map((publisher) => (
-        <div key={publisher.name} className="key-row">
-          <span>{publisher.name}</span>
-          <span className="small muted">{text.keyType(publisher.keyType)}</span>
-          <button
-            className="quiet danger"
-            type="button"
-            aria-label={text.removePublisherFor(publisher.name)}
-            onClick={() => {
-              asking.confirm(text.removePublisherConfirm(publisher.name), () => removePublisher.mutate(publisher.name));
-            }}
-          >
-            {text.removePublisher}
-          </button>
-        </div>
+        <Fragment key={publisher.name}>
+          <div className="key-row">
+            <span>{publisher.name}</span>
+            <span className="small muted">{text.keyType(publisher.keyType)}</span>
+            <button
+              className="quiet danger"
+              type="button"
+              aria-label={text.removePublisherFor(publisher.name)}
+              onClick={() => {
+                asking.ask(
+                  text.removePublisherConfirm(publisher.name),
+                  text.removePublisherFor(publisher.name),
+                  () => removePublisher.mutate(publisher.name),
+                  { at: publisherKey(publisher.name) },
+                );
+              }}
+            >
+              {text.removePublisher}
+            </button>
+          </div>
+          {asking.bandAt(publisherKey(publisher.name))}
+        </Fragment>
       ))}
-      {asking.question}
       <ErrorNotice error={addPublisher.error ?? removePublisher.error ?? addRule.error ?? removeRule.error} />
       <form className="step-form" onSubmit={submitPublisher} aria-label={text.addPublisher}>
         <h4>{text.addPublisher}</h4>
@@ -117,22 +128,32 @@ export function ImageTrustCard() {
       <h4>{text.rules}</h4>
       {view !== undefined && rules.length === 0 && <p className="muted small">{text.noRules}</p>}
       {rules.map((rule) => (
-        <div key={rule.id} className="key-row">
-          <span className="mono">{scopeOf(rule)}</span>
-          <span className="small muted">
-            {rule.publishers.length === 0 ? text.anyPublisher : rule.publishers.join(TEXT.listComma)}
-          </span>
-          <button
-            className="quiet danger"
-            type="button"
-            aria-label={text.removeRuleFor(scopeOf(rule))}
-            onClick={() => {
-              asking.confirm(text.removeRuleConfirm(scopeOf(rule)), () => removeRule.mutate(rule.id));
-            }}
-          >
-            {text.removeRule}
-          </button>
-        </div>
+        <Fragment key={rule.id}>
+          <div className="key-row">
+            <span className="mono">{scopeOf(rule)}</span>
+            <span className="small muted">
+              {rule.publishers.length === 0 ? text.anyPublisher : rule.publishers.join(TEXT.listComma)}
+            </span>
+            <button
+              className="quiet danger"
+              type="button"
+              aria-label={text.removeRuleFor(scopeOf(rule))}
+              onClick={() => {
+                asking.ask(
+                  text.removeRuleConfirm(scopeOf(rule)),
+                  text.removeRuleFor(scopeOf(rule)),
+                  () => removeRule.mutate(rule.id),
+                  {
+                    at: ruleKey(rule.id),
+                  },
+                );
+              }}
+            >
+              {text.removeRule}
+            </button>
+          </div>
+          {asking.bandAt(ruleKey(rule.id))}
+        </Fragment>
       ))}
       {publishers.length > 0 && (
         <form className="step-form" onSubmit={submitRule} aria-label={text.addRule}>

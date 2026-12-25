@@ -20,6 +20,7 @@ import { TEXT } from "../constants.js";
 import { bytes } from "../format.js";
 import { useAskInPlace } from "./ask-in-place.js";
 import { ErrorNotice, Loading } from "./common.js";
+import { ConfirmBand, FACT_TONE, type BandFact } from "./confirm-band.js";
 import { Icon } from "./icons.js";
 
 const ROOT = "/";
@@ -111,6 +112,14 @@ function FileEditor({
   );
 }
 
+interface AskedChange {
+  title: string;
+  facts: BandFact[];
+  warning?: string;
+  confirmLabel: string;
+  go: () => void;
+}
+
 function EntryName({ entry, onOpen }: { entry: FileEntry; onOpen: () => void }) {
   const text = TEXT.files;
   const icon = entry.kind === FILE_KIND.folder ? "folder" : "file";
@@ -141,6 +150,8 @@ export function ContainerFiles({
   const text = TEXT.files;
   const queryClient = useQueryClient();
   const asking = useAskInPlace();
+  // A removal, or an upload over a file that is there: what goes, asked before it does.
+  const [asked, setAsked] = useState<AskedChange | null>(null);
   const [folder, setFolder] = useState(ROOT);
   const [opened, setOpened] = useState<string | null>(null);
   // What went wrong outside the list's own reading: a name not usable, a download refused, a file too big.
@@ -206,7 +217,17 @@ export function ContainerFiles({
     );
   const remove = (entry: FileEntry) => {
     const path = childOf(folder, entry.name);
-    asking.confirm(text.confirmRemove(path), () => changeEntry({ operation: FILE_OPERATION.remove, path }));
+    const isFolder = entry.kind === FILE_KIND.folder;
+    setAsked({
+      title: text.ask.remove(entry.name),
+      facts: [
+        { tone: FACT_TONE.goes, fact: text.ask.goes(path) },
+        { tone: FACT_TONE.now, fact: text.ask.inContainer(containerName) },
+      ],
+      ...(isFolder ? { warning: text.ask.folderMeans } : {}),
+      confirmLabel: isFolder ? text.ask.removeFolder : text.ask.removeFile,
+      go: () => changeEntry({ operation: FILE_OPERATION.remove, path }),
+    });
   };
   const downloadEntry = async (entry: FileEntry) => {
     const path = childOf(folder, entry.name);
@@ -234,7 +255,15 @@ export function ContainerFiles({
     };
     const replaces = entries.some((entry) => entry.name === file.name);
     if (replaces) {
-      asking.confirm(text.confirmReplace(file.name), () => void write());
+      setAsked({
+        title: text.ask.replace(file.name),
+        facts: [
+          { tone: FACT_TONE.goes, fact: text.ask.replaceGoes(childOf(folder, file.name)) },
+          { tone: FACT_TONE.now, fact: text.ask.inContainer(containerName) },
+        ],
+        confirmLabel: text.ask.replaceButton,
+        go: () => void write(),
+      });
       return;
     }
     await write();
@@ -284,6 +313,21 @@ export function ContainerFiles({
         </button>
       </div>
       {asking.question}
+      {asked !== null && (
+        <ConfirmBand
+          key={asked.title}
+          title={asked.title}
+          icon="trash"
+          facts={asked.facts}
+          {...(asked.warning === undefined ? {} : { warning: asked.warning })}
+          confirmLabel={asked.confirmLabel}
+          onCancel={() => setAsked(null)}
+          onConfirm={() => {
+            setAsked(null);
+            asked.go();
+          }}
+        />
+      )}
       <ErrorNotice error={failure} />
       <ErrorNotice error={change.error} />
       {opened !== null && <FileEditor key={opened} path={opened} ask={ask} onClose={() => setOpened(null)} />}

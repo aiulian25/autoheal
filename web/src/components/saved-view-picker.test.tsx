@@ -28,7 +28,7 @@ let preferences: ViewPreferences;
 let sent: { method: string; url: string; body: Record<string, unknown> | null }[];
 
 beforeEach(() => {
-  preferences = { views: [], board: null };
+  preferences = { views: [], board: null, hostCards: {}, installDomain: null };
   sent = [];
   vi.stubGlobal(
     "fetch",
@@ -93,7 +93,7 @@ describe("saved views beside the filters", () => {
   });
 
   it("opens a view into the address, all its filters at once, so it can be shared", async () => {
-    preferences = { views: [view()], board: null };
+    preferences = { views: [view()], board: null, hostCards: {}, installDomain: null };
     show();
     fireEvent.change(await screen.findByLabelText(text.label), { target: { value: "v1" } });
     await waitFor(() => expect(address()).toBe("?search=db&problems=true&host=h1"));
@@ -101,14 +101,14 @@ describe("saved views beside the filters", () => {
   });
 
   it("clears the filters when none is chosen", async () => {
-    preferences = { views: [view()], board: null };
+    preferences = { views: [view()], board: null, hostCards: {}, installDomain: null };
     show("/containers?search=db&problems=true&host=h1");
     fireEvent.change(await screen.findByLabelText(text.label), { target: { value: "" } });
     await waitFor(() => expect(address()).toBe(""));
   });
 
   it("checks again that a view's host is still there, and leaves it out if not", async () => {
-    preferences = { views: [view({ hostId: "gone" })], board: null };
+    preferences = { views: [view({ hostId: "gone" })], board: null, hostCards: {}, installDomain: null };
     show();
     fireEvent.change(await screen.findByLabelText(text.label), { target: { value: "v1" } });
     await waitFor(() => expect(address()).toBe("?search=db&problems=true"));
@@ -116,7 +116,7 @@ describe("saved views beside the filters", () => {
   });
 
   it("removes the view that is open", async () => {
-    preferences = { views: [view()], board: null };
+    preferences = { views: [view()], board: null, hostCards: {}, installDomain: null };
     show("/containers?search=db&problems=true&host=h1");
     fireEvent.click(await screen.findByRole("button", { name: text.remove }));
     await waitFor(() =>

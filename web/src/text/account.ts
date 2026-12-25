@@ -54,6 +54,9 @@ export const ACCOUNT_TEXT = {
     browserOn: (browser: string, system: string) => `${browser} on ${system}`,
     signOutSession: (where: string) => `Sign out ${where}`,
     signOutOthers: "Sign out everywhere else",
+    signOutOthersConfirm: (count: number) =>
+      `Sign out ${count === 1 ? "the 1 other session" : `all ${count} other sessions`}? Their container shells close and interactive work stops. This browser stays signed in.`,
+    signOutOthersButton: (count: number) => `Sign out ${count}`,
   },
   login: {
     title: "Sign in to Autoheal",
@@ -82,6 +85,7 @@ export const ACCOUNT_TEXT = {
     newName: (name: string) => `New name for ${name}`,
     save: "Save",
     remove: "Remove",
+    removeNamed: (name: string) => `Remove ${name}`,
     confirmRemove: (name: string) => `Remove ${name}? You can still sign in with your password and code.`,
     stopped: "The browser stopped without a passkey: cancelled, timed out, or nothing to offer for this site.",
     alreadyHere: "This device already has a passkey for this dashboard.",

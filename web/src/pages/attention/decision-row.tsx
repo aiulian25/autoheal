@@ -1,6 +1,6 @@
 import { MaintenanceBadge } from "../../components/maintenance-dialog.js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId } from "react";
+import { useId, useState } from "react";
 import { Link } from "react-router";
 import {
   API_ROUTES,
@@ -22,6 +22,7 @@ import { incidentHandable, incidentItem, startDrag } from "../../agent-dispatch.
 import { api } from "../../api-client.js";
 import { ErrorNotice } from "../../components/common.js";
 import { LatestJob } from "../../components/container-actions.js";
+import { BAND_TONE, ConfirmBand, FACT_TONE } from "../../components/confirm-band.js";
 import { Icon } from "../../components/icons.js";
 import { approvalOf, incidentLink, incidentQuery, useApproval, useLeaveIt } from "../../components/incident-parts.js";
 import { TEXT } from "../../constants.js";
@@ -79,6 +80,8 @@ export function DecisionRow({
   const detail = useQuery(incidentQuery(incident.id));
   const decide = useApproval(incident.id);
   const stopWatching = useStopWatching(incident);
+  // It changes what happens to every later failure, not only this one: asked first.
+  const [askingStopWatching, setAskingStopWatching] = useState(false);
   const leave = useLeaveIt(decide, incident, container);
   const busy = decide.isPending || leave.stopping;
   const nameId = useId();
@@ -120,6 +123,25 @@ export function DecisionRow({
         </p>
         {leave.job !== undefined && <LatestJob job={leave.job} />}
         {leave.question}
+        {askingStopWatching && (
+          <ConfirmBand
+            title={text.stopWatchingAsk.title(incident.containerName)}
+            tone={BAND_TONE.warning}
+            icon="eyeSlashed"
+            facts={[
+              { tone: FACT_TONE.goes, fact: text.stopWatchingAsk.ignored },
+              { tone: FACT_TONE.now, fact: text.stopWatchingAsk.dismissed },
+              { tone: FACT_TONE.kept, fact: text.stopWatchingAsk.kept },
+            ]}
+            warning={text.stopWatchingAsk.means}
+            confirmLabel={text.stopWatchingAsk.button}
+            onCancel={() => setAskingStopWatching(false)}
+            onConfirm={() => {
+              setAskingStopWatching(false);
+              stopWatching.mutate();
+            }}
+          />
+        )}
         <ErrorNotice error={decide.error ?? leave.error ?? stopWatching.error} />
       </div>
       {decidable && (
@@ -135,7 +157,7 @@ export function DecisionRow({
               type="button"
               className="quiet"
               disabled={stopWatching.isPending}
-              onClick={() => stopWatching.mutate()}
+              onClick={() => setAskingStopWatching(true)}
             >
               {text.stopWatching}
             </button>

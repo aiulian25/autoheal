@@ -54,7 +54,8 @@ export const controlView = (overrides: Partial<HostControlView> = {}): HostContr
   clearLeftNetworks: false,
   nextCleanupAt: null,
   timeZone: "Europe/Lisbon",
-  lastCleanup: null,
+  cleanups: { scheduled: null, nightly: null, networks: null, fullDisk: null, recent: [] },
+  missedCleanup: null,
   ...overrides,
 });
 
