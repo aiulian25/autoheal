@@ -138,3 +138,15 @@ describe("what tells two builds of one release apart", () => {
     expect(() => runnerBuildId(inputs())).toThrow(/fs-extra, which is not a dependency/);
   });
 });
+
+// The image's build stops where main.ts loads a command that is in neither list, and no other test builds the image:
+// this reads the two source files, so a new command is said here before a release finds it missing.
+it("has every command main.ts loads on demand said as a runner's or not", () => {
+  const loaded = [...readFileSync("src/main.ts", "utf8").matchAll(/import\("\.\/([^"]+)"\)/g)].map(
+    (match) => match[1]!,
+  );
+  const said = readFileSync("src/shared/runner-identity.ts", "utf8");
+
+  expect(loaded.length).toBeGreaterThan(0);
+  expect(loaded.filter((module) => !said.includes(`"${module}"`))).toEqual([]);
+});
