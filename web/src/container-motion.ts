@@ -263,16 +263,31 @@ export function useContainerMotion(
   return { motions: new Map([...moving].map(([name, entry]) => [name, entry.motion])), ghosts, awaiting, held };
 }
 
+const STICKY = "sticky";
+const stuckTopOf = (cell: Element | null | undefined) => {
+  const top = cell == null ? Number.NaN : Number.parseFloat(getComputedStyle(cell).top);
+  return Number.isNaN(top) ? 0 : top;
+};
+
 /**
- * What was just opened, up under the list's header, with the list's whole box on the screen: the box sits lower than
- * the page's top, so its bottom, where a panel's buttons stay, would otherwise start below the screen.
+ * What was just opened, up under the list's header: its head (a container's row, a stack's bar) just below the
+ * header, and its panel just below that. Whatever scrolls does the scrolling, the page or, narrower than the table,
+ * the list's own card: the browser finds it, given how much room the header takes above.
+ *
+ * A row being worked on is pinned, and a pinned row is always on the screen wherever the list is scrolled to, so it
+ * is its panel that is brought up, to rest under the row. A stack's bar is not pinned, and is itself brought up.
  */
-export function bringUnderListHeader(element: HTMLElement) {
-  const box = element.closest<HTMLElement>(LIST_BOX);
+export function bringUnderListHeader(head: HTMLElement, panel: HTMLElement) {
+  const box = head.closest<HTMLElement>(LIST_BOX);
   if (box === null) return;
-  box.scrollIntoView?.({ block: "end" });
-  const header = box.querySelector("thead")?.getBoundingClientRect().height ?? 0;
-  box.scrollTop += element.getBoundingClientRect().top - box.getBoundingClientRect().top - header;
+  const cell = head.querySelector<HTMLElement>("td, th") ?? head;
+  const pinned = getComputedStyle(cell).position === STICKY;
+  const listHeader = box.querySelector<HTMLElement>("thead th");
+  const underListHeader = stuckTopOf(listHeader) + (listHeader?.getBoundingClientRect().height ?? 0);
+  const underHead = stuckTopOf(cell) + head.getBoundingClientRect().height;
+  const brought = pinned ? panel : head;
+  brought.style.scrollMarginTop = `${pinned ? underHead : underListHeader}px`;
+  brought.scrollIntoView?.({ block: "start" });
 }
 
 /**

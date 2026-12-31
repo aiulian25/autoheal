@@ -1,13 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { apiPath, type IncidentDetailView } from "../../../../src/shared/api.js";
+import { API_ROUTES, apiPath, type IncidentDetailView } from "../../../../src/shared/api.js";
 import {
   ACTION_RESTART,
   ACTION_RESTART_DEPENDENCY,
   INCIDENT_STATUS,
+  VERDICT_DRY_RUN,
+  VERDICT_FIXED,
   MILLISECONDS_PER_SECOND,
-  NOTIFICATION_KINDS,
   TRACE,
   TRIGGER_DIE,
   TRIGGER_OOM,
@@ -18,7 +19,12 @@ import { Icon } from "../../components/icons.js";
 import { EXIT_CODE_IN_STATE, LOG_EXCERPT_LINES, PATHS, TEXT } from "../../constants.js";
 import { duration } from "../../format.js";
 import { REPAIR_STATE, repairOf, type RepairState, type RepairView } from "../../incident-steps.js";
-import { integrationsQuery } from "../../queries.js";
+import { api } from "../../api-client.js";
+import {
+  DELIVERY_STATUSES,
+  type DeliveryStatus,
+  type NotificationInbox,
+} from "../../../../src/shared/notification-deliveries.js";
 
 const text = TEXT.incidentPage;
 
@@ -268,8 +274,46 @@ function RepairStep({ incident }: { incident: IncidentDetailView }) {
   );
 }
 
+// What became of an incident's alerts, a line for each outcome its records hold, the channels by name.
+function alertLines(inbox: NotificationInbox): string[] {
+  const deliveries = inbox.events.flatMap((event) => event.deliveries);
+  if (deliveries.length === 0) return [text.alerts.none];
+  const channelsWith = (status: DeliveryStatus) => [
+    ...new Set(deliveries.filter((delivery) => delivery.status === status).map(({ channel }) => channel)),
+  ];
+  const said: Record<DeliveryStatus, (channels: string) => string> = {
+    accepted: text.alerts.accepted,
+    queued: text.alerts.waiting,
+    sending: text.alerts.waiting,
+    failed: text.alerts.failed,
+    cancelled: text.alerts.cancelled,
+  };
+  const lines = DELIVERY_STATUSES.flatMap((status) => {
+    const channels = channelsWith(status);
+    if (channels.length === 0) return [];
+    return [said[status](channels.map((kind) => TEXT.services.names[kind]).join(text.channelsJoin))];
+  });
+  return [...new Set(lines)];
+}
+
+// Nothing while its records are read; that they could not be, when so.
+function alertsSaid(inbox: NotificationInbox | undefined, error: unknown): string[] {
+  if (inbox !== undefined) return alertLines(inbox);
+  return error === null ? [] : [text.alerts.unknown];
+}
+
 function PersonStep({ incident }: { incident: IncidentDetailView }) {
-  const integrations = useQuery(integrationsQuery);
+  const waitsForPerson = incident.status === INCIDENT_STATUS.awaitingApproval && incident.approvals.length === 0;
+  // The incident's own alerts, as the dashboard recorded them: what a channel set up today says nothing of.
+  const alerts = useQuery({
+    queryKey: ["notification-deliveries", incident.id],
+    queryFn: () =>
+      api<NotificationInbox>(
+        "GET",
+        `${API_ROUTES.notificationDeliveries}?${new URLSearchParams({ incidentId: incident.id })}`,
+      ),
+    enabled: waitsForPerson,
+  });
   const approval = incident.approvals.at(-1);
   if (approval !== undefined) {
     return (
@@ -283,18 +327,23 @@ function PersonStep({ incident }: { incident: IncidentDetailView }) {
   if (incident.status !== INCIDENT_STATUS.awaitingApproval) {
     return null;
   }
-  const channels = (integrations.data ?? [])
-    .filter((view) => view.source !== null && NOTIFICATION_KINDS.some((kind) => kind === view.kind))
-    .map((view) => TEXT.services.names[view.kind]);
   const waited = duration((Date.now() - incident.detectedAt) / MILLISECONDS_PER_SECOND);
+  const lines = alertsSaid(alerts.data, alerts.error);
   return (
     <Step marker="warning" title={text.waitingFor(waited)}>
-      <p className="muted">
-        {channels.length === 0 ? text.notSent : text.sentThrough(channels.join(text.channelsJoin))}
-      </p>
+      {lines.map((line) => (
+        <p key={line} className="muted">
+          {line}
+        </p>
+      ))}
     </Step>
   );
 }
+
+// The guard is known to have let a restart through only once one ran, or would have but for dry run: a refusal, or one
+// not tried yet, says no such thing.
+const guardLetItThrough = (incident: IncidentDetailView) =>
+  incident.verdict === VERDICT_FIXED || incident.verdict === VERDICT_DRY_RUN;
 
 export function Timeline({ incident }: { incident: IncidentDetailView }) {
   const restarting = incident.action === ACTION_RESTART || incident.action === ACTION_RESTART_DEPENDENCY;
@@ -314,7 +363,7 @@ export function Timeline({ incident }: { incident: IncidentDetailView }) {
       </Step>
       <ReportStep incident={incident} />
       <DecisionStep incident={incident} />
-      {restarting && (
+      {restarting && guardLetItThrough(incident) && (
         <Step marker="good" title={text.guardPassed}>
           {<p className="muted">{text.allFour}</p>}
         </Step>

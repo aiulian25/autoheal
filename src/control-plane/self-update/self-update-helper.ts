@@ -191,7 +191,11 @@ export async function selfUpdate(
   if (resumed !== null) {
     // What Docker shows decides, as the record may be a step behind it.
     if (old === null) {
-      if (!isHealthy(await docker.inspect(name))) return blocked(new Error(`${original} is gone`));
+      const holder = await docker.inspect(name);
+      if (!isHealthy(holder)) return blocked(new Error(`${original} is gone`));
+      // Only a container on the image this update asked for is this update's. Any other was put there by hand since:
+      // it is not called a success, and the copy of the database from before the update is not removed on a guess.
+      if (holder?.Image !== request.image) return finish(SELF_UPDATE_STATUS.failed, SELF_UPDATE_TEXT.replacedOutside);
       if (snapshot !== null) database.discard(snapshot);
       // One that was going back, or had put the database back, did not hold: what runs now was started elsewhere.
       const wentBack = resumed.phase === SELF_UPDATE_PHASE.rollingBack || dataRestored;
@@ -221,13 +225,24 @@ export async function selfUpdate(
   try {
     await stopped(name);
     snapshot = await database.snapshot();
+    // Noted before the replacing begins, and part of what may fail before it: with no room left to write this, after
+    // a large copy say, the old one is started again like for any other failure here, not left stopped.
+    phase = SELF_UPDATE_PHASE.replacing;
+    step(SELF_UPDATE_STATUS.updating, SELF_UPDATE_TEXT.started, false);
   } catch (error) {
     // Nothing has been replaced, and its database is its own.
+    phase = SELF_UPDATE_PHASE.preparing;
     const message = SELF_UPDATE_TEXT.helperFailed(describeError(error));
-    return started(name).then(() => finish(SELF_UPDATE_STATUS.failed, message), blocked);
+    try {
+      await started(name);
+    } catch (notStarted) {
+      return blocked(notStarted);
+    }
+    // The old one runs on its own database, seen to: the copy is not needed, and its room may be what was missing.
+    if (snapshot !== null) database.discard(snapshot);
+    snapshot = null;
+    return finish(SELF_UPDATE_STATUS.failed, message);
   }
-  phase = SELF_UPDATE_PHASE.replacing;
-  step(SELF_UPDATE_STATUS.updating, SELF_UPDATE_TEXT.started, false);
   try {
     // Parking the original belongs inside the replacement, not before it: a refused rename has to put the original
     // back, and one Docker carried out whose answer was lost must not read as one that never happened. Which it was

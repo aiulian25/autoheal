@@ -11,6 +11,7 @@ import {
   PATHS,
   SESSION_QUERY_KEY,
   THEME_STORAGE_KEY,
+  TEXT,
   THEMES,
 } from "../constants.js";
 import { AccountPage } from "./account-page.js";
@@ -108,6 +109,60 @@ describe("your account", () => {
     expect(within(band).getByRole("note").textContent).toContain("container shells close");
     expect(before).toBe(1);
     await waitFor(() => expect(sent(fetch, "DELETE").at(-1)).toEqual([API_ROUTES.accountOtherSessions, null]));
+  });
+
+  it("renews recovery codes once, keeps the form until the dashboard answers, and shows the new codes once", async () => {
+    const fetch = serve();
+    let answer!: (response: Response) => void;
+    const answering = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url: string, init?: RequestInit) =>
+      url === API_ROUTES.accountRecoveryCodes && init?.method === "POST"
+        ? new Promise<Response>((resolve) => (answer = resolve))
+        : answering(url, init),
+    );
+    renderAccount();
+    const renew = () => screen.findByRole("button", { name: TEXT.account.renewCodes });
+
+    // Closed before anything is sent: nothing is.
+    fireEvent.click(await renew());
+    fireEvent.click(screen.getByRole("button", { name: TEXT.account.cancel }));
+    expect(sent(fetch, "POST")).toEqual([]);
+
+    fireEvent.click(await renew());
+    fireEvent.change(screen.getByLabelText(TEXT.account.currentCode), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: TEXT.account.renewCodes }));
+    await waitFor(() => expect(answer).toBeDefined());
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: TEXT.account.cancel }).disabled).toBe(true);
+
+    answer(
+      new Response(JSON.stringify({ recoveryCodes: ["aaaa-bbbb", "cccc-dddd"] }), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    expect(await screen.findByText(/aaaa-bbbb/)).toBeTruthy();
+    expect(sent(fetch, "POST").filter(([url]) => url === API_ROUTES.accountRecoveryCodes)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: TEXT.totpSetup.done }));
+    expect(screen.queryByText(/aaaa-bbbb/)).toBeNull();
+  });
+
+  it("lets a renewal that failed be closed, saying why", async () => {
+    const fetch = serve();
+    const answering = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url: string, init?: RequestInit) =>
+      url === API_ROUTES.accountRecoveryCodes && init?.method === "POST"
+        ? new Response(JSON.stringify({ error: "wrong_credentials" }), { status: 401 })
+        : answering(url, init),
+    );
+    renderAccount();
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.account.renewCodes }));
+    fireEvent.change(screen.getByLabelText(TEXT.account.currentCode), { target: { value: "000000" } });
+    fireEvent.click(screen.getByRole("button", { name: TEXT.account.renewCodes }));
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    const cancel = screen.getByRole<HTMLButtonElement>("button", { name: TEXT.account.cancel });
+    expect(cancel.disabled).toBe(false);
+    fireEvent.click(cancel);
+    expect(screen.queryByLabelText(TEXT.account.currentCode)).toBeNull();
   });
 
   it("renames you only with your current password", async () => {

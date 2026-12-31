@@ -197,6 +197,29 @@ describe("the control plane's own machine, looked after in place", () => {
     );
   });
 
+  it("waits for the same one stop however many ticks find its host revoked, and still starts after it", async () => {
+    const REVOKED_TICKS = 1_000;
+    const waitedFor = () => (runner as unknown as { stopped: Promise<unknown> }).stopped;
+    runner.begin();
+    const host = (await until(local, (view) => view?.containerCount === 2))!;
+    await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: host.id }));
+    runner.tick();
+    const theStop = waitedFor();
+
+    for (let tick = 0; tick < REVOKED_TICKS; tick += 1) runner.tick();
+
+    expect(waitedFor()).toBe(theStop);
+    // And it holds on to nothing of the stops before it.
+    expect(await theStop).toBeUndefined();
+
+    await admin.post(API_ROUTES.localHostReenroll);
+    runner.tick();
+    await until(
+      () => runner.inPlaceOf(host.id),
+      (inPlace) => inPlace?.problem === null,
+    );
+  });
+
   it("does not look after the machine when it cannot find its own container, rather than guess its name", async () => {
     await runner.stop();
     // As a hostname: set in its Compose file leaves it: no container answers to that name.

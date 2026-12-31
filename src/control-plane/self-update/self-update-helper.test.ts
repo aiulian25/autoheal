@@ -2,10 +2,11 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDockerEngine, containerIdOf } from "../../../test/fakes/fake-docker-engine.js";
 import { runningContainer } from "../../../test/support/embedded-ssh-host.js";
 import { DockerClient } from "../../runner/docker-client.js";
+import { describeError } from "../../shared/errors.js";
 import {
   DATABASE_FILE_NAME,
   EXIT_FAILURE,
@@ -466,6 +467,49 @@ describe("Autoheal's update helper", () => {
       expect(engine.containers.get(NAME)).toMatchObject({ Image: OLD_IMAGE, State: { Running: true } });
     });
 
+    it("starts the old one again when the step before replacing cannot be written down, and says how it ended", async () => {
+      const noRoom = new Error("ENOSPC: no space left on device, write");
+      // No room for the record once the copy is made, and room again once the copy is gone.
+      const record = (step: JournalledOutcome) => {
+        const replacing = step.recovery?.phase === SELF_UPDATE_PHASE.replacing;
+        if (replacing && existsSync(snapshotFile())) throw noRoom;
+        steps.push(step);
+      };
+      const docker = new WatchedDocker(engine.socketPath);
+
+      const outcome = await selfUpdate(docker, REQUEST, record, watchedDatabase(), null, TIMING);
+
+      expect(outcome).toMatchObject({
+        status: SELF_UPDATE_STATUS.failed,
+        message: SELF_UPDATE_TEXT.helperFailed(describeError(noRoom)),
+      });
+      expect(events).toContain("snapshot");
+      expect(engine.creations).toEqual([]);
+      expect([...engine.containers.keys()]).toEqual([NAME]);
+      expect(engine.containers.get(NAME)).toMatchObject({ Image: OLD_IMAGE, State: { Running: true } });
+      expect(existsSync(snapshotFile())).toBe(false);
+      expect(lastStep()).toMatchObject({ status: SELF_UPDATE_STATUS.failed, recovery: null, dataRestored: false });
+      expect(lastStep().finishedAt).not.toBeNull();
+    });
+
+    it("keeps the copy and says nothing can start when the old one will not start again either", async () => {
+      const record = (step: JournalledOutcome) => {
+        if (step.recovery?.phase === SELF_UPDATE_PHASE.replacing) throw new Error("ENOSPC");
+        steps.push(step);
+      };
+      const docker = new WatchedDocker(engine.socketPath);
+      docker.start = async () => {
+        throw new Error("no such device");
+      };
+
+      const outcome = await selfUpdate(docker, REQUEST, record, watchedDatabase(), null, TIMING);
+
+      expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+      expect(existsSync(snapshotFile())).toBe(true);
+      expect(lastStep().recovery).toMatchObject({ phase: SELF_UPDATE_PHASE.preparing });
+      expect(engine.creations).toEqual([]);
+    });
+
     it("copies what was only in the journal, with the snapshot owner-only", async () => {
       const writer = new Database(path);
       writer.pragma("wal_autocheckpoint = 0");
@@ -576,6 +620,44 @@ describe("Autoheal's update helper", () => {
         ...earlier,
         recovery: { ...earlier.recovery },
       });
+      expect(outcome.status).toBe(SELF_UPDATE_STATUS.succeeded);
+      expect(existsSync(snapshotFile())).toBe(false);
+    });
+
+    it("does not call it done, and keeps the database copy, when what runs under its name is on another image", async () => {
+      const earlier = await stopPartway();
+      engine.containers.delete(PREVIOUS);
+      // Replaced by hand meanwhile: another container under its name, on an image this update never asked for. The
+      // one the update set aside is gone, so its identity answers to nothing any more.
+      engine.add(runningContainer(NAME, { Image: EARLIER_IMAGE }));
+      const kept = existsSync(snapshotFile());
+
+      const outcome = await update(new WatchedDocker(engine.socketPath), {
+        ...earlier,
+        recovery: { ...earlier.recovery, original: containerIdOf("the-one-set-aside") },
+      });
+
+      expect(outcome).toMatchObject({
+        status: SELF_UPDATE_STATUS.failed,
+        to: NEW_IMAGE,
+        message: SELF_UPDATE_TEXT.replacedOutside,
+      });
+      expect(lastStep()).toMatchObject({ recovery: null });
+      expect(kept).toBe(true);
+      expect(existsSync(snapshotFile())).toBe(true);
+      expect(engine.containers.get(NAME)).toMatchObject({ Image: EARLIER_IMAGE, State: { Running: true } });
+    });
+
+    it("calls it done, and lets the database copy go, when what runs under its name is on the image it asked for", async () => {
+      const earlier = await stopPartway();
+      engine.containers.delete(PREVIOUS);
+      engine.add(runningContainer(NAME, { Image: NEW_IMAGE }));
+
+      const outcome = await update(new WatchedDocker(engine.socketPath), {
+        ...earlier,
+        recovery: { ...earlier.recovery, original: containerIdOf("the-one-set-aside") },
+      });
+
       expect(outcome.status).toBe(SELF_UPDATE_STATUS.succeeded);
       expect(existsSync(snapshotFile())).toBe(false);
     });
@@ -781,6 +863,21 @@ describe("Autoheal's update helper", () => {
       expect(code).toBe(EXIT_FAILURE);
       expect(said.at(-1)).toBe(SELF_UPDATE_TEXT.helperFailed(SELF_UPDATE_TEXT.earlierUnfinished(EARLIER_IMAGE)));
       expect(engine.creations).toEqual([]);
+    });
+
+    it("works in the directory the control plane that started it says its data is in", async () => {
+      const body = "{ not a record";
+      writeFileSync(join(data, SELF_UPDATE.outcomeFile), body);
+      vi.stubEnv("DATA_DIRECTORY", data);
+      try {
+        const code = await runSelfUpdate(ARGUMENTS, output);
+
+        // Read from there: the record it stops over is the one in that directory, not one under /data.
+        expect(code).toBe(EXIT_FAILURE);
+        expect(said).toEqual([SELF_UPDATE_TEXT.recoveryBlocked(SELF_UPDATE_UNREADABLE.notJson)]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("refuses the arguments it cannot use, as before", async () => {

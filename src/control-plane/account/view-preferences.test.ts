@@ -97,6 +97,20 @@ describe("a person's own views and board", () => {
       expect((await stored()).hostCards).toEqual({ h2: { pinned: [], hidden: ["updates"] } });
     });
 
+    it("are there in a second browser signed in to the same account, for that host and no other", async () => {
+      await cards("h1", ARRANGED_CARDS);
+
+      plane.clock.now += TOTP_PERIOD_SECONDS * 1000;
+      const phone = plane.client();
+      await phone.signIn("admin", NEW_ADMIN_PASSWORD);
+      await phone.post(API_ROUTES.secondFactor, { code: currentCode(secret, plane.clock.now) });
+
+      expect((await stored(phone)).hostCards).toEqual({ h1: ARRANGED_CARDS });
+      // What the phone then hides on another host is that host's alone, and the first browser reads it too.
+      await phone.put(apiPath(API_ROUTES.accountHostCards, { hostId: "h2" }), { pinned: [], hidden: ["updates"] });
+      expect((await stored()).hostCards).toEqual({ h1: ARRANGED_CARDS, h2: { pinned: [], hidden: ["updates"] } });
+    });
+
     it("take card names only, within their bounds, and leave views and the board alone", async () => {
       await save();
       await admin.put(API_ROUTES.accountBoardArrangement, ARRANGED);

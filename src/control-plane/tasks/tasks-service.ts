@@ -42,6 +42,7 @@ import {
   TASK_SNOOZE_MILLISECONDS,
   TASK_SOURCE,
   TASK_STATUS,
+  UPDATE_ASSESSMENT,
   UPDATE_ASSESSMENTS,
   USER_STATUS_ACTIVE,
   WORKED_TASK_STATUSES,
@@ -110,6 +111,8 @@ const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
 const isOpen = (status: TaskStatus) => OPEN_TASK_STATUSES.includes(status);
 // Detector keys whose tasks are done once their problem is gone, whoever was on them.
 const DONE_ONCE_CLEAR = [DETECTOR_KEYS.update, DETECTOR_KEYS.reboot].map((kind) => `${kind}${DETECTOR_KEY_SEPARATOR}`);
+// What an assessment is of: the occurrence of the task since it was opened, or last came back.
+const OCCURRENCE_MARKS = [TASK_ACTIVITY.created, TASK_ACTIVITY.reopened, TASK_ACTIVITY.assessed] as const;
 const labelOf = (author: TaskAuthor) => (author.kind === "user" ? author.actor.username : AGENT_NAMES[author.agent]);
 const priorityRank = (priority: TaskPriority) => TASK_PRIORITIES.indexOf(priority);
 const PRIORITY_ORDER = sql.join(
@@ -223,7 +226,8 @@ export class TasksService {
     }
     if (change.assignee !== undefined) {
       Object.assign(fields, this.assigneeFields(change.assignee));
-      activities.push([TASK_ACTIVITY.assigned, { to: this.assigneeName(change.assignee) }]);
+      // Marked as a person's: what Autoheal assigns itself, as when a task comes back, is no one's decision.
+      activities.push([TASK_ACTIVITY.assigned, { to: this.assigneeName(change.assignee), byPerson: true }]);
     }
     if (change.status !== undefined && change.status !== task.status) {
       Object.assign(fields, this.statusFields(change.status, now));
@@ -464,7 +468,30 @@ export class TasksService {
       )
       .orderBy(asc(tasks.createdAt))
       .all()
-      .filter((task) => !this.hasActivity(task.id, TASK_ACTIVITY.assessed));
+      .filter((task) => this.latestActivity(task.id, OCCURRENCE_MARKS)?.kind !== TASK_ACTIVITY.assessed);
+  }
+
+  /**
+   * Whether a person gave this task to its assignee after Autoheal left this very occurrence of it to them: the
+   * latest assignment is a person's, and what came last before it, of the task being opened, coming back or being
+   * assessed, is an assessment that held it or got no answer. An assessment from before the task came back is of
+   * another image, an assignment not marked as a person's may be Autoheal's own, and an assessment that said to
+   * update left nothing to a person: none of them is a person's yes.
+   */
+  heldThenGivenBack(taskId: string): boolean {
+    const marks = this.database
+      .select({ kind: taskActivity.kind, dataJson: taskActivity.dataJson })
+      .from(taskActivity)
+      .where(
+        and(eq(taskActivity.taskId, taskId), inArray(taskActivity.kind, [...OCCURRENCE_MARKS, TASK_ACTIVITY.assigned])),
+      )
+      .orderBy(desc(taskActivity.id))
+      .all()
+      .map(({ kind, dataJson }) => ({ kind, data: JSON.parse(dataJson) as Record<string, unknown> }));
+    const [latest] = marks;
+    if (latest?.kind !== TASK_ACTIVITY.assigned || latest.data.byPerson !== true) return false;
+    const before = marks.find(({ kind }) => kind !== TASK_ACTIVITY.assigned);
+    return before?.kind === TASK_ACTIVITY.assessed && before.data.decision !== UPDATE_ASSESSMENT.update;
   }
 
   hasActivity(taskId: string, kind: TaskActivityKind): boolean {
@@ -530,6 +557,11 @@ export class TasksService {
 
   list(filter: TaskListFilter, viewerId: string): TaskSummaryView[] {
     return this.summaries(and(...this.conditions(filter, viewerId)), TASK_LIMITS.listItems);
+  }
+
+  /** Every task the filter takes, however many: what the board sorts into columns and counts, then pages. */
+  listEvery(filter: TaskListFilter, viewerId: string): TaskSummaryView[] {
+    return this.summaries(and(...this.conditions(filter, viewerId)), Number.MAX_SAFE_INTEGER);
   }
 
   summary(viewerId: string): { open: number; byPriority: Record<TaskPriority, number>; mine: number } {
@@ -907,12 +939,17 @@ export class TasksService {
     }
     const advice = new Map<string, UpdateAssessment>();
     const assessments = this.database
-      .select({ taskId: taskActivity.taskId, dataJson: taskActivity.dataJson })
+      .select({ taskId: taskActivity.taskId, kind: taskActivity.kind, dataJson: taskActivity.dataJson })
       .from(taskActivity)
-      .where(and(inArray(taskActivity.taskId, [...taskIds]), eq(taskActivity.kind, TASK_ACTIVITY.assessed)))
+      .where(and(inArray(taskActivity.taskId, [...taskIds]), inArray(taskActivity.kind, [...OCCURRENCE_MARKS])))
       .orderBy(asc(taskActivity.id))
       .all();
-    for (const { taskId, dataJson } of assessments) {
+    for (const { taskId, kind, dataJson } of assessments) {
+      // A task that came back is about another image: what was said of the one before is not shown as said of it.
+      if (kind !== TASK_ACTIVITY.assessed) {
+        advice.delete(taskId);
+        continue;
+      }
       const decision = assessed.safeParse(JSON.parse(dataJson)).data?.decision ?? null;
       if (decision !== null) {
         advice.set(taskId, decision);

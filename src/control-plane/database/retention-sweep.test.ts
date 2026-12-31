@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { startTestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, DATA_KIND, type DataKind, type DataView } from "../../shared/api.js";
@@ -37,8 +37,8 @@ const NOW = Date.UTC(2027, 5, 1);
 const ago = (days: number) => NOW - days * MILLISECONDS_PER_DAY;
 
 /** A fully migrated database with one host and one admin, and terse inserts for the records the sweep reads. */
-function fixture() {
-  const handle = new DatabaseHandle(IN_MEMORY_DATABASE);
+function fixture(path = IN_MEMORY_DATABASE) {
+  const handle = new DatabaseHandle(path);
   const sqlite = handle.sqlite;
   const run = (sql: string, ...values: unknown[]) => sqlite.prepare(sql).run(...values);
   run("INSERT INTO hosts (id, label, token_hash, token_hint, enrolled_at) VALUES ('host', 'Rowan', 'hash', 'hint', 0)");
@@ -268,6 +268,7 @@ describe("the retention sweep", () => {
       applicationBackupArtifacts: 1,
       applicationBackupRuns: 2,
       rebootPlans: 2,
+      hostChanges: 0,
       previousDatabases: 0,
       endedSessions: 0,
     });
@@ -313,6 +314,81 @@ describe("the retention sweep", () => {
     expect(sqlite.pragma("foreign_key_check")).toEqual([]);
   });
 
+  it("keeps the reboot a plan that is not over still follows, however old, and lets a finished plan's go", () => {
+    const { sqlite, sweep, seed } = fixture();
+    seed.job("paused-reboot", JOB_STATUS.succeeded, 400);
+    seed.job("running-reboot", JOB_STATUS.failed, 400);
+    seed.job("finished-reboot", JOB_STATUS.succeeded, 400);
+    seed.rebootPlan("paused-plan", REBOOT_PLAN_STATUS.paused, 400, [null, "paused-reboot"]);
+    seed.rebootPlan("running-plan", REBOOT_PLAN_STATUS.running, 400, ["running-reboot"]);
+    seed.rebootPlan("finished-plan", REBOOT_PLAN_STATUS.completed, 10, ["finished-reboot"]);
+
+    sweep.sweep();
+
+    expect(idsIn(sqlite, "jobs")).toEqual(["paused-reboot", "running-reboot"]);
+    expect(idsIn(sqlite, "reboot_plans")).toEqual(["finished-plan", "paused-plan", "running-plan"]);
+  });
+
+  describe("with saved records of a shape it does not expect", () => {
+    const rollout = (sqlite: ReturnType<typeof fixture>["sqlite"], id: string, state: string) =>
+      sqlite.prepare("INSERT INTO rollouts VALUES (?, ?, ?, ?)").run(id, ago(1), ago(1), state);
+
+    it("goes on past a rollout of an older shape, as V13 stopped it, and cleans up every kind after it", () => {
+      const { sqlite, sweep, seed } = fixture();
+      seed.job("old-job", JOB_STATUS.succeeded, 91);
+      rollout(sqlite, "older", JSON.stringify({ id: "older", status: "updating", targets: "every host" }));
+      seed.rebootPlan("old-plan", REBOOT_PLAN_STATUS.completed, 91);
+
+      const removed = sweep.sweep();
+
+      expect(removed).toMatchObject({ jobs: 1, rebootPlans: 1 });
+      expect(idsIn(sqlite, "jobs")).toEqual([]);
+    });
+
+    it("keeps a job a rollout it cannot read may still name", () => {
+      const { sqlite, sweep, seed } = fixture();
+      seed.job("named-job", JOB_STATUS.succeeded, 91);
+      rollout(sqlite, "broken", '{ "targets": [{ "jobId": "named-job" }');
+
+      sweep.sweep();
+
+      expect(idsIn(sqlite, "jobs")).toEqual(["named-job"]);
+    });
+
+    it("keeps a plan it cannot read whatever its status says, and reads past steps that are not steps", () => {
+      const { sqlite, sweep, seed } = fixture();
+      seed.rebootPlan("odd-steps", REBOOT_PLAN_STATUS.completed, 91);
+      sqlite
+        .prepare("UPDATE reboot_plans SET state_json = ? WHERE id = ?")
+        .run(JSON.stringify({ id: "odd-steps", steps: ["a reboot", 3, null] }), "odd-steps");
+      seed.rebootPlan("unreadable-but-done", REBOOT_PLAN_STATUS.completed, 91);
+      sqlite.prepare("UPDATE reboot_plans SET state_json = '{ cut' WHERE id = ?").run("unreadable-but-done");
+
+      expect(sweep.sweep()).toMatchObject({ rebootPlans: 1 });
+      expect(idsIn(sqlite, "reboot_plans")).toEqual(["unreadable-but-done"]);
+    });
+
+    it("says when one kind cannot be cleaned up, leaves it as it is, and cleans up the others", () => {
+      const { sqlite, sweep, seed } = fixture();
+      seed.job("old-job", JOB_STATUS.succeeded, 91);
+      seed.rebootPlan("old-plan", REBOOT_PLAN_STATUS.completed, 91);
+      const prepare = sqlite.prepare.bind(sqlite);
+      vi.spyOn(sqlite, "prepare").mockImplementation(((source: string) => {
+        if (source.startsWith("SELECT id FROM jobs")) throw new Error("database disk image is malformed");
+        return prepare(source);
+      }) as typeof sqlite.prepare);
+      const said = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+      const removed = sweep.sweep();
+      const logged = said.mock.calls.flat().join("\n");
+      vi.restoreAllMocks();
+
+      expect(removed).toMatchObject({ jobs: 0, rebootPlans: 1 });
+      expect(idsIn(sqlite, "jobs")).toEqual(["old-job"]);
+      expect(logged).toContain("database disk image is malformed");
+    });
+  });
+
   it("lets a database an offline restore set aside go once the local backups no longer reach back to it", () => {
     const folder = mkdtempSync(join(tmpdir(), "autoheal-sweep-"));
     const handle = new DatabaseHandle(join(folder, DATABASE_FILE_NAME));
@@ -344,6 +420,22 @@ describe("the retention sweep", () => {
         .toSorted(),
     ).toEqual(kept.toSorted());
     handle.close();
+  });
+
+  it("removes what changed on a host once it is past the journal's two weeks, whether or not the host reports", () => {
+    const { sqlite, sweep } = fixture();
+    const change = (days: number) =>
+      sqlite
+        .prepare(
+          "INSERT INTO host_changes (host_id, at, kind, container_name, details_json) VALUES ('host', ?, 'restarted', 'web', '{}')",
+        )
+        .run(ago(days));
+    change(15);
+    change(13);
+
+    expect(sweep.sweep()).toMatchObject({ hostChanges: 1 });
+
+    expect(sqlite.prepare("SELECT at FROM host_changes").all()).toEqual([{ at: ago(13) }]);
   });
 
   it("never lets a new task take an old task's number", () => {
@@ -415,6 +507,39 @@ describe("the retention sweep", () => {
     expect(after.lastSweep).toEqual({ at: NOW, removed: 1 });
     // The sweep's own entry: the audit log only grows.
     expect(kind(after, DATA_KIND.auditEvents).rows).toBe(kind(before, DATA_KIND.auditEvents).rows + 1);
+  });
+
+  describe("once another database takes the place of the one it cleaned up", () => {
+    const swept = () => {
+      const directory = mkdtempSync(join(tmpdir(), "autoheal-sweep-"));
+      const { handle, seed, sweep } = fixture(join(directory, "live.db"));
+      seed.receipt("old-receipt", 181);
+      sweep.sweep();
+      const replacementPath = join(directory, "replacement.db");
+      new DatabaseHandle(replacementPath).close();
+      const rollbackPath = `${replacementPath}.rollback`;
+      handle.sqlite.prepare("VACUUM INTO ?").run(rollbackPath);
+      return { handle, sweep, replacementPath, rollbackPath };
+    };
+
+    it("says nothing was cleaned up in it yet, until it cleans that one up", () => {
+      const { handle, sweep, replacementPath, rollbackPath } = swept();
+      expect(sweep.view().lastSweep).toEqual({ at: NOW, removed: 1 });
+
+      handle.swapFile(replacementPath, rollbackPath);
+      expect(sweep.view().lastSweep).toBeNull();
+
+      sweep.sweep();
+      expect(sweep.view().lastSweep).toEqual({ at: NOW, removed: 0 });
+    });
+
+    it("keeps what it said when the other could not be moved in, and the same database is still there", () => {
+      const { handle, sweep, rollbackPath } = swept();
+
+      expect(() => handle.swapFile(`${rollbackPath}.absent`, rollbackPath)).toThrow();
+
+      expect(sweep.view().lastSweep).toEqual({ at: NOW, removed: 1 });
+    });
   });
 
   it("shows its owner what the database holds, and nobody signed out", async () => {

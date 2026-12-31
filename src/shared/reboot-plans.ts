@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AVAILABILITY_GROUPS } from "./constants.js";
 
 export const REBOOT_PLAN_STATUS = {
   running: "running",
@@ -29,6 +30,9 @@ export const REBOOT_PLAN = {
   // How old a host's last word may be and still count as healthy now: its live stats come every 5 seconds.
   freshMilliseconds: 60_000,
   tickMilliseconds: 15_000,
+  // The availability groups a review can see, and how long a group's id or a membership's revision may be.
+  groups: AVAILABILITY_GROUPS.groupsLimit,
+  groupIdCharacters: 64,
 } as const;
 /** The status kept beside a plan whose saved form this version cannot read: never one a plan itself may have. */
 export const REBOOT_PLAN_UNREADABLE = "unreadable";
@@ -57,6 +61,12 @@ export const rebootPlanBodySchema = z
     returnMinutes: z.number().int().min(REBOOT_PLAN.returnMinutes.minimum).max(REBOOT_PLAN.returnMinutes.maximum),
     notBefore: z.number().int().positive().nullable(),
     notAfter: z.number().int().positive().nullable(),
+    // The availability groups of these hosts as its review saw them, which approval and each reboot hold it to.
+    // Absent from a plan approved before they were kept.
+    groups: z
+      .record(z.string().max(REBOOT_PLAN.groupIdCharacters), z.string().max(REBOOT_PLAN.groupIdCharacters))
+      .refine((groups) => Object.keys(groups).length <= REBOOT_PLAN.groups)
+      .optional(),
   })
   .strict()
   // Rebooting one at a time, so one fewer than all is the most that can stay up.
@@ -100,6 +110,8 @@ export interface RebootPlanPreview {
   checks: { probeId: string; name: string; problem: string | null }[];
   // Why it would not start now; null when it would.
   problem: string | null;
+  // The availability groups of these hosts as this review sees them: what approving it sends back.
+  groups: Record<string, string>;
 }
 
 export const REBOOT_PLAN_TEXT = {
@@ -124,6 +136,8 @@ export const REBOOT_PLAN_TEXT = {
   windowOver: "Its time to start reboots has passed.",
   noLongerAllowed: "The person who approved this plan can no longer reboot hosts.",
   jobGone: (host: string) => `The reboot asked of ${host} can no longer be found.`,
+  groupsChanged:
+    "An availability group of these hosts has changed since this plan was approved, or the plan is from before groups were part of its approval: cancel it and approve it again.",
   refused: (host: string, outcome: string | null) =>
     `${host} did not take the reboot: ${outcome ?? "no reason given"}.`,
   jobRefusals: {

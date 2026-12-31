@@ -1,4 +1,4 @@
-import { UPDATE_GROUP_LABEL } from "./update-group.js";
+import { UPDATE_GROUP_LABEL, updateGroupOf } from "./update-group.js";
 import type { LeftBehindNetwork } from "../shared/networks.js";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -189,6 +189,12 @@ function jobsWith(
       rollBack: async (name) => ({ succeeded: true, outcome: `rolled back ${name}` }),
       recreate: async (name) => ({ succeeded: true, outcome: `recreated ${name}` }),
       dependentsOf: async () => overrides.dependents ?? [],
+      // A group kept for a roll back while its old provider is there, as the updater says of one not recorded done.
+      retainedGroupOf: async (details) => {
+        const group = updateGroupOf(details);
+        if (group === null) return null;
+        return (await dependencies.docker.inspect(group.provider.id)) === null ? null : group;
+      },
       editRefusal: async () => overrides.editRefusal ?? null,
       edit: async (name, settings) => ({
         succeeded: true,
@@ -585,11 +591,11 @@ describe("ContainerJobs", () => {
   });
 
   describe("volumes", () => {
-    const removal = (names: string[], evenWithData = false): VolumeRemovalJob => ({
+    const removal = (names: string[], evenWithData = false, withData?: string[]): VolumeRemovalJob => ({
       id: "j5",
       containerName: "",
       action: "remove_volumes",
-      removal: { names, evenWithData },
+      removal: { names, evenWithData, ...(withData === undefined ? {} : { withData }) },
       requestedBy: "admin",
       expiresAt: Date.now() + 60_000,
     });
@@ -645,6 +651,19 @@ describe("ContainerJobs", () => {
 
       expect((await jobs.run(removal(["empty"]))).outcome).toContain("Kept empty: it is not empty");
       expect(calls.filter((call) => call.startsWith("remove volume"))).toEqual([]);
+    });
+
+    it("keeps a volume agreed to as empty that holds something by now, or cannot be counted", async () => {
+      const filled = new Map([...sizes, ["empty", 4_096]]);
+      const { jobs, calls } = jobsWith({ volumes, sizes: filled, summaries });
+
+      const { outcome } = await jobs.run(removal(["empty", "full"], false, ["full"]));
+
+      expect(outcome).toBe("Removed full. Kept empty: it is not empty, so it needs a person's yes.");
+      expect(calls.filter((call) => call.startsWith("remove volume"))).toEqual(["remove volume full"]);
+      const uncounted = jobsWith({ volumes, sizes: null, summaries });
+      await uncounted.jobs.run(removal(["empty", "full"], false, ["full"]));
+      expect(uncounted.calls.filter((call) => call.startsWith("remove volume"))).toEqual(["remove volume full"]);
     });
 
     it("removes data only on a person's yes, and passes on Docker's words", async () => {
@@ -1052,6 +1071,28 @@ describe("ContainerJobs", () => {
     expect(calls).toEqual([]);
     expect((await old("remove")).succeeded).toBe(true);
   });
+
+  it.each(["start", "restart", "unpause"] as const)(
+    "does not %s a copy kept aside whose successor was started while it waited its turn",
+    async (action) => {
+      const { jobs, calls, dependencies } = jobsWith();
+      const inspect = dependencies.docker.inspect;
+      // Stopped when the job is first looked at, running by the time nothing else may change it.
+      let successorSeen = 0;
+      dependencies.docker.inspect = async (name) => {
+        const found = await inspect(name);
+        if (found === null || name !== "paperless") return found;
+        successorSeen += 1;
+        return { ...found, State: { ...found.State, Running: successorSeen > 1 } };
+      };
+
+      const result = await jobs.run(job({ containerName: "paperless-autoheal-old", action }));
+
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toBe(JOB_OUTCOMES.refusedBesideSuccessor("paperless-autoheal-old", "paperless"));
+      expect(calls.filter((call) => /^(start|restart|unpause) /.test(call))).toEqual([]);
+    },
+  );
 
   it("only says what it would do in dry-run, and nothing for a container that is gone", async () => {
     expect((await jobsWith({ dryRun: true }).jobs.run(job({ action: "update" }))).outcome).toBe(

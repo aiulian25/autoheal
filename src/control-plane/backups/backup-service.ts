@@ -2,12 +2,14 @@ import { randomBytes } from "node:crypto";
 import { fileSha256Hex } from "../../shared/hash.js";
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import { API_ERRORS, type BackupView } from "../../shared/api.js";
 import {
   ACTOR_SYSTEM,
   APP_VERSION,
   AUDIT_ACTIONS,
   BACKUP_EXTENSION,
+  BACKUP_ORIGIN,
   BACKUP_FILE_PATTERN,
   BACKUP_FILE_PREFIX,
   BACKUP_ID_LENGTH,
@@ -41,6 +43,14 @@ export interface BackupSettings {
 }
 
 const pad = (value: number) => String(value).padStart(2, "0");
+// What a manifest holds on disk: its view, but for whether its backup file is there, which is looked at as it is read.
+type StoredManifest = Omit<BackupView, "available">;
+// What makes a manifest a backup's: the file it is of, when it was made and what made it.
+const manifestIdentitySchema = z.object({
+  fileName: z.string().regex(BACKUP_FILE_PATTERN),
+  createdAt: z.number(),
+  origin: z.enum(Object.values(BACKUP_ORIGIN) as [BackupOrigin, ...BackupOrigin[]]),
+});
 const fileStamp = (moment: Date) =>
   `${moment.getUTCFullYear()}${pad(moment.getUTCMonth() + 1)}${pad(moment.getUTCDate())}-` +
   `${pad(moment.getUTCHours())}${pad(moment.getUTCMinutes())}${pad(moment.getUTCSeconds())}`;
@@ -92,7 +102,7 @@ export class BackupService {
       await encryptFile(snapshot, partial, this.settings.backupPassphrase);
       const verified = await this.verify(partial, snapshot);
       await rename(partial, target);
-      const manifest: BackupView = {
+      const manifest: StoredManifest = {
         fileName,
         createdAt,
         createdBy: actor?.username ?? SYSTEM_ACTOR_LABEL,
@@ -112,7 +122,7 @@ export class BackupService {
       await rename(`${target}${MANIFEST_EXTENSION}${PARTIAL_EXTENSION}`, `${target}${MANIFEST_EXTENSION}`);
       await this.prune();
       this.audit(actor, fileName, origin);
-      return manifest;
+      return { ...manifest, available: true };
     } finally {
       await rm(snapshot, { force: true });
       await rm(partial, { force: true });
@@ -132,13 +142,28 @@ export class BackupService {
       .sort((first, second) => second.createdAt - first.createdAt);
   }
 
+  /**
+   * A manifest as a backup's: one that does not read, or does not read as a backup's, or names another file than its
+   * own, is skipped and logged, its file left where it is. One whose backup file is gone is listed as not available.
+   */
   private async readManifest(name: string): Promise<BackupView | null> {
+    let held: unknown;
     try {
-      return JSON.parse(await readFile(join(this.backupsDirectory, name), "utf8")) as BackupView;
+      held = JSON.parse(await readFile(join(this.backupsDirectory, name), "utf8"));
     } catch (error) {
       log(BACKUP_MESSAGES.manifestUnreadable(name, describeError(error)));
       return null;
     }
+    const parsed = manifestIdentitySchema.safeParse(held);
+    if (!parsed.success || `${parsed.data.fileName}${MANIFEST_EXTENSION}` !== name) {
+      log(BACKUP_MESSAGES.manifestNotItsOwn(name));
+      return null;
+    }
+    const available = await stat(join(this.backupsDirectory, parsed.data.fileName)).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    return { ...(held as StoredManifest), available };
   }
 
   /** The stored file for a name from list(); refuses anything that is not exactly such a name. */
@@ -167,7 +192,7 @@ export class BackupService {
     }
   }
 
-  private async copyOffbox(fileName: string, manifest: BackupView): Promise<boolean> {
+  private async copyOffbox(fileName: string, manifest: StoredManifest): Promise<boolean> {
     const offbox = this.settings.offboxBackupDirectory;
     if (offbox === null) {
       return false;
@@ -186,9 +211,11 @@ export class BackupService {
   }
 
   // Local copies only: the off-box directory is the long-term archive and keeps everything. A name
-  // comes from a manifest file, so only one shaped like a backup's is ever deleted.
+  // comes from a manifest file, so only one shaped like a backup's is ever deleted. Only copies that are there count
+  // towards those kept, and a manifest whose file is gone is left to be looked into, never deleted.
   private async prune() {
     const surplus = (await this.list())
+      .filter(({ available }) => available)
       .slice(BACKUP_RETENTION_COUNT)
       .filter((manifest) => BACKUP_FILE_PATTERN.test(manifest.fileName));
     for (const manifest of surplus) {

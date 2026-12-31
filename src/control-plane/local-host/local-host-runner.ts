@@ -188,13 +188,16 @@ export class LocalHostRunner {
     }
   }
 
+  // With no runner there is nothing more to wait for than what is stopping already: a tick that finds its host
+  // revoked adds nothing. A stop follows the one before it and keeps none of its results.
   private stopRunner(): Promise<unknown> {
     const runner = this.runner;
+    if (runner === null) return this.stopped;
     this.runner = null;
-    const stopping = runner?.then((stop) =>
+    const stopping = runner.then((stop) =>
       stop?.().catch((error: unknown) => log(LOCAL_HOST.failed(describeError(error)))),
     );
-    this.stopped = Promise.all([this.stopped, stopping]);
+    this.stopped = this.stopped.then(() => stopping).then(() => undefined);
     return this.stopped;
   }
 }

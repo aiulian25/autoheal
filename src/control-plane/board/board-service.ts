@@ -1,6 +1,7 @@
 import {
   TASK_FILTERS,
   type BoardCardView,
+  type BoardColumnPageView,
   type BoardView,
   type IncidentSummaryView,
   type TaskSummaryView,
@@ -23,6 +24,7 @@ import type { IncidentsService } from "../incidents/incidents-service.js";
 import type { InventoryService } from "../inventory/inventory-service.js";
 import type { TasksService } from "../tasks/tasks-service.js";
 import { ANOMALY_TASK_LABEL } from "../../shared/metric-trends.js";
+import type { BoardColumnKey } from "../../shared/view-preferences.js";
 
 const incidentCard = (incident: IncidentSummaryView): BoardCardView => ({ kind: BOARD_CARD.incident, incident });
 const taskCard = (task: TaskSummaryView): BoardCardView => ({ kind: BOARD_CARD.task, task });
@@ -46,13 +48,37 @@ const containerOf = (hostId: string | null, containerName: string) => `${hostId}
 export class BoardService {
   constructor(
     private readonly incidents: Pick<IncidentsService, "list">,
-    private readonly tasks: Pick<TasksService, "list">,
+    private readonly tasks: Pick<TasksService, "list" | "listEvery">,
     private readonly inventory: Pick<InventoryService, "hosts">,
     private readonly packages: Pick<HostPackagesService, "rebootNeeded">,
     private readonly clock: () => number = Date.now,
   ) {}
 
+  /** Each column's first cards, and how many each holds in all: the rest are a page each away. */
   board(viewerId: string): BoardView {
+    const columns = this.columns(viewerId);
+    const first = (column: BoardColumnKey) => columns[column].slice(0, BOARD_COLUMN_LIMIT);
+    return {
+      needsYou: first("needsYou"),
+      autoheal: first("autoheal"),
+      noticed: first("noticed"),
+      done: first("done"),
+      totals: {
+        needsYou: columns.needsYou.length,
+        autoheal: columns.autoheal.length,
+        noticed: columns.noticed.length,
+        done: columns.done.length,
+      },
+    };
+  }
+
+  /** A column's cards from an offset, a page of them, in the order the board gives the first. */
+  column(viewerId: string, column: BoardColumnKey, offset: number): BoardColumnPageView {
+    const cards = this.columns(viewerId)[column];
+    return { cards: cards.slice(offset, offset + BOARD_COLUMN_LIMIT), total: cards.length };
+  }
+
+  private columns(viewerId: string): Record<BoardColumnKey, BoardCardView[]> {
     const since = this.clock() - BOARD_DONE_WINDOW_MILLISECONDS;
     const waiting = this.incidentsIn([INCIDENT_STATUS.awaitingApproval]);
     const working = this.incidentsIn(INCIDENT_WORKING_STATUSES);
@@ -68,7 +94,7 @@ export class BoardService {
     const shown = idsOf([...onBoard, ...settled]);
     const open = this.asTheirHostsSay(
       this.tasks
-        .list({ status: TASK_FILTERS.open }, viewerId)
+        .listEvery({ status: TASK_FILTERS.open }, viewerId)
         .filter((task) => !linkedTo(task, active) && !saidTwice(task)),
     );
     const closed = this.tasks
@@ -77,10 +103,10 @@ export class BoardService {
     const needsPerson = (task: TaskSummaryView) => this.needsPerson(task, viewerId);
     const noticed = (task: TaskSummaryView) => !autohealHas(task) && !needsPerson(task);
     return {
-      needsYou: [...waiting.map(incidentCard), ...open.filter(needsPerson).map(taskCard)].slice(0, BOARD_COLUMN_LIMIT),
-      autoheal: [...working.map(incidentCard), ...open.filter(autohealHas).map(taskCard)].slice(0, BOARD_COLUMN_LIMIT),
-      noticed: open.filter(noticed).map(taskCard).slice(0, BOARD_COLUMN_LIMIT),
-      done: [...settled.map(incidentCard), ...closed.map(taskCard)].sort(newestFirst).slice(0, BOARD_COLUMN_LIMIT),
+      needsYou: [...waiting.map(incidentCard), ...open.filter(needsPerson).map(taskCard)],
+      autoheal: [...working.map(incidentCard), ...open.filter(autohealHas).map(taskCard)],
+      noticed: open.filter(noticed).map(taskCard),
+      done: [...settled.map(incidentCard), ...closed.map(taskCard)].sort(newestFirst),
     };
   }
 

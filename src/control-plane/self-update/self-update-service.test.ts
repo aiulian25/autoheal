@@ -144,6 +144,7 @@ describe("Autoheal updating itself, from the dashboard", () => {
     expect(helper).toMatchObject({
       Image: NEW_IMAGE,
       Cmd: ["self-update", containerIdOf(NAME), NEW_IMAGE, REFERENCE],
+      Env: ["DATA_DIRECTORY=/data"],
       User: SELF_UPDATE.user,
       HostConfig: {
         AutoRemove: true,
@@ -254,6 +255,58 @@ describe("Autoheal updating itself, from the dashboard", () => {
         Binds: [`${HOST_SOCKET}:/var/run/docker.sock`, `${DATA_VOLUME}:/data`],
         GroupAdd: [String(statSync(engine.socketPath).gid)],
       },
+    });
+  });
+
+  describe("where DATA_DIRECTORY puts its data", () => {
+    const configured = (dataDirectory: string) =>
+      new SelfUpdateService({
+        docker: new DockerClient(engine.socketPath),
+        reference: REFERENCE,
+        outcomes,
+        auditLog: controlPlane.services.auditLog,
+        clock: () => controlPlane.clock.now,
+        ownContainer: containerIdOf(NAME),
+        socketGroup: () => SOCKET_GROUP,
+        dataDirectory,
+      });
+
+    it("tells the helper the same directory, inside the same volume mounted where the dashboard has it", async () => {
+      await configured("/data/live").start(actor);
+
+      expect(helperCreations()[0]!.specification).toMatchObject({
+        Env: ["DATA_DIRECTORY=/data/live"],
+        HostConfig: { Binds: ["/var/run/docker.sock:/var/run/docker.sock", `${DATA_VOLUME}:/data`] },
+      });
+    });
+
+    it("gives the helper the mount the data is on when that is not /data, and not a volume beside it", async () => {
+      engine.containers.get(NAME)!.Mounts = [
+        SOCKET,
+        DATA,
+        { Type: "bind", Source: "/mnt/storage/autoheal", Destination: "/srv/autoheal" },
+        { Type: "volume", Name: "autoheal_state", Destination: "/srv/autoheal/state" },
+      ] as never;
+
+      await configured("/srv/autoheal/state/").start(actor);
+
+      expect(helperCreations()[0]!.specification).toMatchObject({
+        Env: ["DATA_DIRECTORY=/srv/autoheal/state"],
+        HostConfig: { Binds: ["/var/run/docker.sock:/var/run/docker.sock", "autoheal_state:/srv/autoheal/state"] },
+      });
+    });
+
+    it("offers no update, and starts no helper, where its data is on no mount", async () => {
+      const unmounted = configured("/var/lib/autoheal");
+
+      expect((await unmounted.view()).unavailable).toBe(SELF_UPDATE_TEXT.noOwnContainer);
+      await expect(unmounted.start(actor)).rejects.toThrow();
+      expect(helperCreations()).toEqual([]);
+      expect(engine.containers.get(NAME)!.State.Running).toBe(true);
+    });
+
+    it("is not taken for a folder whose name only begins the same", async () => {
+      expect((await configured("/database").view()).unavailable).toBe(SELF_UPDATE_TEXT.noOwnContainer);
     });
   });
 
@@ -519,6 +572,30 @@ describe("Autoheal updating itself, from the dashboard", () => {
     // Updated from here to an image it no longer runs: someone updated it since, by hand.
     went(NEW_IMAGE);
     expect((await service().view()).last).toBeNull();
+  });
+
+  it("puts a finished update in the audit log before the next one writes over it, though nobody read its status", async () => {
+    outcomes.write({
+      status: SELF_UPDATE_STATUS.rolledBack,
+      from: OLD_IMAGE,
+      to: NEW_IMAGE,
+      reference: REFERENCE,
+      startedAt: 1,
+      finishedAt: 2,
+      message: SELF_UPDATE_TEXT.notHealthy,
+    });
+    const finishedIn = (log: string) => log.split(AUDIT_ACTIONS.selfUpdateFinished).length - 1;
+
+    await service().start(actor);
+
+    const log = await audit();
+    expect(finishedIn(log)).toBe(1);
+    expect(log).toContain(SELF_UPDATE_STATUS.rolledBack);
+    expect(log).toContain(AUDIT_ACTIONS.selfUpdateStarted);
+    // The new update's own status reads add nothing for the one before.
+    await service().view();
+    await service().view();
+    expect(finishedIn(await audit())).toBe(1);
   });
 
   it("puts a finished update in the audit log once, whichever control plane reads it first", async () => {

@@ -129,8 +129,21 @@ export function useSelection() {
       }
       return next;
     });
-  return { selected, toggle, select: (items: readonly string[]) => setSelected(new Set(items)) };
+  // Unticks these alone: what was ticked meanwhile stays.
+  const drop = (items: readonly string[]) =>
+    setSelected((current) => new Set([...current].filter((item) => !items.includes(item))));
+  return { selected, toggle, select: (items: readonly string[]) => setSelected(new Set(items)), drop };
 }
+
+/** The selection as the page shows it: only what is ticked among what can still be handed over. */
+export const shownSelection = (selection: Selection, handable: ReadonlySet<string>): Selection => ({
+  ...selection,
+  selected: new Set([...selection.selected].filter((item) => handable.has(item))),
+});
+
+/** Of what was dropped or asked, what can still be handed over: a decision, or a row still shown and handable. */
+export const stillHandable = (items: readonly string[], handable: ReadonlySet<string>) =>
+  items.filter((item) => item.split(HAND_OVER_SEPARATOR)[0] === HAND_OVER.incident || handable.has(item));
 
 export type Selection = ReturnType<typeof useSelection>;
 

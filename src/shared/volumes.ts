@@ -48,8 +48,23 @@ export const volumeRemovalSchema = z.object({
   names: z.array(z.string().regex(VOLUME_NAME)).min(1).max(REPORT_LIMITS.volumes),
   // A person was told what it holds and said yes. Otherwise only what the host then finds empty goes.
   evenWithData: z.boolean(),
+  // The same yes, for these alone: of several asked about together, the ones shown as holding something. Those shown
+  // as empty were agreed to as empty, and go only if the host still finds them so.
+  withData: z.array(z.string().regex(VOLUME_NAME)).max(REPORT_LIMITS.volumes).optional(),
 });
 export type VolumeRemoval = z.infer<typeof volumeRemovalSchema>;
+
+/**
+ * What a yes to removing these, as they were shown, allows. A volume shown as empty is agreed to as empty. Said so
+ * that a runner from before `withData` errs towards keeping: it removes data only where every volume was shown with it.
+ */
+export function volumeRemovalConsent(shown: readonly Pick<VolumeReport, "name" | "sizeBytes">[]): VolumeRemoval {
+  const names = shown.map(({ name }) => name);
+  const withData = shown.filter(({ sizeBytes }) => sizeBytes !== 0).map(({ name }) => name);
+  if (withData.length === 0) return { names, evenWithData: false };
+  if (withData.length === names.length) return { names, evenWithData: true };
+  return { names, evenWithData: false, withData };
+}
 
 export const volumeLookEntrySchema = z.object({
   path: z.string().max(VOLUME_LOOK.pathCharacters),

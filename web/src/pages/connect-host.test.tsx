@@ -195,6 +195,64 @@ describe("connecting a new host from the tile at the end of the host grid", () =
     expect(sent(fetch, "DELETE", apiPath(API_ROUTES.sshKey, { keyId: "k9" }))).toEqual([null]);
   });
 
+  // The SSH form filled in for mini, with a key pasted: Test stores it, then signs in.
+  const toPastedKey = (dialog: ReturnType<typeof within>) => {
+    type(dialog, /^Name/, "mini");
+    type(dialog, text.address, "192.168.10.123");
+    type(dialog, text.user, "alex");
+  };
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+  it("stays open saying so when a stored key cannot be taken back, and takes it back on the next try", async () => {
+    let removable = false;
+    const DELETE_KEY = apiPath(API_ROUTES.sshKey, { keyId: "k9" });
+    const { fetch } = show({
+      [`GET ${API_ROUTES.settings}`]: settings,
+      [`POST ${API_ROUTES.sshKeys}`]: key({ id: "k9", name: "mini" }),
+      [`POST ${API_ROUTES.sshHosts}`]: pending,
+      [`DELETE ${DELETE_KEY}`]: () =>
+        removable ? new Response(null, { status: 204 }) : json({ error: "internal" }, 500),
+    });
+    const dialog = await openDialog();
+    toPastedKey(dialog);
+    fireEvent.change(await dialog.findByRole("combobox", { name: picker.key }), { target: { value: "paste" } });
+    type(dialog, picker.privateKey, PRIVATE_KEY);
+    fireEvent.click(dialog.getByRole("button", { name: text.test }));
+    await dialog.findByText(pending.hostKeyFingerprint);
+
+    fireEvent.click(dialog.getByRole("button", { name: text.cancel }));
+    expect(await dialog.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).not.toBeNull();
+
+    removable = true;
+    fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sent(fetch, "DELETE", DELETE_KEY)).toEqual([null, null]);
+  });
+
+  it("waits, on Escape, for a key still being stored, then takes that one back too", async () => {
+    let stored!: (response: Response) => void;
+    const { fetch } = show({
+      [`GET ${API_ROUTES.settings}`]: settings,
+      [`POST ${API_ROUTES.sshKeys}`]: () => new Promise<Response>((resolve) => (stored = resolve)),
+      [`POST ${API_ROUTES.sshHosts}`]: pending,
+    });
+    const dialog = await openDialog();
+    toPastedKey(dialog);
+    fireEvent.change(await dialog.findByRole("combobox", { name: picker.key }), { target: { value: "paste" } });
+    type(dialog, picker.privateKey, PRIVATE_KEY);
+    fireEvent.click(dialog.getByRole("button", { name: text.test }));
+    await waitFor(() => expect(stored).toBeDefined());
+
+    fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    expect(await dialog.findByText(text.cancelWaits)).toBeTruthy();
+    stored(json(key({ id: "k7", name: "mini" })));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sent(fetch, "DELETE", apiPath(API_ROUTES.sshKey, { keyId: "k7" }))).toEqual([null]);
+  });
+
   it("with a runner: makes its install command, waits for it, and is done once it joined", async () => {
     const enrolled = enrolledWith("mkdir -p autoheal && cd autoheal && docker compose up -d");
     const { fetch, rerender } = show({
@@ -287,6 +345,34 @@ describe("connecting a new host from the tile at the end of the host grid", () =
     expect(sent(fetch, "POST", API_ROUTES.hosts)).toEqual([{ address: settings.runnerAddress }]);
 
     fireEvent.click(dialog.getByRole("button", { name: text.cancel }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sent(fetch, "POST", CANCEL)).toEqual([null]);
+    expect(sent(fetch, "POST", REVOKE)).toEqual([]);
+  });
+
+  it("waits, on Cancel, for a runner host still being made, then asks the dashboard to take it back", async () => {
+    let made!: (response: Response) => void;
+    const { fetch } = show({
+      [`GET ${API_ROUTES.settings}`]: settings,
+      [`POST ${API_ROUTES.hosts}`]: () => new Promise<Response>((resolve) => (made = resolve)),
+      [`POST ${CANCEL}`]: { cancelled: true },
+    });
+    const dialog = await openDialog();
+    fireEvent.change(dialog.getByRole("combobox", { name: new RegExp(`^${text.connection}`) }), {
+      target: { value: "runner" },
+    });
+    fireEvent.click(await dialog.findByRole("button", { name: text.makeCommand }));
+    await waitFor(() => expect(made).toBeDefined());
+
+    fireEvent.click(dialog.getByRole("button", { name: text.cancel }));
+    expect(await dialog.findByText(text.cancelWaits)).toBeTruthy();
+    expect(sent(fetch, "POST", CANCEL)).toEqual([]);
+    made(
+      new Response(JSON.stringify(enrolledWith("docker compose up -d")), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(sent(fetch, "POST", CANCEL)).toEqual([null]);

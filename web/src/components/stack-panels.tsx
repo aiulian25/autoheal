@@ -6,61 +6,76 @@ import { STACK_ASK } from "../../../src/shared/stacks.js";
 import { TEXT } from "../constants.js";
 import { bytes } from "../format.js";
 import { useUpdateRun } from "../update-runs.js";
+import { IMAGE_CHECK, imageCheckOf, type ImageCheck } from "../image-checks.js";
 import { ErrorNotice } from "./common.js";
+import { CheckSummary } from "./update-card.js";
 import { askStack, useStackJob } from "./compose-panel.js";
 
 const text = TEXT.stacks;
+// A row is green only for what will be updated, and stands out where its image's state is not known.
+const ROW_TONE: Record<ImageCheck, string> = {
+  [IMAGE_CHECK.waiting]: "text-good",
+  [IMAGE_CHECK.current]: "muted",
+  [IMAGE_CHECK.off]: "muted",
+  [IMAGE_CHECK.notChecked]: "text-warning",
+  [IMAGE_CHECK.failed]: "text-warning",
+};
 
 /** What is new in a stack: databases stay unticked, as everywhere else, and each goes one at a time. */
 export function StackUpdatePanel({
   hostId,
   stack,
   members,
-  overSsh,
   onClose,
 }: {
   hostId: string;
   stack: string;
   members: readonly ContainerView[];
-  overSsh: boolean;
   onClose: () => void;
 }) {
   const { review, impact, busy, error } = useUpdateRun(hostId);
   const isDatabase = (container: ContainerView) => container.byItself.updateLock === CONTROL_LOCK.database;
   const waiting = members.filter(hasUpdate);
-  const [ticked, setTicked] = useState<ReadonlySet<string>>(
-    new Set(waiting.filter((container) => !isDatabase(container)).map(({ name }) => name)),
-  );
-  const toggle = (name: string) =>
-    setTicked(ticked.has(name) ? new Set([...ticked].filter((other) => other !== name)) : new Set([...ticked, name]));
+  // Only what a person ticked or unticked themselves is kept; everything else is ticked unless it is a database.
+  // What is updated is read from the rows as they are now: a container no longer waiting is no part of it, and one
+  // that starts waiting while the panel is open is.
+  const [choices, setChoices] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const isTicked = (container: ContainerView) => choices.get(container.name) ?? !isDatabase(container);
+  const chosen = waiting.filter(isTicked).map(({ name }) => name);
+  const toggle = (container: ContainerView) => setChoices(new Map(choices).set(container.name, !isTicked(container)));
+  const rowLine = (container: ContainerView, check: ImageCheck) =>
+    check === IMAGE_CHECK.waiting && isDatabase(container) ? text.update.database : text.update.rows[check];
   return (
     <div className="compose-panel">
       <p className="small">
         <strong>{text.update.title(stack)}</strong>
       </p>
-      {waiting.length === 0 && <p className="small muted">{text.update.none}</p>}
+      {waiting.length === 0 && (
+        <div className="small">
+          <CheckSummary containers={members} />
+        </div>
+      )}
       {members.map((container) => {
-        const isNew = waiting.includes(container);
-        const line = isNew && isDatabase(container) ? text.update.database : text.update.willUpdate;
+        const check = imageCheckOf(container);
+        const isNew = check === IMAGE_CHECK.waiting;
         return (
           <div key={container.name} className="network-panel-row">
             <span>
               {isNew && (
                 <input
                   type="checkbox"
-                  checked={ticked.has(container.name)}
+                  checked={isTicked(container)}
                   aria-label={text.update.tick(container.name)}
-                  onChange={() => toggle(container.name)}
+                  onChange={() => toggle(container)}
                 />
               )}{" "}
               <span className="mono">{container.name}</span>
             </span>
             <span className="mono muted">{container.image}</span>
-            <span className={isNew ? "text-good" : "muted"}>{isNew ? line : text.update.upToDate}</span>
+            <span className={ROW_TONE[check]}>{rowLine(container, check)}</span>
           </div>
         );
       })}
-      {waiting.length > 0 && overSsh && <p className="small text-warning">{text.update.noCopy}</p>}
       <ErrorNotice error={error} />
       {impact}
       <div className="compose-foot">
@@ -72,10 +87,10 @@ export function StackUpdatePanel({
           <button
             type="button"
             className="primary"
-            disabled={ticked.size === 0 || busy}
-            onClick={() => review([...ticked])}
+            disabled={chosen.length === 0 || busy}
+            onClick={() => review(chosen)}
           >
-            {text.update.go(ticked.size)}
+            {text.update.go(chosen.length)}
           </button>
         )}
       </div>
@@ -167,6 +182,18 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
               ))}
             </span>
           </div>
+          {removal.volumes.length > 0 && (
+            <div className="stack-remove-row">
+              <span className="muted">{text.remove.volumes}</span>
+              <span>
+                {removal.volumes.map((name) => (
+                  <span key={name} className="mono stack-remove-path">
+                    {name}
+                  </span>
+                ))}
+              </span>
+            </div>
+          )}
           {removal.kept.length > 0 && (
             <div className="stack-remove-row">
               <span className="muted">{text.remove.kept}</span>
@@ -200,7 +227,17 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
           type="button"
           className="danger"
           disabled={removal === null || stackJob.running}
-          onClick={() => stackJob.start.mutate({ action: JOB_ACTION.stackRemove, project: stack, removeData })}
+          onClick={() =>
+            stackJob.start.mutate({
+              action: JOB_ACTION.stackRemove,
+              project: stack,
+              removeData,
+              // Exactly what is on the screen: the host removes nothing more than this, whatever changed since.
+              ...(removeData && removal !== null
+                ? { reviewed: { data: removal.data.map(({ path }) => path), volumes: removal.volumes } }
+                : {}),
+            })
+          }
         >
           {removeData ? text.remove.dataGo : text.remove.keepGo}
         </button>

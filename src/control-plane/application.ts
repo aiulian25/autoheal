@@ -192,6 +192,7 @@ async function recoverFromRestart(
   }
   const cancelled = services.incidentsService.cancelInterrupted();
   const finished = services.replayService.finishInterrupted();
+  services.applicationBackups.endInterrupted();
   await services.restoreService.clearPending();
   if (cancelled > 0 || finished > 0) {
     log(COMMAND_MESSAGES.recovered(cancelled, finished));
@@ -393,6 +394,8 @@ export async function runControlPlane(): Promise<number> {
   );
 
   return untilShutdown(async () => {
+    // First: the services stopped below refuse every call while a restore holds the database.
+    await databaseHandle.restore.endRestores();
     clearTimeout(detectorStart);
     clearInterval(detectorTimer ?? undefined);
     stopLooking?.();

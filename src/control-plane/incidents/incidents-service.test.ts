@@ -4,6 +4,7 @@ import { startTestControlPlane, type TestControlPlane } from "../../../test/supp
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, type EnrolledHostView } from "../../shared/api.js";
 import {
+  INCIDENT_LIST_LIMIT,
   INCIDENT_STATUS,
   TRACE,
   VERDICT_ESCALATED,
@@ -12,7 +13,7 @@ import {
   type IncidentStatus,
 } from "../../shared/constants.js";
 import type { IncidentSubmission, Outcome } from "../../shared/protocol.js";
-import { hosts, incidentEvents } from "../database/schema.js";
+import { hosts, incidentEvents, incidents } from "../database/schema.js";
 import type { IncidentsService } from "./incidents-service.js";
 
 const submission: IncidentSubmission = {
@@ -92,6 +93,27 @@ describe("an incident's own transitions", () => {
       expect(traceOf(incident.id)).toEqual([TRACE.reported, TRACE.outcomeReported]);
     },
   );
+
+  it("counts every incident waiting for a person, past the most its list shows, and only those", () => {
+    const waitOn = (containerName: string) =>
+      service.create(
+        hostRow(alder),
+        { ...submission, report: { ...submission.report, containerName } },
+        INCIDENT_STATUS.awaitingApproval,
+      );
+    for (let index = 0; index < INCIDENT_LIST_LIMIT - 1; index += 1) waitOn(`app-${index}`);
+    open(INCIDENT_STATUS.resolved);
+    expect(service.countIn(INCIDENT_STATUS.awaitingApproval)).toBe(INCIDENT_LIST_LIMIT - 1);
+    waitOn("app-last-but-one");
+    expect(service.countIn(INCIDENT_STATUS.awaitingApproval)).toBe(INCIDENT_LIST_LIMIT);
+    const last = waitOn("app-last");
+    expect(service.countIn(INCIDENT_STATUS.awaitingApproval)).toBe(INCIDENT_LIST_LIMIT + 1);
+    expect(service.list({ status: INCIDENT_STATUS.awaitingApproval })).toHaveLength(INCIDENT_LIST_LIMIT);
+
+    // One decided: one fewer waits.
+    database().update(incidents).set({ status: INCIDENT_STATUS.resolved }).where(eq(incidents.id, last.id)).run();
+    expect(service.countIn(INCIDENT_STATUS.awaitingApproval)).toBe(INCIDENT_LIST_LIMIT);
+  });
 
   it("takes no outcome from a host the incident is not on", () => {
     const incident = open(INCIDENT_STATUS.decided);

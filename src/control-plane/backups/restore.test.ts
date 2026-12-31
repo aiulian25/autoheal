@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
@@ -46,6 +46,18 @@ import { SecretBox } from "../database/secret-box.js";
 import { encryptBackup } from "./backup-crypto.js";
 import { RestoreJournal } from "./restore-journal.js";
 import { clearRestoreLeftover, forgetSetAsideDatabases, restoreOffline } from "./restore-service.js";
+
+// A file the system will not move for now, as one held open elsewhere: none, until a test names one.
+const moves = vi.hoisted(() => ({ refused: (from: string): boolean => from === "" }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const files = await importOriginal<typeof import("node:fs/promises")>();
+  const rename: typeof files.rename = async (from, to) => {
+    if (moves.refused(String(from)))
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    return files.rename(from, to);
+  };
+  return { ...files, rename };
+});
 
 const databaseFile = () => join(mkdtempSync(join(tmpdir(), "autoheal-restore-")), "autoheal.sqlite");
 const SEED = "JBSWY3DPEHPK3PXP";
@@ -244,6 +256,26 @@ describe("restore", () => {
     expect(controlPlane.services.databaseHandle.sqlite.pragma("integrity_check", { simple: true })).toBe("ok");
     expect(lifecycle.busy).toBe(false);
     expect((await backups.list()).some(({ origin }) => origin === "pre_restore")).toBe(true);
+  });
+
+  it("keeps only the newest of two reviews asked at once, and the last one when a newer cannot be read", async () => {
+    const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+    const ask = () => admin.post(apiPath(API_ROUTES.backupRestore, { fileName: backup.fileName }));
+    const cancel = (restoreId: string) =>
+      admin.request({ method: "DELETE", url: apiPath(API_ROUTES.restore, { restoreId }) });
+
+    const answers = await Promise.all([ask(), ask()]);
+    const kept = answers
+      .filter((answer) => answer.statusCode === 200)
+      .map((answer) => answer.json<RestorePreviewView>());
+    const dropped = answers.filter((answer) => answer.statusCode !== 200);
+    expect(kept).toHaveLength(1);
+    expect(dropped.map((answer) => answer.json())).toEqual([{ error: "restore_superseded" }]);
+
+    // A newer review that cannot be read leaves the one before it standing.
+    expect((await upload(new Uint8Array([1, 2, 3]))).json()).toEqual({ error: "backup_unreadable" });
+    expect((await cancel(kept[0]!.restoreId)).statusCode).toBe(204);
+    expect((await cancel(kept[0]!.restoreId)).json()).toEqual({ error: "restore_not_found" });
   });
 
   it("brings the data back, cancels what was waiting, and signs everyone out", async () => {
@@ -889,7 +921,8 @@ describe("restore", () => {
       backupPath,
       now,
     );
-    expect(existsSync(result.previousKeptAt)).toBe(true);
+    const previousKeptAt = result.previousKeptAt!;
+    expect(existsSync(previousKeptAt)).toBe(true);
     const restored = new DatabaseHandle(databasePath);
     expect(
       restored.database
@@ -903,9 +936,9 @@ describe("restore", () => {
     const sweptAt = (moment: number) =>
       new RetentionSweep(restored, new AuditLog(restored, () => undefined), () => moment).sweep();
     expect(sweptAt(now + SET_ASIDE_KEPT_MILLISECONDS)).toMatchObject({ previousDatabases: 0 });
-    expect(existsSync(result.previousKeptAt)).toBe(true);
+    expect(existsSync(previousKeptAt)).toBe(true);
     expect(sweptAt(now + SET_ASIDE_KEPT_MILLISECONDS + 1)).toMatchObject({ previousDatabases: 1 });
-    expect(existsSync(result.previousKeptAt)).toBe(false);
+    expect(existsSync(previousKeptAt)).toBe(false);
     restored.close();
     expect(stdout.join("")).toContain("command_line");
     controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
@@ -965,7 +998,7 @@ describe("restore", () => {
       expect(keptCopies.map((path) => readFileSync(path, "utf8"))).toEqual([copied]);
       expect(said).toContain(keptCopies[0]);
       expect(existsSync(copyPath)).toBe(false);
-      const replaced = new Database(result.previousKeptAt, { readonly: true });
+      const replaced = new Database(result.previousKeptAt!, { readonly: true });
       expect(replaced.prepare("SELECT label FROM hosts").all()).toEqual([{ label: "After-backup" }]);
       replaced.close();
       // And both go when their days are over.
@@ -974,4 +1007,169 @@ describe("restore", () => {
       controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
     },
   );
+
+  describe("a command-line restore whose files will not move", () => {
+    const SET_ASIDE_MARK = "before-restore";
+    const LEFT_IN_LOG = "written last, and only in the write-ahead log";
+
+    afterEach(async () => {
+      moves.refused = () => false;
+      controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+    });
+
+    // A backup, then a host added since, then the control plane stopped, as the command runs.
+    const stoppedAfterBackup = async () => {
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      const backupPath = join(controlPlane.services.backupService.backupsDirectory, backup.fileName);
+      await admin.post(API_ROUTES.hosts, { label: "After-backup" });
+      const databasePath = controlPlane.services.databaseHandle.path;
+      await controlPlane.app.close();
+      controlPlane.services.databaseHandle.close();
+      const folder = dirname(databasePath);
+      const restore = (now = Date.now()) =>
+        restoreOffline(
+          (handle) => new AuditLog(handle, () => undefined),
+          { databasePath, temporaryDirectory: join(folder, "tmp"), passphrase: TEST_BACKUP_PASSPHRASE },
+          backupPath,
+          now,
+        );
+      return { databasePath, folder, restore, backupPath, fileName: backup.fileName };
+    };
+    const read = <Row>(path: string, sql: string) => {
+      const sqlite = new Database(path, { readonly: true });
+      try {
+        return sqlite.prepare(sql).all() as Row[];
+      } finally {
+        sqlite.close();
+      }
+    };
+    const hostsIn = (path: string) =>
+      read<{ label: string }>(path, "SELECT label FROM hosts").map((host) => host.label);
+    const setAsideIn = (folder: string) => readdirSync(folder).filter((name) => name.includes(SET_ASIDE_MARK));
+    // As a control plane that was killed leaves its database: the last write in the write-ahead log, not in the file.
+    const leaveLastWriteInLog = (databasePath: string) => {
+      const log = `${databasePath}${SQLITE_WAL_SUFFIX}`;
+      const sqlite = new Database(databasePath);
+      sqlite.pragma("wal_autocheckpoint = 0");
+      sqlite.exec("CREATE TABLE left_in_log (note TEXT)");
+      sqlite.prepare("INSERT INTO left_in_log VALUES (?)").run(LEFT_IN_LOG);
+      copyFileSync(databasePath, `${databasePath}.killed`);
+      copyFileSync(log, `${log}.killed`);
+      sqlite.close();
+      copyFileSync(`${databasePath}.killed`, databasePath);
+      copyFileSync(`${log}.killed`, log);
+    };
+    const leftInLog = (path: string) =>
+      read<{ note: string }>(path, "SELECT note FROM left_in_log").map((row) => row.note);
+
+    it("replaces nothing when the database will not move aside, and goes through once it will", async () => {
+      const { databasePath, folder, restore } = await stoppedAfterBackup();
+      moves.refused = (from) => from === databasePath;
+
+      const refused = await restore().catch((error: Error) => error.message);
+
+      expect(refused).toContain("EBUSY");
+      expect(refused).toContain("stays where it was");
+      expect(setAsideIn(folder)).toEqual([]);
+      expect(readdirSync(join(folder, "tmp")).filter((name) => name.includes(RESTORE_SUFFIX))).toEqual([]);
+      expect(hostsIn(databasePath)).toEqual(["After-backup"]);
+      moves.refused = () => false;
+      const result = await restore();
+      expect(hostsIn(result.previousKeptAt!)).toEqual(["After-backup"]);
+      expect(hostsIn(databasePath)).toEqual([]);
+    });
+
+    it("puts the database back beside its write-ahead log when that will not move", async () => {
+      const { databasePath, folder, restore } = await stoppedAfterBackup();
+      leaveLastWriteInLog(databasePath);
+      moves.refused = (from) => from === `${databasePath}${SQLITE_WAL_SUFFIX}`;
+
+      await expect(restore()).rejects.toThrow("EBUSY");
+
+      expect(setAsideIn(folder)).toEqual([]);
+      expect(leftInLog(databasePath)).toEqual([LEFT_IN_LOG]);
+      expect(hostsIn(databasePath)).toEqual(["After-backup"]);
+    });
+
+    it("sets the write-ahead log aside with its database, never under the one restored", async () => {
+      const { databasePath, restore } = await stoppedAfterBackup();
+      leaveLastWriteInLog(databasePath);
+
+      const result = await restore();
+
+      expect(existsSync(`${databasePath}${SQLITE_WAL_SUFFIX}`)).toBe(false);
+      expect(read(databasePath, "SELECT name FROM sqlite_master WHERE name = 'left_in_log'")).toEqual([]);
+      expect(read(databasePath, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+      expect(leftInLog(result.previousKeptAt!)).toEqual([LEFT_IN_LOG]);
+    });
+
+    it("puts the database back when the backup will not go into its place", async () => {
+      const { databasePath, folder, restore } = await stoppedAfterBackup();
+      leaveLastWriteInLog(databasePath);
+      moves.refused = (from) => from.endsWith(RESTORE_SUFFIX);
+
+      const refused = await restore().catch((error: Error) => error.message);
+
+      expect(refused).toBe(RESTORE_MESSAGES.notReplaced("EBUSY: resource busy or locked"));
+      expect(setAsideIn(folder)).toEqual([]);
+      expect(leftInLog(databasePath)).toEqual([LEFT_IN_LOG]);
+      expect(hostsIn(databasePath)).toEqual(["After-backup"]);
+      moves.refused = () => false;
+      const result = await restore();
+      expect(leftInLog(result.previousKeptAt!)).toEqual([LEFT_IN_LOG]);
+      expect(hostsIn(databasePath)).toEqual([]);
+    });
+
+    it("keeps the record of a restore cut short until that one's copy is set aside", async () => {
+      const { databasePath, folder, restore, fileName } = await stoppedAfterBackup();
+      const copyPath = `${databasePath}${ROLLBACK_SUFFIX}`;
+      const recordPath = join(folder, RESTORE_JOURNAL_FILE);
+      const copied = "the database from before the one cut short";
+      writeFileSync(copyPath, copied);
+      const record = { version: 1, restoreId: randomUUID(), phase: RESTORE_PHASE.settling, databasePath };
+      writeFileSync(
+        recordPath,
+        JSON.stringify({ ...record, snapshotPath: "", rollbackPath: copyPath, safetyBackup: fileName }),
+      );
+      moves.refused = (from) => from === copyPath;
+      const now = Date.now();
+
+      const refused = await restore(now).catch((error: Error) => error.message);
+
+      const [replaced] = setAsideIn(folder).filter((name) => name !== basename(copyPath));
+      expect(refused).toContain(join(folder, replaced!));
+      expect(refused).toContain(recordPath);
+      expect(hostsIn(join(folder, replaced!))).toEqual(["After-backup"]);
+      expect(existsSync(recordPath)).toBe(true);
+      expect(readFileSync(copyPath, "utf8")).toBe(copied);
+      expect(() => clearRestoreLeftover(folder, databasePath)).toThrow();
+      moves.refused = () => false;
+      await restore(now);
+      expect(existsSync(recordPath)).toBe(false);
+      expect(existsSync(copyPath)).toBe(false);
+      const kept = setAsideIn(folder).map((name) => readFileSync(join(folder, name), "utf8"));
+      expect(kept.filter((text) => text === copied)).toHaveLength(1);
+      // The database replaced first, the restored one the second run replaced, and the copy: none over another.
+      expect(forgetSetAsideDatabases(databasePath, now + SET_ASIDE_KEPT_MILLISECONDS)).toBe(3);
+    });
+
+    it("names no kept database where there was none to replace, as on a new machine", async () => {
+      const { databasePath, backupPath, restore } = await stoppedAfterBackup();
+      const newMachine = join(mkdtempSync(join(tmpdir(), "autoheal-new-machine-")), basename(databasePath));
+      const temporaryDirectory = join(dirname(newMachine), "tmp");
+
+      const result = await restoreOffline(
+        (handle) => new AuditLog(handle, () => undefined),
+        { databasePath: newMachine, temporaryDirectory, passphrase: TEST_BACKUP_PASSPHRASE },
+        backupPath,
+        Date.now(),
+      );
+
+      expect(result.previousKeptAt).toBeNull();
+      expect(setAsideIn(dirname(newMachine))).toEqual([]);
+      expect(hostsIn(newMachine)).toEqual([]);
+      expect(RESTORE_MESSAGES.done("backup", result.schemaVersion, null)).not.toContain("null");
+      await restore();
+    });
+  });
 });

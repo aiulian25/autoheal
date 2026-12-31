@@ -1,4 +1,4 @@
-import type { AvailabilityGroupsService } from "../inventory/availability-groups-service.js";
+import { membershipChanged, type AvailabilityGroupsService } from "../inventory/availability-groups-service.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, notInArray } from "drizzle-orm";
 import { API_ERRORS } from "../../shared/api.js";
@@ -75,7 +75,7 @@ export interface RebootPlanDependencies {
   audit: AuditLog;
   owner: Pick<OwnerCheck, "is">;
   // What an application's replicas say about taking hosts down; absent where no group is set up.
-  availability?: Pick<AvailabilityGroupsService, "problemFor">;
+  availability?: Pick<AvailabilityGroupsService, "problemFor" | "membershipOf">;
   // The same way in as the Reboot button: it refuses a host that cannot be asked, or that has a job still open.
   hostPackages: Pick<HostPackagesService, "request">;
   power: Pick<PowerService, "powerOf" | "rebootProgress" | "lastSeenOf">;
@@ -194,10 +194,27 @@ export class RebootPlansService {
 
   /** Why the next host may not go down now; null when it may. Asked fresh before every reboot. */
   private gateProblem(plan: Pick<RebootPlanView, "body" | "createdBy">, target: { hostId: string; hostLabel: string }) {
-    const { body, createdBy } = plan;
-    if (!this.dependencies.owner.is(createdBy.userId)) return REBOOT_PLAN_TEXT.noLongerAllowed;
     const targetProblem = this.hostProblem(this.hostRow(target.hostId), target.hostLabel);
     if (targetProblem !== null) return targetProblem;
+    return this.restProblem(plan, target);
+  }
+
+  /**
+   * Why a reboot this plan already asked for may not be handed to its host now; null when it may, or when the job is
+   * no plan's. A job can wait minutes for its host to collect it, and what let it be asked is only good for one: a
+   * peer may have gone quiet since, or a check failed. The host itself is not asked about again: it is here,
+   * collecting, and its own reboot is the one waiting.
+   */
+  deliveryProblem(jobId: string): string | null {
+    const plan = this.openOrUnknown().plans.find(({ status }) => status === REBOOT_PLAN_STATUS.running);
+    const step = plan?.steps.find((one) => one.jobId === jobId && one.status === REBOOT_STEP_STATUS.asked);
+    return plan === undefined || step === undefined ? null : this.restProblem(plan, step);
+  }
+
+  // Everything but the host itself: who approved it, the other hosts, the groups it serves in, and the plan's checks.
+  private restProblem(plan: Pick<RebootPlanView, "body" | "createdBy">, target: { hostId: string; hostLabel: string }) {
+    const { body, createdBy } = plan;
+    if (!this.dependencies.owner.is(createdBy.userId)) return REBOOT_PLAN_TEXT.noLongerAllowed;
     const others = body.hostIds.filter((hostId) => hostId !== target.hostId);
     const healthy = others.filter((hostId) => this.hostProblem(this.hostRow(hostId), "") === null).length;
     if (healthy < body.minimumHealthy) {
@@ -243,7 +260,18 @@ export class RebootPlansService {
       problem:
         this.unreadableProblem() ??
         this.gateProblem({ body, createdBy: actor }, { hostId: first.id, hostLabel: first.label }),
+      groups: { ...this.groupsNow(body) },
     };
+  }
+
+  // The availability groups of a plan's hosts as they are now.
+  private groupsNow(body: RebootPlanBody) {
+    return this.dependencies.availability?.membershipOf({ hostIds: body.hostIds }) ?? {};
+  }
+
+  // Whether the availability groups of a plan's hosts are not those its review saw, or it kept no record of them.
+  private groupsChanged(body: RebootPlanBody) {
+    return membershipChanged(body.groups, this.groupsNow(body));
   }
 
   /** Approves one plan as it stands: it never changes after this. */
@@ -252,6 +280,8 @@ export class RebootPlansService {
     // Whether a reboot is already going on cannot be told while a row is unreadable, so none is authorized.
     if (unreadable.length > 0) throw new DomainError(API_ERRORS.rebootPlanUnreadable);
     if (plans.some(isOpen)) throw new DomainError(API_ERRORS.rebootPlanBusy);
+    // Approved as reviewed: a group changed since, set up or taken away, would quietly change what the plan keeps up.
+    if (this.groupsChanged(body)) throw new DomainError(API_ERRORS.availabilityChanged);
     const members = this.eligibleHosts(body);
     const now = this.dependencies.clock();
     const plan: RebootPlanView = {
@@ -371,7 +401,8 @@ export class RebootPlansService {
       this.stop(plan, REBOOT_PLAN_TEXT.windowOver);
       return;
     }
-    const problem = this.gateProblem(plan, step);
+    // Before each reboot, as when it was approved: a group changed since makes it a plan nobody reviewed.
+    const problem = this.groupsChanged(plan.body) ? REBOOT_PLAN_TEXT.groupsChanged : this.gateProblem(plan, step);
     if (problem !== null) {
       this.stop(plan, problem);
       return;

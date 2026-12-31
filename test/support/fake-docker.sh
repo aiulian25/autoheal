@@ -2,7 +2,8 @@
 # A stand-in for the docker command, for the drills' tests: no engine is ever asked. What exists is a list of lines in
 # $FAKE_DOCKER_WORLD ("container NAME", "volume NAME", "image NAME", "network NAME"); every call is noted in
 # $FAKE_DOCKER_CALLS, after the engine it was asked of; a command named in $FAKE_DOCKER_FAIL (run, build, save, load…)
-# fails.
+# fails. "compose … up" makes the SSH sandbox's container, volume and network, and "compose … down" removes them; they
+# fail as compose-up and compose-down.
 echo "${DOCKER_HOST:-default} $*" >>"$FAKE_DOCKER_CALLS"
 world="$FAKE_DOCKER_WORLD"
 has() { grep -qxF "$1 $2" "$world"; }
@@ -51,6 +52,16 @@ run)
   failing run && exit 1
   add container "$(name_after --name "$@")"
   echo "fake-container-id"
+  ;;
+compose)
+  sandbox=(container:autoheal-ssh-sandbox volume:autoheal-ssh-sandbox_store network:autoheal-ssh-sandbox_default)
+  if [[ " $* " == *" up "* ]]; then
+    failing compose-up && exit 1
+    for made in "${sandbox[@]}"; do add "${made%%:*}" "${made#*:}"; done
+  elif [[ " $* " == *" down "* ]]; then
+    failing compose-down && exit 1
+    for made in "${sandbox[@]}"; do drop "${made%%:*}" "${made#*:}" || true; done
+  fi
   ;;
 build)
   failing build && exit 1

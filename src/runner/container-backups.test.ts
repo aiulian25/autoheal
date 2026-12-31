@@ -163,7 +163,7 @@ function setup(
       events.push(`policy ${name} ${policy.Name}`);
       policies.set(name, policy.Name);
     },
-    volumes: async () => [...volumes.values()].map((Labels, index) => ({ Name: `v${index}`, Labels })),
+    volumes: async () => [...volumes.entries()].map(([Name, Labels]) => ({ Name, Labels })),
     createVolume: async (name: string, labels: Record<string, string>) => {
       volumes.set(name, labels);
     },
@@ -1868,6 +1868,43 @@ describe("a stack's Compose files", () => {
       expect(context.backups.isBlocked("web")).toBe(true);
     });
 
+    it.each([
+      ["cannot be read", async () => ({ error: "the host did not answer", files: null })],
+      [
+        "are read without the file the backup holds",
+        async () => ({
+          error: null,
+          files: {
+            project: PROJECT,
+            folder: "/srv/wiki",
+            builds: false,
+            files: [
+              { path: "/srv/wiki/other.yaml", kind: "compose", text: "image: wiki:2", hash: "h", hasPrevious: false },
+            ],
+          },
+        }),
+      ],
+      [
+        "fail to be read at all",
+        async () => {
+          throw new Error("the helper stopped");
+        },
+      ],
+    ])("keeps it stopped and brings nothing up when its files as they are now %s", async (_what, read) => {
+      const made = withStacks("image: wiki:2");
+      made.answer.mockImplementation((async ({ kind }: { kind: string }) =>
+        kind === "save" ? { error: null } : read()) as never);
+
+      const { succeeded, outcome } = await restore(made.context, { target });
+
+      expect(succeeded).toBe(false);
+      expect(outcome).toContain("its Compose files were left as they are");
+      expect(made.run).not.toHaveBeenCalled();
+      expect(made.answer.mock.calls.filter(([{ kind }]) => kind === "save")).toEqual([]);
+      expect(made.context.running.get("web")).toBe(false);
+      expect(made.context.backups.isBlocked("web")).toBe(true);
+    });
+
     it("finishes when restored again once its files can come back, and only Compose starts it", async () => {
       const made = withStacks("image: wiki:2", "the host keeps these to itself");
       await restore(made.context, { target });
@@ -2183,6 +2220,213 @@ describe("after a crash", () => {
     expect(context.running.get("app")).toBe(false);
     expect(context.backups.isBlocked("app")).toBe(true);
   });
+
+  describe("with more than one record left behind", () => {
+    const APP_STOPPED = [{ id: "id-app", name: "app", policy: null }];
+    const volumeOf = (id: string, revision: number) => `${CONTAINER_BACKUP.journalPrefix}${id}-${revision}`;
+    const record = (over: Record<string, unknown>) => ({
+      [CONTAINER_BACKUP.journalLabel]: "1",
+      [CONTAINER_BACKUP.journalRecord]: JSON.stringify({
+        id: "job",
+        revision: 0,
+        kind: "restore",
+        phase: "stopped",
+        stopped: APP_STOPPED,
+        ...over,
+      }),
+    });
+    // Docker lists volumes in no promised order: each case is tried with its records found both ways round.
+    const leftBehind = (
+      context: ReturnType<typeof setup>,
+      order: string,
+      records: [string, Record<string, string>][],
+    ) => {
+      for (const [name, labels] of order === "oldest first" ? records : records.toReversed())
+        context.volumes.set(name, labels);
+    };
+    const journalVolumes = (context: ReturnType<typeof setup>) =>
+      [...context.volumes.keys()].filter((name) => name.startsWith(CONTAINER_BACKUP.journalPrefix)).sort();
+    const startsOf = (context: ReturnType<typeof setup>) =>
+      context.events.filter((event) => event.startsWith("start "));
+    // The runner coming up again: nothing it knew is kept, only what Docker still holds.
+    const startedAgain = (context: ReturnType<typeof setup>) =>
+      new ContainerBackups((context.backups as unknown as { dependencies: ContainerBackupsDependencies }).dependencies);
+    // Docker refusing to remove these volumes, as an earlier revision that would not go.
+    const refuseRemoving = (context: ReturnType<typeof setup>, refused: (name: string) => boolean) => {
+      const { removeVolume } = context.docker;
+      context.docker.removeVolume = async (name: string) => {
+        if (refused(name)) throw new Error(`cannot remove ${name}`);
+        await removeVolume(name);
+      };
+      return () => {
+        context.docker.removeVolume = removeVolume;
+      };
+    };
+    const orders = ["oldest first", "newest first"];
+    const unfinished = ["writing", "activating", "incomplete"];
+    const cases = orders.flatMap((order) => unfinished.map((phase) => ({ order, phase })));
+
+    it.each(cases)(
+      "starts nothing an earlier revision had stopped once the restore went on to $phase, found $order",
+      async ({ order, phase }) => {
+        const context = setup({ app: { ...APP, running: false } });
+        leftBehind(context, order, [
+          [volumeOf("job", 0), record({ revision: 0, phase: "stopped" })],
+          [volumeOf("job", 1), record({ revision: 1, phase })],
+        ]);
+
+        await context.backups.recover();
+
+        expect(startsOf(context)).toEqual([]);
+        expect(context.running.get("app")).toBe(false);
+        expect(context.backups.isBlocked("app")).toBe(true);
+        expect(journalVolumes(context)).toEqual([volumeOf("job", 1)]);
+      },
+    );
+
+    it.each(orders)(
+      "starts nothing a restore holds from a backup's record that never went, found %s",
+      async (order) => {
+        const context = setup({ app: { ...APP, running: false } });
+        leftBehind(context, order, [
+          [volumeOf("backup-job", 3), record({ id: "backup-job", revision: 3, kind: "backup" })],
+          [volumeOf("job", 1), record({ revision: 1, phase: "writing" })],
+        ]);
+
+        await context.backups.recover();
+
+        expect(startsOf(context)).toEqual([]);
+        expect(context.backups.isBlocked("app")).toBe(true);
+        expect(journalVolumes(context)).toEqual([volumeOf("job", 1)]);
+      },
+    );
+
+    it.each(orders)("starts once what the latest revision says is safe to start, found %s", async (order) => {
+      const context = setup({ app: { ...APP, running: false } });
+      leftBehind(context, order, [
+        [volumeOf("job", 0), record({ revision: 0, stopped: [] })],
+        [volumeOf("job", 1), record({ revision: 1 })],
+      ]);
+
+      await context.backups.recover();
+      await startedAgain(context).recover();
+
+      expect(startsOf(context)).toEqual(["start app"]);
+      expect(context.backups.isBlocked("app")).toBe(false);
+      expect(journalVolumes(context)).toEqual([]);
+    });
+
+    it("still blocks, after a start, a container the restore held but found already stopped", async () => {
+      const context = setup({ app: { ...APP, running: false }, idle: { ...APP, running: false } });
+      context.volumes.set(volumeOf("job", 2), record({ revision: 2, phase: "writing", held: ["app", "idle"] }));
+
+      await context.backups.recover();
+
+      expect(context.backups.isBlocked("app")).toBe(true);
+      expect(context.backups.isBlocked("idle")).toBe(true);
+    });
+
+    it("records every container a restore holds, so one found stopped is blocked when the runner comes up again", async () => {
+      const context = setup(
+        { app: APP, idle: { ...APP, running: false } },
+        { answers: { ...readable(), [COPY_COMMAND.restore]: failing("disk gone") } },
+      );
+      const { succeeded } = await restore(context);
+      expect(succeeded).toBe(false);
+
+      const runner = startedAgain(context);
+      await runner.recover();
+
+      expect(runner.isBlocked("app")).toBe(true);
+      expect(runner.isBlocked("idle")).toBe(true);
+      expect(context.running.get("app")).toBe(false);
+    });
+
+    it("blocks what a record from before held containers were kept says it stopped", async () => {
+      const context = setup({ app: { ...APP, running: false }, idle: { ...APP, running: false } });
+      context.volumes.set("x", record({ revision: 4, phase: "incomplete" }));
+
+      await context.backups.recover();
+
+      expect(context.backups.isBlocked("app")).toBe(true);
+      expect(context.backups.isBlocked("idle")).toBe(false);
+      expect(startsOf(context)).toEqual([]);
+    });
+
+    it.each(orders)("keeps every record and starts nothing when the latest cannot be read, found %s", async (order) => {
+      const context = setup({ app: { ...APP, running: false } });
+      const unreadable = { [CONTAINER_BACKUP.journalLabel]: "1", [CONTAINER_BACKUP.journalRecord]: "{ cut short" };
+      leftBehind(context, order, [
+        [volumeOf("job", 0), record({ revision: 0 })],
+        [volumeOf("job", 1), unreadable],
+      ]);
+
+      await context.backups.recover();
+
+      expect(startsOf(context)).toEqual([]);
+      expect(context.backups.isBlocked("app")).toBe(true);
+      expect(journalVolumes(context)).toEqual([volumeOf("job", 0), volumeOf("job", 1)]);
+    });
+
+    it("keeps both and starts nothing when two records claim to be the latest", async () => {
+      const context = setup({ app: { ...APP, running: false } });
+      context.volumes.set("one", record({ revision: 1 }));
+      context.volumes.set("other", record({ revision: 1, phase: "writing" }));
+
+      await context.backups.recover();
+
+      expect(startsOf(context)).toEqual([]);
+      expect(context.backups.isBlocked("app")).toBe(true);
+      expect([...context.volumes.keys()].sort()).toEqual(["one", "other"]);
+    });
+
+    it("fails rather than start with its records unread", async () => {
+      const context = setup({ app: { ...APP, running: false } });
+      context.docker.volumes = async () => {
+        throw new Error("Docker did not answer");
+      };
+
+      await expect(context.backups.recover()).rejects.toThrow("Docker did not answer");
+    });
+
+    it("does not start again what a finished restore's earlier revision names, though that would not go", async () => {
+      const context = setup({ app: APP }, { answers: readable() });
+      // The revision that says app was stopped, and may be started: alone, it would be taken at its word.
+      const allowRemoving = refuseRemoving(context, (name) => name === volumeOf("job-1", 1));
+      const { succeeded } = await restore(context);
+      expect(succeeded).toBe(true);
+      expect(journalVolumes(context)).toContain(volumeOf("job-1", 1));
+      // Stopped by a person since: nothing of that restore is a reason to start it.
+      context.running.set("app", false);
+      const startsBefore = startsOf(context).length;
+
+      const runner = startedAgain(context);
+      await runner.recover();
+
+      expect(startsOf(context)).toHaveLength(startsBefore);
+      expect(context.running.get("app")).toBe(false);
+      expect(runner.isBlocked("app")).toBe(false);
+      allowRemoving();
+      await startedAgain(context).recover();
+      expect(journalVolumes(context)).toEqual([]);
+      expect(context.running.get("app")).toBe(false);
+    });
+
+    it("leaves a restore cut short while writing stopped, though its first revision would not go", async () => {
+      const context = setup({ app: APP }, { answers: { ...readable(), [COPY_COMMAND.restore]: failing("disk gone") } });
+      refuseRemoving(context, (name) => name === volumeOf("job-1", 1));
+      await restore(context);
+      expect(journalVolumes(context)).toContain(volumeOf("job-1", 1));
+      const startsBefore = startsOf(context).length;
+
+      const runner = startedAgain(context);
+      await runner.recover();
+
+      expect(startsOf(context)).toHaveLength(startsBefore);
+      expect(context.running.get("app")).toBe(false);
+      expect(runner.isBlocked("app")).toBe(true);
+    });
+  });
 });
 
 describe("the steps a job keeps", () => {
@@ -2213,6 +2457,17 @@ describe("the steps a job keeps", () => {
       BACKUP_STEP.started("app"),
       BACKUP_STEP.copyChecked,
     ]);
+  });
+
+  it("writes nothing when the safety copy is not there to go back to, and starts what it stopped", async () => {
+    const gone = failing("ENOENT: no such file or directory, lstat 'manifest.json'");
+    const context = setup({ app: APP }, { answers: { ...readable(), [COPY_COMMAND.finish]: gone } });
+    const { succeeded, recoveryBackupId } = await restore(context);
+    expect(succeeded).toBe(false);
+    expect(recoveryBackupId).toBeUndefined();
+    expect(context.asked.map(({ what }) => what)).not.toContain(COPY_COMMAND.restore);
+    expect(context.running.get("app")).toBe(true);
+    expect(context.backups.isBlocked("app")).toBe(false);
   });
 
   it("ends with why it went no further", async () => {

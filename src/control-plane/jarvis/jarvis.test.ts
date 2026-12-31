@@ -733,6 +733,28 @@ describe("Jarvis", () => {
         expect(told()[1]).toMatchObject({ tier: "ask", names: ["whoami"] });
       });
 
+      it("asks a first question again while nothing came back, as its test question showed it confirms, then lets go", async () => {
+        const two = ["whoami", "adminer"].map((name) => updated(name));
+        await asking("Alder", two);
+        await later(two, JARVIS_LIMITS.settleMilliseconds);
+        const [first] = told();
+        expect(first).toMatchObject({ tier: "ask", names: ["adminer"] });
+
+        // The phone never had it: no line comes back, and nothing else was ever confirmed on this connection.
+        for (let round = 0; round < JARVIS_LIMITS.sendsAtMost + 2; round += 1) {
+          await later(two, JARVIS_LIMITS.resendMilliseconds);
+        }
+        const aboutAdminer = told().filter(({ names }) => names.includes("adminer"));
+        expect(aboutAdminer).toHaveLength(JARVIS_LIMITS.sendsAtMost);
+        expect(new Set(aboutAdminer.map(({ id }) => id))).toEqual(new Set([first!.id]));
+        // Not confirmed, it holds the host back as long as a statement would, then the host's questions go on: the
+        // update never heard is asked anew.
+        await later(two, JARVIS_LIMITS.repeatMilliseconds);
+        expect(told()).toHaveLength(JARVIS_LIMITS.sendsAtMost + 1);
+        expect(told().at(-1)).toMatchObject({ tier: "ask" });
+        expect(told().at(-1)!.id).not.toBe(first!.id);
+      });
+
       it("tells, rather than asks, an update its host would not let a yes carry out", async () => {
         const whoami = [updated("whoami")];
         await asking("Birch", whoami, true);
@@ -933,6 +955,32 @@ describe("Jarvis", () => {
           await later(whoami, JARVIS_LIMITS.repeatMilliseconds);
           // The question, and the word on its no: nothing more.
           expect(told()).toHaveLength(2);
+        });
+
+        it("keeps a no past the time messages are kept while that update waits unchanged, and lets it go once it changed", async () => {
+          const { whoami, question, code } = await askedAbout("Hazel");
+          read(`autoheal no ${code} ${seconds()} phone`);
+          await vi.waitFor(() => expect(replies()).toHaveLength(1));
+          const asked = () => told().filter(({ tier }) => tier === "ask");
+          const kept = () =>
+            controlPlane.services.databaseHandle.database
+              .select({ id: jarvisItems.id })
+              .from(jarvisItems)
+              .all()
+              .map(({ id }) => id);
+
+          // A month on, the same update still waiting: still a no, and its reply gone with the month.
+          await later(whoami, JARVIS_LIMITS.retentionMilliseconds);
+          await later(whoami, JARVIS_LIMITS.repeatMilliseconds);
+          expect(asked()).toHaveLength(1);
+          expect(kept()).toEqual([question.id]);
+
+          // A newer image is out: asked about, and the old no, about the image before, goes.
+          const newer = [updated("whoami", "b")];
+          await later(newer, JARVIS_LIMITS.settleMilliseconds);
+          expect(asked()).toHaveLength(2);
+          expect(asked()[1]!.id).not.toBe(question.id);
+          expect(kept()).not.toContain(question.id);
         });
 
         it("leaves a yes its host is away for, says so, and asks again with a new code once it is back", async () => {

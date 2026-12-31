@@ -258,6 +258,7 @@ export function renderAttention() {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 // What a browser's drag carries, as far as the page reads it.

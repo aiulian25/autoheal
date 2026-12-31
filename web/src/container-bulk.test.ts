@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ContainerView, JobView } from "../../src/shared/api.js";
-import { progressOf, targetsOf, type BulkAction } from "./container-bulk.js";
+import { jobsOf, progressOf, targetsOf, type BulkAction } from "./container-bulk.js";
 
 // Only what the rules read: the name, the state, what the host says, and the image's update.
 const container = (name: string, state: string, overrides: Partial<ContainerView> = {}) =>
@@ -53,15 +53,41 @@ describe("what a bulk action reaches", () => {
     expect(targetsOf("remove", [recovering])).toEqual([]);
   });
 
-  it("follows the jobs it asked for until each ended, counting a job not listed yet as waiting", () => {
+  it("follows the jobs it asked for until each ended, all waiting until the dashboard says, none it no longer lists", () => {
+    expect(progressOf(["a", "b"], undefined)).toEqual({ waiting: 2, succeeded: 0, failed: [], unknown: 0 });
     expect(progressOf(["a", "b", "c"], [job("a", "succeeded"), job("b", "delivered"), job("x", "failed")])).toEqual({
-      waiting: 2,
+      waiting: 1,
       succeeded: 1,
       failed: [],
+      unknown: 1,
     });
     const ended = progressOf(["a", "b", "c"], [job("a", "succeeded"), job("b", "failed"), job("c", "expired")]);
     expect(ended.waiting).toBe(0);
     expect(ended.succeeded).toBe(1);
     expect(ended.failed.map((failed) => failed.id)).toEqual(["b", "c"]);
+  });
+});
+
+describe("the jobs a bulk action follows", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("are asked for by their ids, in turns of a hundred, however many came after them", async () => {
+    const ids = Array.from({ length: 151 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    const asked: URLSearchParams[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const query = new URLSearchParams(url.split("?")[1]);
+        asked.push(query);
+        const these = (query.get("ids") ?? "").split(",").map((id) => job(id, "succeeded"));
+        return new Response(JSON.stringify(these), { headers: { "content-type": "application/json" } });
+      }),
+    );
+
+    const jobs = await jobsOf("h1", ids);
+
+    expect(asked.map((query) => query.get("ids")!.split(",").length)).toEqual([100, 51]);
+    expect(asked.every((query) => query.get("hostId") === "h1")).toBe(true);
+    expect(progressOf(ids, jobs)).toMatchObject({ waiting: 0, succeeded: 151, unknown: 0 });
   });
 });

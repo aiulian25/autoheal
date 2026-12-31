@@ -68,7 +68,8 @@ export const SETTINGS_TEXT = {
       "The first matching rule selects the primary channels. Without a match, configured channels receive alerts as " +
       "before. Rules apply to new alerts; queued alerts retain their captured rule. Quiet hours use UTC. Urgent " +
       "override permits urgent alerts during quiet hours. Escalation sends once to the selected channel after the " +
-      "first permitted send slot if nobody acknowledges.",
+      "first permitted send slot if nobody acknowledges. The weekly network report goes the same way, as a low " +
+      "severity message: a rule for low severity routes it and holds it through its quiet hours.",
     rules: "Routing rules",
     rule: (number: number) => `Rule ${number}`,
     host: "Host",
@@ -86,6 +87,8 @@ export const SETTINGS_TEXT = {
     remove: "Remove rule",
     add: "Add routing rule",
     save: "Save routing",
+    // The saved rules could not be read: nothing may be changed over what is not known.
+    retry: "Read the saved rules again",
     count: (count: number) => (count === 1 ? "1 rule" : `${count} rules`),
     invalid:
       "Choose at least one severity, different quiet start/end times and an escalation channel when escalation is " +
@@ -130,6 +133,7 @@ export const SETTINGS_TEXT = {
       "integration.container_backup": "Container backups",
       "integration.router_contract": "Contract speeds",
       "runners.address": "the runner address",
+      "runners.local_host": "which host this machine's runner joined as",
       "backups.passphrase_shown_at": "the backup passphrase notice",
       host_updates: "host updates",
       "network.trusted_proxies": "trusted proxies",
@@ -257,6 +261,7 @@ export const SETTINGS_TEXT = {
         applicationBackupArtifacts: "Application backups",
         applicationBackupRuns: "Application backup runs",
         rebootPlans: "Reboot plans",
+        hostChanges: "What changed on hosts",
         auditEvents: "Audit log",
       } satisfies Record<DataKind, string>,
     },

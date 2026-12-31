@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   API_ROUTES,
@@ -20,7 +20,7 @@ import { ErrorNotice } from "../components/common.js";
 import { Icon } from "../components/icons.js";
 import { SSH_SETUP, TEXT } from "../constants.js";
 import { timeOfDay } from "../format.js";
-import { hostsQuery, settingsQuery, sshKeysQuery } from "../queries.js";
+import { HOST_SETUP_MAKING, hostsQuery, settingsQuery, sshKeysQuery } from "../queries.js";
 import { CommandBlock, DockerFound, KEY_CHOICE, keyIdOf, keyPickOf, SshKeyPicker } from "./ssh-setup.js";
 
 type Connection = typeof HOST_KIND.ssh | typeof HOST_KIND.runner;
@@ -125,6 +125,7 @@ function SshForm({
   const keyLabel = label.trim() || text.namePlaceholder;
   // A pasted key is stored first, then used as any stored one.
   const probe = useMutation({
+    mutationKey: HOST_SETUP_MAKING,
     mutationFn: async () => {
       const keyId = await keyIdOf(pick, keyLabel);
       if (pick.choice === KEY_CHOICE.paste) {
@@ -136,6 +137,7 @@ function SshForm({
     },
   });
   const confirm = useMutation({
+    mutationKey: HOST_SETUP_MAKING,
     mutationFn: (pendingId: string) => api<HostView>("POST", apiPath(API_ROUTES.sshHostConfirm, { pendingId })),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey });
@@ -254,6 +256,7 @@ function RunnerForm({
   const [isNas, setIsNas] = useState(false);
   const [nasFolder, setNasFolder] = useState<string>(RUNNER_NAS_FOLDER);
   const add = useMutation({
+    mutationKey: HOST_SETUP_MAKING,
     mutationFn: (address: string) =>
       api<EnrolledHostView>("POST", API_ROUTES.hosts, {
         address,
@@ -394,8 +397,12 @@ function ConnectHostDialog({ hosts, onClosed }: { hosts: readonly HostView[]; on
   const settings = useQuery(settingsQuery);
   const [label, setLabel] = useState("");
   const [connection, setConnection] = useState<Connection>(HOST_KIND.ssh);
-  const [storedKeys, setStoredKeys] = useState<string[]>([]);
   const [enrolled, setEnrolled] = useState<string | null>(null);
+  // What this attempt made, held as soon as each is made: Cancel takes back these, and next time those it could not.
+  const owned = useRef<{ keys: Set<string>; host: string | null }>({ keys: new Set(), host: null });
+  // A key or a host this attempt is still making: Cancel waits for it, so it is taken back too.
+  const making = useIsMutating({ mutationKey: HOST_SETUP_MAKING });
+  const [closing, setClosing] = useState(false);
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
@@ -403,17 +410,36 @@ function ConnectHostDialog({ hosts, onClosed }: { hosts: readonly HostView[]; on
   // offline or not. Closed only once that is settled, so a failure stays on screen to try again.
   const cancel = useMutation({
     mutationFn: async () => {
-      await Promise.all(
-        storedKeys.map((keyId) => api("DELETE", apiPath(API_ROUTES.sshKey, { keyId })).catch(() => undefined)),
+      const keys = [...owned.current.keys];
+      const removed = await Promise.allSettled(
+        keys.map((keyId) => api("DELETE", apiPath(API_ROUTES.sshKey, { keyId }))),
       );
-      if (enrolled !== null) await api("POST", apiPath(API_ROUTES.hostCancelEnrollment, { hostId: enrolled }));
+      keys
+        .filter((_, index) => removed[index]!.status === "fulfilled")
+        .forEach((keyId) => owned.current.keys.delete(keyId));
+      const host = owned.current.host;
+      if (host !== null) {
+        await api("POST", apiPath(API_ROUTES.hostCancelEnrollment, { hostId: host }));
+        owned.current.host = null;
+      }
+      const failed = removed.find((result) => result.status === "rejected");
+      if (failed !== undefined) throw failed.reason;
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey });
       await queryClient.invalidateQueries({ queryKey: sshKeysQuery.queryKey });
       onClosed();
     },
+    onError: () => setClosing(false),
   });
+  useEffect(() => {
+    if (closing && making === 0 && !cancel.isPending) cancel.mutate();
+  }, [closing, making]);
+  const close = () => setClosing(true);
+  const enroll = (hostId: string) => {
+    owned.current.host = hostId;
+    setEnrolled(hostId);
+  };
   const header = (
     <NameAndConnection
       label={label}
@@ -431,7 +457,7 @@ function ConnectHostDialog({ hosts, onClosed }: { hosts: readonly HostView[]; on
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
-        cancel.mutate();
+        close();
       }}
     >
       <h2 id={titleId}>{text.title}</h2>
@@ -440,8 +466,8 @@ function ConnectHostDialog({ hosts, onClosed }: { hosts: readonly HostView[]; on
           header={header}
           label={label}
           dashboardAddress={new URL(runnerAddress).hostname}
-          onKeyStored={(keyId) => setStoredKeys((keys) => [...keys, keyId])}
-          onCancel={() => cancel.mutate()}
+          onKeyStored={(keyId) => owned.current.keys.add(keyId)}
+          onCancel={close}
           onAdded={onClosed}
         />
       )}
@@ -450,10 +476,15 @@ function ConnectHostDialog({ hosts, onClosed }: { hosts: readonly HostView[]; on
           header={header}
           label={label}
           hosts={hosts}
-          onEnrolled={setEnrolled}
-          onCancel={() => cancel.mutate()}
+          onEnrolled={enroll}
+          onCancel={close}
           onDone={onClosed}
         />
+      )}
+      {closing && making > 0 && (
+        <p className="small muted" role="status">
+          {text.cancelWaits}
+        </p>
       )}
       <ErrorNotice error={settings.error ?? cancel.error} />
     </dialog>

@@ -22,6 +22,10 @@ export class MaintenanceGate {
   get generation() {
     return this.policy?.generation ?? 0;
   }
+  /** Whether the latest policy from the control plane was taken: until one is, every automatic action is refused. */
+  get ready() {
+    return this.valid;
+  }
   apply(value: unknown) {
     this.valid = false;
     this.clockOffSeconds = null;

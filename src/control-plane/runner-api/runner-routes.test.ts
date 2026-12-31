@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  PUBLIC_ORIGIN,
   startTestControlPlane,
   type TestClient,
   type TestControlPlane,
@@ -49,6 +50,29 @@ describe("host enrolment and the runner API", () => {
   const listedHost = async (label: string) =>
     (await admin.get(API_ROUTES.hosts)).json<HostView[]>().find((host) => host.label === label)!;
 
+  it("tells a runner the dashboard's address as configured, whatever that is", async () => {
+    const elsewhere = await startTestControlPlane({ publicBaseUrl: "https://dashboard.example.test:8443/" });
+    try {
+      const owner = (await fullySignedInAdmin(elsewhere)).client;
+      const enrolled = (await owner.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>();
+      const answer = await elsewhere.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.heartbeat,
+        payload: heartbeat,
+        headers: { authorization: `Bearer ${runnerTokenOf(enrolled)}` },
+      });
+
+      expect(answer.statusCode).toBe(200);
+      expect(answer.json()).toMatchObject({
+        publicBaseUrl: "https://dashboard.example.test:8443",
+        ollama: { url: "https://localhost:1" },
+      });
+    } finally {
+      await elsewhere.app.close();
+      await elsewhere.runnerApp.close();
+    }
+  });
+
   it("never shows a host's token or keeps its join code: hashes only, and the token's end once it is traded", async () => {
     const { host, token, joinCode } = await enroll("HP");
     expect(token).toMatch(/^ahk_[A-Za-z0-9_-]{43}$/);
@@ -66,7 +90,8 @@ describe("host enrolment and the runner API", () => {
     const answer = await sendHeartbeat(token);
     expect(answer.statusCode).toBe(200);
     expect(answer.json()).toEqual({
-      publicBaseUrl: "https://localhost",
+      // The dashboard's address as it is configured, which the runner links to: not where its runner API listens.
+      publicBaseUrl: PUBLIC_ORIGIN,
       ollama: { url: "https://localhost:1", model: "qwen3:4b-instruct", contextTokens: 16_384 },
       // The exact release this control plane runs, which "Update runner" moves a sidecar to: never a moving tag.
       release: { image: `ghcr.io/aiulian25/autoheal:${APP_VERSION}`, version: expect.stringMatching(/^\d+\.\d+\.\d+/) },

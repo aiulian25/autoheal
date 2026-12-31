@@ -74,6 +74,7 @@ function furnish(home: FakeHomeAssistant) {
     identifiers: [["mqtt", "co"]],
   });
   home.addEntity("kitchen-co", "mqtt", "binary_sensor.kitchen_co", "off", { device_class: "carbon_monoxide" });
+  home.addEntity("kitchen-co", "mqtt", "binary_sensor.kitchen_co_heat", "off", { device_class: "heat" });
   home.addEntity("kitchen-co", "mqtt", "binary_sensor.kitchen_co_battery", "on", { device_class: "battery" });
   home.addEntity("kitchen-co", "mqtt", "binary_sensor.kitchen_co_fault", "off", { device_class: "problem" });
   home.addEntity("kitchen-co", "mqtt", "binary_sensor.kitchen_co_online", "on", { device_class: "connectivity" });
@@ -356,6 +357,54 @@ describe("the Home Assistant inventory", () => {
         problems: ["battery_low"],
       },
     ]);
+  });
+
+  describe("a safety device whose alarm sensor gives no reading", () => {
+    const co = () => inventory.view().safety[0]!;
+
+    it.each(["unavailable", "unknown"])(
+      "is not known to be quiet when that sensor is %s, though its battery, fault and connection read as fine",
+      async (state) => {
+        home.setState("binary_sensor.kitchen_co_battery", "off");
+        home.setState("binary_sensor.kitchen_co", state);
+
+        await eventually(() => co().alarm === null);
+
+        expect(co()).toMatchObject({ available: true, alarm: null, online: true, batteryLow: false, fault: false });
+        expect(co().problems).toEqual(["alarm_not_read"]);
+        expect(inventory.summary().safety).toMatchObject({ total: 1, problems: 1 });
+      },
+    );
+
+    it("is quiet again once the sensor says off", async () => {
+      home.setState("binary_sensor.kitchen_co_battery", "off");
+      home.setState("binary_sensor.kitchen_co", "unavailable");
+      await eventually(() => co().alarm === null);
+
+      home.setState("binary_sensor.kitchen_co", "off");
+
+      await eventually(() => co().alarm === false);
+      expect(co().problems).toEqual([]);
+    });
+
+    it("sounds when another alarm sensor of it is on, whatever the first does not say", async () => {
+      home.setState("binary_sensor.kitchen_co", "unavailable");
+      home.setState("binary_sensor.kitchen_co_heat", "on");
+
+      await eventually(() => co().alarm === true);
+
+      expect(co().problems).toContain("alarm");
+      expect(co().problems).not.toContain("alarm_not_read");
+    });
+
+    it("says only that the device is unavailable when none of it reads", async () => {
+      for (const entity of ["", "_heat", "_battery", "_fault", "_online"])
+        home.setState(`binary_sensor.kitchen_co${entity}`, "unavailable");
+
+      await eventually(() => co().available === false);
+
+      expect(co()).toMatchObject({ alarm: null, problems: ["unavailable"] });
+    });
   });
 
   it("shows what HA already watches, with each device's problems and pending updates", () => {

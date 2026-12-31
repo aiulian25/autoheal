@@ -283,7 +283,7 @@ describe("Executor", () => {
     expect(await updated.executor.carryOut(decision("restart"), FAILED)).toMatchObject({ verdict: "restarted" });
   });
 
-  it("keeps what it did when it cannot look at the container again", async () => {
+  it("keeps what it did, and hands it back, when it cannot look at the container again", async () => {
     const { executor } = setup({
       beforeLook: (_container, looks) => {
         if (looks === 1) {
@@ -292,8 +292,8 @@ describe("Executor", () => {
       },
     });
     expect(await executor.carryOut(decision("restart"), FAILED)).toEqual({
-      outcome: "Restarted paperless.",
-      verdict: "restarted",
+      outcome: "Restarted paperless, but Docker could not be asked whether it held; escalating.",
+      verdict: "needs you",
       executed: true,
     });
   });
@@ -349,7 +349,7 @@ describe("Executor", () => {
     expect(time.clock()).toBeGreaterThanOrEqual(RESTART_VERIFY.settleMilliseconds + BACK_VERIFY.timeoutMilliseconds);
   });
 
-  it("claims nothing about the container that failed when it cannot look at it", async () => {
+  it("claims nothing about the container that failed when it cannot look at it, and hands it back", async () => {
     const { executor } = setup({
       failed: { states: [RUNNING], restartPolicy: "unless-stopped" },
       beforeLook: (container) => {
@@ -359,8 +359,8 @@ describe("Executor", () => {
       },
     });
     expect(await executor.carryOut(decision("restart_dependency", "tika"), FAILED)).toEqual({
-      outcome: "Restarted tika.",
-      verdict: "restarted",
+      outcome: "Restarted tika, but Docker could not be asked whether paperless came back; escalating.",
+      verdict: "needs you",
       executed: true,
     });
   });

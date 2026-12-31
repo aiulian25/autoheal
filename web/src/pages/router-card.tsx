@@ -1,8 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { API_ERRORS, API_ROUTES } from "../../../src/shared/api.js";
 import {
   ROUTER_KIND,
+  type NetworkOverviewView,
   type RouterCertificateView,
   type RouterProbeView,
   type RouterSettingsView,
@@ -11,7 +12,7 @@ import { ApiError, api } from "../api-client.js";
 import { useConfirmBand } from "../components/confirm-band.js";
 import { ErrorNotice } from "../components/common.js";
 import { TEXT } from "../constants.js";
-import { routerSettingsQuery } from "../queries.js";
+import { networkOverviewQuery, routerSettingsQuery } from "../queries.js";
 import { SettingsFold } from "./settings/settings-fold.js";
 
 const text = TEXT.network.connection;
@@ -200,6 +201,21 @@ function ContractForm({ view, onSaved }: { view: RouterSettingsView; onSaved: ()
   );
 }
 
+/**
+ * Whether the router answers, as the last reading of it says. Saved settings say only that one was set up: a router
+ * that is switched off is still set up.
+ */
+function RouterBadge({ reading }: { reading: UseQueryResult<NetworkOverviewView> }) {
+  const badge = (tone: string, label: string) => (
+    <span className={`badge ${tone}`}>
+      <span className="status-dot" />
+      {label}
+    </span>
+  );
+  if (reading.data === undefined) return badge("neutral", reading.isError ? text.unknown : text.checking);
+  return reading.data.connected ? badge("good", text.connected) : badge("danger", text.notAnswering);
+}
+
 /** The router, beside what else Autoheal leans on: its details are a home's own. */
 export function RouterCard() {
   const queryClient = useQueryClient();
@@ -215,7 +231,19 @@ export function RouterCard() {
     onSuccess: refresh,
   });
   const view = settings.data;
+  const reading = useQuery({ ...networkOverviewQuery, enabled: view?.configured === true });
+  if (view === undefined && settings.isError) {
+    return (
+      <SettingsFold title={text.title} state={text.settingsUnread} attention>
+        <ErrorNotice error={settings.error} />
+        <button type="button" disabled={settings.isFetching} onClick={() => void settings.refetch()}>
+          {text.readAgain}
+        </button>
+      </SettingsFold>
+    );
+  }
   if (view === undefined) return null;
+  const problem = reading.data?.connected === false ? reading.data.problem : null;
   const confirmRemove = () => {
     asking.ask(text.removeConfirm, text.removeNamed, () => remove.mutate());
   };
@@ -224,16 +252,15 @@ export function RouterCard() {
       title={text.title}
       state={view.configured ? view.url : text.notSetUp}
       dashed={!view.configured}
-      badge={
-        view.configured && (
-          <span className="badge good">
-            <span className="status-dot" />
-            {text.connected}
-          </span>
-        )
-      }
+      badge={view.configured && <RouterBadge reading={reading} />}
+      attention={problem !== null}
     >
       <p className="settings-card-text">{text.explanation}</p>
+      {problem !== null && (
+        <p className="notice warning small" role="alert">
+          {TEXT.network.cannotRead(problem)}
+        </p>
+      )}
       {view.configured && !changing && (
         <p className="small">
           <span className="mono">{view.url}</span>

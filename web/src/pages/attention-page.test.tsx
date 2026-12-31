@@ -24,6 +24,7 @@ import {
   serve,
   renderAttention,
   TIKA,
+  updateTask,
 } from "../test-support/attention-page.js";
 
 describe("updates on the attention page", () => {
@@ -472,6 +473,89 @@ describe("what waits for a look, what was put off, and a quiet day, on the atten
     fold.open = true;
     fireEvent.click(within(fold).getByRole("button", { name: TEXT.tasks.wake }));
     await waitFor(() => expect(sent(fetch, "task-garage")).toEqual(['{"snoozed":false}']));
+  });
+
+  // The containers asked for: a 500, or no answer at all.
+  const containersAnswer = (answer: () => Promise<Response>) => {
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).split("?")[0] === API_ROUTES.containers ? answer() : answering(url, init),
+    );
+  };
+  const waiting = {
+    needsYou: [{ kind: "task" as const, task: updateTask("quantum", null) }],
+    autoheal: [],
+    noticed: [],
+    done: [],
+  };
+
+  it("says nothing is clear while the containers cannot be read, and still shows the update that waits", async () => {
+    serve(waiting);
+    containersAnswer(async () => new Response("<html>bad gateway</html>", { status: 502 }));
+    renderAttention();
+
+    expect(await screen.findByText(TEXT.attention.incomplete)).toBeTruthy();
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    const alderCard = screen.getByRole("heading", { name: "Alder" }).closest("article")!;
+    expect(within(alderCard).getByText("quantum")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: TEXT.attention.allClear.title })).toBeNull();
+  });
+
+  it("says nothing is clear while the containers have not answered, the board empty or not", async () => {
+    serve({ needsYou: [], autoheal: [], noticed: [], done: [] });
+    containersAnswer(() => new Promise<Response>(() => undefined));
+    renderAttention();
+
+    expect(await screen.findByText(TEXT.attention.incomplete)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: TEXT.attention.allClear.title })).toBeNull();
+  });
+
+  it("keeps a task a person labelled update as work to do, and Home Assistant's updates while it does not say", async () => {
+    const byHand = {
+      ...updateTask("notes", null),
+      id: "task-by-hand",
+      title: "Plan the move to v3",
+      source: "manual" as const,
+      resource: { kind: "container" as const, id: "tika", label: "tika" },
+    };
+    const home = {
+      ...updateTask("core", null),
+      id: "task-home",
+      title: "2 Home Assistant updates",
+      hostId: null,
+      hostLabel: null,
+      resource: { kind: "home_assistant" as const, id: "updates", label: "Home Assistant updates" },
+    };
+    serve({
+      needsYou: [
+        { kind: "task", task: byHand },
+        { kind: "task", task: home },
+      ],
+      autoheal: [],
+      noticed: [],
+      done: [],
+    });
+    renderAttention();
+
+    expect(await screen.findByText("Plan the move to v3")).toBeTruthy();
+    expect(screen.getByText("2 Home Assistant updates")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: TEXT.attention.allClear.title })).toBeNull();
+  });
+
+  it("counts what needs a person past the first the board gives, and leads to the board for the rest", async () => {
+    serve({
+      needsYou: [],
+      autoheal: [],
+      noticed: [],
+      done: [],
+      totals: { needsYou: 32, autoheal: 0, noticed: 2, done: 0 },
+    });
+    renderAttention();
+
+    const more = await screen.findByRole("link", { name: TEXT.attention.moreOnBoard(32) });
+    expect(more.getAttribute("href")).toBe("/board");
+    expect(screen.getByRole("link", { name: TEXT.attention.allItems(34) })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: TEXT.attention.allClear.title })).toBeNull();
   });
 
   it("says all is clear on one calm card when nothing needs a person and nothing waits for a look", async () => {

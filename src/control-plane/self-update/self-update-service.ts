@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { hostname } from "node:os";
+import { resolve } from "node:path";
 import type { DockerClient } from "../../runner/docker-client.js";
 import { provenanceRefusal } from "../../runner/image-provenance.js";
 import type { ProvenanceSource } from "../../runner/image-updates.js";
@@ -10,6 +11,7 @@ import {
   AUDIT_ACTIONS,
   COMMAND_SELF_UPDATE,
   DEFAULT_DATA_DIRECTORY,
+  ENV_DATA_DIRECTORY,
   DEFAULT_DOCKER_SOCKET_PATH,
   IMAGE_ID_PREFIX,
   SELF_UPDATE,
@@ -48,6 +50,9 @@ export interface SelfUpdateDependencies {
   ownContainer?: string;
   // Where the Docker socket is inside its container: DOCKER_SOCKET_PATH, or the default.
   socketPath?: string;
+  // DATA_DIRECTORY: where this control plane keeps its database and the record of its updates. The helper is given
+  // the mount that holds it, at the same place, and told the same directory, so both mean the same files.
+  dataDirectory?: string;
   // The socket's group, which the helper is given as the control plane was.
   socketGroup?: () => number;
   // Where the admin asks for a signed image: the helper holds the Docker socket, so it is held to that like any update.
@@ -58,6 +63,15 @@ export interface SelfUpdateDependencies {
 function sourceOf(container: ContainerDetails, destination: string): string | null {
   const mount = container.Mounts?.find((candidate) => candidate.Destination === destination);
   return mount?.Name ?? mount?.Source ?? null;
+}
+
+/** The mount of a container that holds a directory, the nearest where one lies in another: null where none does. */
+function mountHolding(container: ContainerDetails, directory: string): { source: string; destination: string } | null {
+  const holding = (container.Mounts ?? [])
+    .filter(({ Destination }) => directory === Destination || directory.startsWith(`${Destination}/`))
+    .toSorted((one, other) => other.Destination.length - one.Destination.length)[0];
+  const source = holding?.Name ?? holding?.Source;
+  return holding === undefined || source === undefined ? null : { source, destination: holding.Destination };
 }
 
 const isClearable = (helper: ContainerDetails | null) =>
@@ -72,6 +86,7 @@ const isClearable = (helper: ContainerDetails | null) =>
 export class SelfUpdateService {
   private readonly ownContainer: string;
   private readonly socketPath: string;
+  private readonly dataDirectory: string;
   private readonly socketGroup: () => number;
   // One update at a time, from before the first wait until its helper runs or it has failed: seeing no helper running
   // cannot be the lock, as a pull can take minutes and another request would see the same.
@@ -80,6 +95,7 @@ export class SelfUpdateService {
   constructor(private readonly dependencies: SelfUpdateDependencies) {
     this.ownContainer = dependencies.ownContainer ?? hostname();
     this.socketPath = dependencies.socketPath ?? DEFAULT_DOCKER_SOCKET_PATH;
+    this.dataDirectory = resolve(dependencies.dataDirectory ?? DEFAULT_DATA_DIRECTORY);
     this.socketGroup = dependencies.socketGroup ?? (() => statSync(this.socketPath).gid);
   }
 
@@ -128,6 +144,9 @@ export class SelfUpdateService {
     if (unreadableReason(record) !== null) {
       throw new DomainError(API_ERRORS.selfUpdateRecoveryBlocked);
     }
+    // The update before this one goes into the audit log now, if no reading of its status has put it there yet: a new
+    // update writes over its record, and what it came to would otherwise be in no history at all.
+    this.lastAudited(record);
     const unfinished = outcomeIn(record);
     const recovery = unfinishedRecovery(unfinished);
     if (unfinished !== null && recovery !== null) {
@@ -216,9 +235,13 @@ export class SelfUpdateService {
     image: string,
     reference: string,
   ) {
+    const data = mountHolding(own, this.dataDirectory);
+    // Looked at again as the helper is made: with no mount for its data it would copy and put back other files.
+    if (data === null) throw new DomainError(API_ERRORS.selfUpdateUnavailable);
     return docker.create(SELF_UPDATE.helperName, {
       Image: image,
       Cmd: [COMMAND_SELF_UPDATE, original, image, reference],
+      Env: [`${ENV_DATA_DIRECTORY}=${this.dataDirectory}`],
       User: SELF_UPDATE.user,
       Labels: { [SELF_UPDATE.label]: "1" },
       // The image's own check is the dashboard's, which the helper is not: with no network it would read unhealthy.
@@ -227,7 +250,7 @@ export class SelfUpdateService {
         AutoRemove: true,
         Binds: [
           `${sourceOf(own, this.socketPath)}:${DEFAULT_DOCKER_SOCKET_PATH}`,
-          `${sourceOf(own, DEFAULT_DATA_DIRECTORY)}:${DEFAULT_DATA_DIRECTORY}`,
+          `${data.source}:${data.destination}`,
         ],
         GroupAdd: [String(this.socketGroup())],
         ReadonlyRootfs: true,
@@ -280,7 +303,7 @@ export class SelfUpdateService {
     if (docker === null) {
       return SELF_UPDATE_TEXT.noSocket;
     }
-    const mounted = own !== null && sourceOf(own, DEFAULT_DATA_DIRECTORY) !== null;
+    const mounted = own !== null && mountHolding(own, this.dataDirectory) !== null;
     if (!mounted || sourceOf(own, this.socketPath) === null) {
       return SELF_UPDATE_TEXT.noOwnContainer;
     }

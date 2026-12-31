@@ -7,35 +7,20 @@ import { ErrorNotice, TimeAgo } from "../components/common.js";
 import { ImageVersions } from "../components/container-actions.js";
 import { NewerVersions } from "../components/newer-versions.js";
 import { Icon } from "../components/icons.js";
-import { SelectAll, SelectedCount, toggledAll, UpdateCardHead, UpdateNote } from "../components/update-card.js";
+import {
+  CheckSummary,
+  SelectAll,
+  SelectedCount,
+  toggledAll,
+  UpdateCardHead,
+  UpdateNote,
+} from "../components/update-card.js";
 import { TEXT } from "../constants.js";
 import { capitalized } from "../format.js";
-import { imageChecks } from "../image-checks.js";
 import { hostContainersQuery } from "../queries.js";
 import { runLine, stateIn, useUpdateRun } from "../update-runs.js";
 import { waitingUpdates } from "./fleet-page.js";
 import { HostPackages } from "./host-packages.js";
-
-/** What the last checks know, and no more: up to date only where every image was checked and found so. */
-function CheckSummary({ containers }: { containers: readonly ContainerView[] }) {
-  const text = TEXT.containerImages;
-  const checks = imageChecks(containers);
-  if (containers.length === 0) return <p className="muted">{text.noContainers}</p>;
-  if (checks.watched === 0) return <p className="muted">{text.allOff}</p>;
-  if (checks.allCurrent) {
-    return (
-      <p className="muted">
-        {text.allCurrent} <TimeAgo timestamp={checks.oldestCheckAt} />.
-      </p>
-    );
-  }
-  return (
-    <>
-      {checks.notChecked > 0 && <p className="muted">{text.notChecked(checks.notChecked)}</p>}
-      {checks.failed > 0 && <p className="muted">{text.checkFailed(checks.failed)}</p>}
-    </>
-  );
-}
 
 /** Whether it runs, at the end of its row: green while it does. */
 function ContainerState({ container }: { container: ContainerView }) {

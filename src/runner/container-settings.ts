@@ -150,7 +150,25 @@ export interface SettingsReaderDependencies {
 
 /** Reads a container's settings for a person who asked, once its host lets them reach inside it. */
 export class SettingsReader {
+  // The network change under way on each container, which the next one for it waits for.
+  private readonly changing = new Map<string, Promise<unknown>>();
+
   constructor(private readonly dependencies: SettingsReaderDependencies) {}
+
+  /**
+   * One network change at a time for a container, each looking at what it is on only once the one before is done.
+   * Two leaves asked together would otherwise both see two networks, and both go ahead, leaving it on none.
+   */
+  private oneAtATime<Result>(name: string, change: () => Promise<Result>): Promise<Result> {
+    const before = this.changing.get(name) ?? Promise.resolve();
+    const mine = before.then(change, change);
+    const settled = mine.catch(() => undefined);
+    this.changing.set(name, settled);
+    void settled.then(() => {
+      if (this.changing.get(name) === settled) this.changing.delete(name);
+    });
+    return mine;
+  }
 
   // A person's click, live: Docker changes it without a restart. Never a network it could not have been offered.
   private async changeNetwork(
@@ -184,8 +202,12 @@ export class SettingsReader {
         return { error: refusal, settings: null };
       }
       const details = (await docker.inspect(request.containerName))!;
-      if (request.network !== undefined) {
-        const problem = await this.changeNetwork(details, request.containerName, request.network);
+      const { network } = request;
+      if (network !== undefined) {
+        // Read again once it is this change's turn: the one before may have taken it off a network.
+        const problem = await this.oneAtATime(request.containerName, async () =>
+          this.changeNetwork((await docker.inspect(request.containerName)) ?? details, request.containerName, network),
+        );
         if (problem !== null) return { error: problem, settings: null, details: null };
         this.dependencies.reportInventory?.();
       }

@@ -10,6 +10,7 @@ import { fillNotificationQueue } from "../../../test/support/notifications.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type EnrolledHostView, type IncidentDetailView } from "../../shared/api.js";
 import {
+  INCIDENT_SCAN_PAGE,
   INCIDENT_STATUS,
   REPAIR_TEXT,
   RESTART_CHOICE,
@@ -285,6 +286,23 @@ describe("containers given to Ollama", () => {
     ]);
     expect(told[0]!.diagnosis).toContain("How to fix it:\n1. Remove /run/tika.pid inside the container.");
     expect(prompts).toHaveLength(1);
+  });
+
+  it("finishes an older repair whose job ended, however many incidents a person approved since", async () => {
+    const incident = escalate();
+    answers.push(plan("recreate"));
+    await worker.run();
+    const [job] = await takeWork();
+    for (let index = 0; index < INCIDENT_SCAN_PAGE; index += 1) {
+      controlPlane.clock.now += 1;
+      const approved = escalate(`approved-${index}`);
+      controlPlane.services.incidentsService.update(approved.id, { status: INCIDENT_STATUS.approved });
+    }
+
+    await answerJob(job!.id, true, "Recreated tika from its image, and it is running.");
+    await worker.run();
+
+    expect(await detail(incident.id)).toMatchObject({ status: "resolved", verdict: VERDICT_REPAIRED });
   });
 
   it("finishes every repair in a pass while no alert can be queued", async () => {

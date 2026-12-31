@@ -5,6 +5,7 @@ import {
   AUTOHEAL_TEXT,
   DETECTOR_THRESHOLDS,
   JOB_ACTION,
+  OPEN_TASK_STATUSES,
   TASK_ACTIVITY,
   TASK_RESOURCE,
   TASK_STATUS,
@@ -42,6 +43,10 @@ interface AwaitingAssessment {
 }
 
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
+
+// Why a decision no longer stands by the time it is acted on.
+const STALE = { notOurs: "not_ours", asksNow: "asks_now", changed: "changed" } as const;
+type Stale = (typeof STALE)[keyof typeof STALE];
 
 // What starts Autoheal's turn on a task: it was opened, came back, or was handed over.
 const TURN_STARTS = [TASK_ACTIVITY.created, TASK_ACTIVITY.reopened, TASK_ACTIVITY.assigned] as const;
@@ -116,6 +121,18 @@ export class AutohealWorker {
       }
       if (step === UPDATE_STEP.giveBack) {
         this.giveBack(task);
+        return;
+      }
+      // Deciding can take as long as Ollama does, and a person may have acted meanwhile.
+      const since = this.changedSince(task, container);
+      if (since === STALE.notOurs) {
+        tasks.release(task.id);
+        return;
+      }
+      if (since !== null) {
+        tasks.comment(AUTOHEAL, task.id, AUTOHEAL_TEXT.changedMeanwhile(container.name));
+        if (since === STALE.asksNow) this.giveBack(task);
+        else tasks.release(task.id);
         return;
       }
       // A yes was to one image: a newer one out since goes back to its person, to be asked about in its turn.
@@ -269,6 +286,27 @@ export class AutohealWorker {
     }
   }
 
+  /**
+   * What became of a task and its container while it was being decided, read again now: null when the decision still
+   * stands. The task may be someone else's or closed, which is theirs and is left alone. The container may be on
+   * another update choice, another new image, or kept from Autoheal: what was decided was not decided of that.
+   */
+  private changedSince(task: TaskRow, decidedOf: ContainerView): Stale | null {
+    const now = this.dependencies.tasks.find(task.id);
+    const ours =
+      OPEN_TASK_STATUSES.includes(now.status) &&
+      now.assigneeAgent === AGENT_AUTOHEAL &&
+      now.checkedOutBy === AGENT_AUTOHEAL;
+    if (!ours) return STALE.notOurs;
+    const container = this.containerOf(task);
+    if (container === null || !hasUpdate(container) || container.handsOff !== null) return STALE.changed;
+    const policy = container.update.policy;
+    if (policy !== decidedOf.update.policy) {
+      return policy === UPDATE_POLICY.ask || policy === UPDATE_POLICY.off ? STALE.asksNow : STALE.changed;
+    }
+    return container.update.remoteDigest === decidedOf.update.remoteDigest ? null : STALE.changed;
+  }
+
   private giveBack(task: TaskRow) {
     const { tasks } = this.dependencies;
     tasks.setByAutoheal(task.id, { status: TASK_STATUS.todo, assignee: tasks.owner() });
@@ -318,7 +356,7 @@ export class AutohealWorker {
       return this.settled(task, UPDATE_STEP.apply);
     }
     // Given back by a person after Autoheal held it: they decided.
-    if (tasks.hasActivity(task.id, TASK_ACTIVITY.assessed)) {
+    if (tasks.heldThenGivenBack(task.id)) {
       tasks.comment(AUTOHEAL, task.id, AUTOHEAL_TEXT.overridden);
       return this.settled(task, UPDATE_STEP.apply);
     }

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { API_ROUTES } from "../../../src/shared/api.js";
 import { sizeText } from "../../../src/shared/constants.js";
 import {
+  HOME_REFERENCE_CHECK,
   HOME_REVIEW_RUN,
   type HomeLogEntry,
   type HomeReviewRun,
@@ -93,7 +94,22 @@ function ErrorsTab({ view, onFix }: { view: HomeReviewView; onFix: (id: string) 
         <LogRow key={entry.id} entry={entry} onAsk={() => onFix(entry.id)} />
       ))}
       <h3>{text.deadTitle}</h3>
-      {view.deadReferences.length === 0 && <p className="muted">{text.deadNone}</p>}
+      <DeadReferences view={view} />
+    </div>
+  );
+}
+
+/** What the files name that the home lacks, and only as much as was checked: a clean bill only after a whole look. */
+function DeadReferences({ view }: { view: HomeReviewView }) {
+  const check = view.referenceCheck;
+  if (check === HOME_REFERENCE_CHECK.noFiles || check === HOME_REFERENCE_CHECK.noInventory) {
+    return <p className="muted">{text.deadUnchecked[check]}</p>;
+  }
+  const partial = check === HOME_REFERENCE_CHECK.partial;
+  const none = view.deadReferences.length === 0;
+  return (
+    <>
+      {none && <p className="muted">{partial ? text.deadNoneRead : text.deadNone}</p>}
       {view.deadReferences.map((reference) => (
         <p key={`${reference.file}:${reference.line}:${reference.entity}`} className="small">
           <span className="mono">{reference.entity}</span>{" "}
@@ -101,7 +117,8 @@ function ErrorsTab({ view, onFix }: { view: HomeReviewView; onFix: (id: string) 
           {reference.nearest !== null && <span> · {text.meant(reference.nearest)}</span>}
         </p>
       ))}
-    </div>
+      {partial && !none && <p className="small muted">{text.deadPartial}</p>}
+    </>
   );
 }
 

@@ -9,7 +9,9 @@ import {
   INCIDENT_STATUS,
   JOB_STATUS,
   REPLAY_FINISHED,
+  HOST_CHANGE_RETENTION_MILLISECONDS,
   RETENTION_MILLISECONDS,
+  RETENTION_TEXT,
   RETENTION_SWEEP_BATCH_ROWS,
   SESSION_IDLE_MILLISECONDS,
   SET_ASIDE_KEPT_MILLISECONDS,
@@ -21,6 +23,8 @@ import { DATA_KIND, type DataKind, type DataView } from "../../shared/api.js";
 import { REBOOT_PLAN_STATUS } from "../../shared/reboot-plans.js";
 import type { AuditLog } from "../audit/audit-log.js";
 import { forgetSetAsideDatabases } from "../backups/restore-service.js";
+import { describeError } from "../../shared/errors.js";
+import { log } from "../../shared/log.js";
 import type { DatabaseHandle } from "./connection.js";
 
 const listed = (values: readonly string[]) => JSON.stringify(values);
@@ -68,16 +72,19 @@ const EXPIRIES: readonly Expiry[] = [
     name: DATA_KIND.jobs,
     table: "jobs",
     window: RETENTION_MILLISECONDS.jobs,
-    // A running update run or a rollout, held ones included, still points at its job.
+    // A running update run or a rollout, held ones included, still points at its job; and so does a reboot plan that
+    // is not over, paused ones included: taken up again, it follows the reboot it already asked for by its job. A
+    // rollout's or a plan's job is found by its id anywhere in the saved record: that reads any shape the record has,
+    // an older or a broken one included, raises nothing, and keeps a job such a record may still name.
     select: `SELECT id FROM jobs WHERE COALESCE(completed_at, created_at) < ? AND status IN ${EACH}
       AND NOT EXISTS (SELECT 1 FROM update_runs WHERE update_runs.current_job_id = jobs.id)
+      AND NOT EXISTS (SELECT 1 FROM rollouts WHERE instr(rollouts.state_json, jobs.id) > 0)
       AND NOT EXISTS (
-        SELECT 1 FROM rollouts,
-          json_each(CASE WHEN json_valid(rollouts.state_json) THEN rollouts.state_json ELSE '{}' END, '$.targets') AS target
-        WHERE json_extract(target.value, '$.jobId') = jobs.id
+        SELECT 1 FROM reboot_plans
+        WHERE reboot_plans.status NOT IN ${EACH} AND instr(reboot_plans.state_json, jobs.id) > 0
       )
       LIMIT ?`,
-    parameters: (cutoff) => [cutoff, FINISHED_JOBS],
+    parameters: (cutoff) => [cutoff, FINISHED_JOBS, SETTLED_REBOOT_PLANS],
     deletes: [`DELETE FROM jobs WHERE id IN ${EACH}`],
   },
   {
@@ -161,15 +168,28 @@ const EXPIRIES: readonly Expiry[] = [
     window: RETENTION_MILLISECONDS.rebootPlans,
     // Only plans that are over. One still running or paused stays, and so does one whose saved form cannot be read,
     // which may be a reboot nobody has accounted for; a plan whose job is still here keeps its own record too.
+    // A plan whose saved form does not read is kept, whatever its status says, for a person to reconcile; and each
+    // step is read only where it is a step, so no older shape can stop the sweep.
     select: `SELECT id FROM reboot_plans
       WHERE updated_at < ? AND status IN ${EACH}
-        AND NOT EXISTS (
-          SELECT 1 FROM jobs, json_each(json_extract(reboot_plans.state_json, '$.steps'))
-          WHERE jobs.id = json_extract(json_each.value, '$.jobId')
-        )
+        AND CASE WHEN json_valid(reboot_plans.state_json) THEN NOT EXISTS (
+          SELECT 1 FROM jobs,
+            json_each(CASE WHEN json_valid(reboot_plans.state_json) THEN reboot_plans.state_json ELSE '{}' END, '$.steps')
+              AS step
+          WHERE jobs.id = json_extract(CASE WHEN step.type = 'object' THEN step.value ELSE '{}' END, '$.jobId')
+        ) ELSE 0 END
       LIMIT ?`,
     parameters: (cutoff) => [cutoff, SETTLED_REBOOT_PLANS],
     deletes: [`DELETE FROM reboot_plans WHERE id IN ${EACH}`],
+  },
+  {
+    // A host's own report clears its older changes too; this reaches the host that no longer reports, or was revoked.
+    name: DATA_KIND.hostChanges,
+    table: "host_changes",
+    window: HOST_CHANGE_RETENTION_MILLISECONDS,
+    select: "SELECT id FROM host_changes WHERE at < ? LIMIT ?",
+    parameters: (cutoff) => [cutoff],
+    deletes: [`DELETE FROM host_changes WHERE id IN ${EACH}`],
   },
 ];
 
@@ -182,8 +202,9 @@ export type RetentionCounts = Record<string, number>;
  * restore set aside goes too, once the local backups no longer reach back to it.
  */
 export class RetentionSweep {
-  // The latest sweep since the control plane started; the first runs at start.
-  private last: DataView["lastSweep"] = null;
+  // The latest sweep since the control plane started; the first runs at start. It is of the database it swept:
+  // once another takes that one's place, as a restore does, nothing has been cleaned up in what is there now.
+  private last: { of: number; sweep: NonNullable<DataView["lastSweep"]> } | null = null;
 
   constructor(
     private readonly databaseHandle: DatabaseHandle,
@@ -194,12 +215,12 @@ export class RetentionSweep {
   sweep(): RetentionCounts {
     const now = this.clock();
     const removed: RetentionCounts = {
-      ...Object.fromEntries(EXPIRIES.map((expiry) => [expiry.name, this.expire(expiry, now - expiry.window)])),
+      ...Object.fromEntries(EXPIRIES.map((expiry) => [expiry.name, this.expireOrSay(expiry, now - expiry.window)])),
       previousDatabases: forgetSetAsideDatabases(this.databaseHandle.path, now - SET_ASIDE_KEPT_MILLISECONDS),
       endedSessions: this.endSessions(now),
     };
     const total = Object.values(removed).reduce((sum, count) => sum + count, 0);
-    this.last = { at: now, removed: total };
+    this.last = { of: this.databaseHandle.restore.databaseGeneration, sweep: { at: now, removed: total } };
     if (total > 0) {
       this.auditLog.record({
         actorKind: ACTOR_SYSTEM,
@@ -224,7 +245,7 @@ export class RetentionSweep {
         ...EXPIRIES.map(({ name, table, window }) => ({ kind: name, rows: rowsIn(table), keptMilliseconds: window })),
         { kind: DATA_KIND.auditEvents, rows: rowsIn("audit_events"), keptMilliseconds: null },
       ],
-      lastSweep: this.last,
+      lastSweep: this.last?.of === this.databaseHandle.restore.databaseGeneration ? this.last.sweep : null,
     };
   }
 
@@ -234,6 +255,17 @@ export class RetentionSweep {
     return this.databaseHandle.sqlite
       .prepare("DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?")
       .run(now, now - SESSION_IDLE_MILLISECONDS).changes;
+  }
+
+  // One kind that cannot be cleaned up, a record of a shape nothing here expects say, is said and left as it is: the
+  // other kinds are still cleaned up, rather than every one after it waiting for a person.
+  private expireOrSay(expiry: Expiry, cutoff: number): number {
+    try {
+      return this.expire(expiry, cutoff);
+    } catch (error) {
+      log(RETENTION_TEXT.kindFailed(expiry.name, describeError(error)));
+      return 0;
+    }
   }
 
   // ponytail: batches run back to back on the event loop; yield between them if a first sweep of a years-old

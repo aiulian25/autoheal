@@ -1,4 +1,10 @@
-import { HOST_CHANGES_ANCHOR, HOST_SECTIONS, HOST_STATUS_ACTIVE, REPORT_LIMITS } from "../../shared/constants.js";
+import {
+  HOST_CHANGE_RETENTION_MILLISECONDS,
+  HOST_CHANGES_ANCHOR,
+  HOST_SECTIONS,
+  HOST_STATUS_ACTIVE,
+  REPORT_LIMITS,
+} from "../../shared/constants.js";
 import { redactSecrets } from "../../shared/redaction.js";
 import { SEARCH_LIMITS, searchRequestSchema, type SearchResponse, type SearchResult } from "../../shared/search.js";
 import type { DatabaseHandle } from "../database/connection.js";
@@ -169,14 +175,13 @@ export class SearchService {
       if (onHost.has(containerKey(row.hostId, row.title))) return containerLink(row.hostId!, row.title);
       return `/hosts/${encodeURIComponent(row.hostId!)}#${HOST_CHANGES_ANCHOR}`;
     };
-    add(
-      "change",
-      get(
-        `SELECT CAST(id AS TEXT) AS id,container_name AS title,host_id AS hostId,at,kind AS status FROM host_changes WHERE container_name LIKE @prefix ESCAPE '\\' ${scope} ORDER BY container_name COLLATE NOCASE,at DESC LIMIT @limit`,
-      ),
-      changeLink,
-      (row) => `Host change · ${row.status}`,
-    );
+    // Only what the journal still keeps, as the host's own list shows it.
+    const keptChanges = this.handle.sqlite
+      .prepare<Record<string, string | number>, Row>(
+        `SELECT CAST(id AS TEXT) AS id,container_name AS title,host_id AS hostId,at,kind AS status FROM host_changes WHERE container_name LIKE @prefix ESCAPE '\\' AND at >= @keptSince ${scope} ORDER BY container_name COLLATE NOCASE,at DESC LIMIT @limit`,
+      )
+      .all({ ...parameters, keptSince: this.clock() - HOST_CHANGE_RETENTION_MILLISECONDS });
+    add("change", keptChanges, changeLink, (row) => `Host change · ${row.status}`);
     return { query: q, results, partial, elapsedMilliseconds: Math.round((performance.now() - started) * 100) / 100 };
   }
 }

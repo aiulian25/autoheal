@@ -225,9 +225,10 @@ function RunbookDetail({ runbookId }: { runbookId: string }) {
   const save = useMutation({
     mutationFn: (body: string) =>
       api<RunbookView>("POST", apiPath(API_ROUTES.runbookVersions, { runbookId }), { body }),
-    onSuccess: (view) => {
+    // What was typed, or started from another version, while it was saved stays the draft: only the saved text goes.
+    onSuccess: (view, saved) => {
       refresh(view);
-      setDraft(null);
+      setDraft((current) => (current === null || current === saved ? null : current));
     },
   });
   const publish = useMutation({

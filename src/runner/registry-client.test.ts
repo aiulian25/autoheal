@@ -229,9 +229,11 @@ describe("RegistryClient.labels", () => {
   const INDEX = sha("1");
   const CONFIG = sha("c");
   const ARCHITECTURE = NODE_TO_OCI_ARCHITECTURE[process.arch] ?? process.arch;
-  // The index names a manifest per platform; only this machine's leads to a configuration.
+  // The index names a manifest per platform: this machine's, and another architecture's with a configuration of its own.
   const PLATFORM = sha("2");
   const OTHER = sha("3");
+  const OTHER_ARCHITECTURE = ARCHITECTURE === "s390x" ? "riscv64" : "s390x";
+  const OTHER_CONFIG = sha("d");
   const LIMIT = 1024 * 1024;
   let server: Server;
   let base: string;
@@ -260,13 +262,22 @@ describe("RegistryClient.labels", () => {
           mediaType: "application/vnd.oci.image.index.v1+json",
           manifests: [
             { digest: sha("4"), platform: { os: "unknown", architecture: "unknown" } },
-            { digest: OTHER, platform: { os: "linux", architecture: ARCHITECTURE === "s390x" ? "riscv64" : "s390x" } },
+            { digest: OTHER, platform: { os: "linux", architecture: OTHER_ARCHITECTURE } },
             { digest: PLATFORM, platform: { os: "linux", architecture: ARCHITECTURE } },
           ],
         });
       }
       if (url === `/v2/team/app/manifests/${PLATFORM}`) {
         return json({ mediaType: "application/vnd.oci.image.manifest.v1+json", config: { digest: CONFIG } });
+      }
+      if (url === `/v2/team/app/manifests/${OTHER}`) {
+        return json({ mediaType: "application/vnd.oci.image.manifest.v1+json", config: { digest: OTHER_CONFIG } });
+      }
+      if (url === `/v2/team/app/blobs/${OTHER_CONFIG}`) {
+        return json({
+          architecture: OTHER_ARCHITECTURE,
+          config: { Labels: { "org.opencontainers.image.version": "v1.120.1" } },
+        });
       }
       // As registries do, the configuration is served from a storage address.
       if (url === `/v2/team/app/blobs/${CONFIG}`) {
@@ -327,6 +338,16 @@ describe("RegistryClient.labels", () => {
       `GET /v2/team/app/blobs/${CONFIG}`,
       `GET /storage/${CONFIG}`,
     ]);
+  });
+
+  it("reads another architecture's image where asked, as a host of that architecture runs it", async () => {
+    const reference = { registry: base, repository: "team/app", tag: "release" };
+    expect(await new RegistryClient().labels(reference, INDEX, OTHER_ARCHITECTURE)).toMatchObject({
+      version: "v1.120.1",
+      configDigest: OTHER_CONFIG,
+    });
+    expect(requests).toContain(`GET /v2/team/app/manifests/${OTHER}`);
+    expect(requests).not.toContain(`GET /v2/team/app/manifests/${PLATFORM}`);
   });
 
   it("says when the image has no variant for this machine", async () => {

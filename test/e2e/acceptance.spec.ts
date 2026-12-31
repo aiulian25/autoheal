@@ -6,13 +6,15 @@ import { dirname, join } from "node:path";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { E2E_PORT } from "../../playwright.config.js";
 import { DockerClient } from "../../src/runner/docker-client.js";
+import { engineSocket } from "../support/engine-socket.js";
 import { ShutdownJournal } from "../../src/runner/shutdown-journal.js";
 import { totpStep } from "../../src/control-plane/auth/totp.js";
 import { API_ROUTES, TASK_FILTERS, TASK_QUERY, type HostPackagesView, type HostView } from "../../src/shared/api.js";
-import { BRAND_ASSETS, HTTP_STATUS, OLD_CONTAINER_SUFFIX, REGISTRY } from "../../src/shared/constants.js";
+import { BRAND_ASSETS, HOST_STATE, HTTP_STATUS, OLD_CONTAINER_SUFFIX, REGISTRY } from "../../src/shared/constants.js";
 import type { FeatureUIContext } from "./feature-context.js";
 import { completeFirstSignIn, freshCode, signIn, usedSteps } from "./sign-in.js";
 import { sidewaysOverflow } from "./layout.js";
+import { cspViolations, recordCspViolations } from "../support/csp-violations.js";
 import { verifyMaintenance, verifyDiagnostics, verifyTopology } from "./features-observability.js";
 import { verifyNotifications, verifySearch, verifyRehearsal } from "./features-operations.js";
 import { verifyApplicationBackups, verifyTrends, verifyCanary } from "./features-recovery.js";
@@ -40,6 +42,8 @@ import {
 // Neither may contain its username: the password policy refuses that.
 const ADMIN_PASSWORD = "orbiting-tangerine-lantern-42";
 const RUNNER = "autoheal-e2e-runner";
+// The host that runner joins as.
+const FIRST_HOST = "e2e-host";
 const PACKAGE_RUNNER = "autoheal-e2e-package-runner";
 const FEDORA_RUNNER = "autoheal-e2e-fedora-runner";
 // What the fixture's fake pvesh says about running backups: Proxmox VE's own JSON.
@@ -85,18 +89,9 @@ async function newTrackedPage(
       rateLimited.push(`${new Date().toISOString()} ${new URL(response.url()).pathname}`);
     }
   });
-  await context.addInitScript(() => {
-    const violations: string[] = [];
-    (window as unknown as { cspViolations: string[] }).cspViolations = violations;
-    document.addEventListener("securitypolicyviolation", (event) =>
-      violations.push(`${event.violatedDirective} ${event.blockedURI}`),
-    );
-  });
+  await recordCspViolations(context);
   return { context, page: await context.newPage() };
 }
-
-const cspViolations = (page: Page) =>
-  page.evaluate(() => (window as unknown as { cspViolations?: string[] }).cspViolations ?? []);
 
 interface FixtureHost {
   image: string;
@@ -125,7 +120,7 @@ async function startFixtureHost(
     mkdirSync(dirname(join(root, file)), { recursive: true, mode: 0o755 });
     writeFileSync(join(root, file), content);
   }
-  const engine = new DockerClient("/var/run/docker.sock");
+  const engine = new DockerClient(engineSocket());
   await engine.create(name, {
     Image: image,
     Tty: true,
@@ -181,6 +176,10 @@ async function reloadUntil(page: Page, expectation: () => Promise<void>, timeout
 const packageRow = (card: Locator, name: string) =>
   card.locator("li", { has: card.page().getByRole("button", { name, exact: true }) });
 
+// A question asked in place, in a band named by the question itself: answered by the button that names what it does.
+const confirmInBand = (scope: Locator, question: string, yes: string) =>
+  scope.getByRole("group", { name: question, exact: true }).getByRole("button", { name: yes, exact: true }).click();
+
 // Every tick in this list off but the one named: the others are not this test's to apply.
 async function tickOnly(list: Locator, name: string) {
   for (const tick of await list.getByRole("checkbox").all()) {
@@ -217,23 +216,49 @@ test.describe("Autoheal, end to end on the real image", () => {
     await adminContext.close();
   });
 
-  /** The add-a-host card's first step, filled in: the install command it then shows, with its join code. */
+  // The dialog the Fleet page's last tile opens: it stays open, and the rest of the page out of reach, until closed.
+  const connectDialog = () => admin.getByRole("dialog", { name: "Connect a new host" });
+
+  /** The connect dialog's runner way, filled in: the install command it then shows, with its join code. */
   async function makeInstallCommand(label: string): Promise<string> {
     await rail(admin, "Fleet").click();
     await expect(admin).toHaveURL(/\/hosts$/);
-    const add = admin.locator("#add-host");
-    await add.getByLabel("Name").fill(label);
-    await add.getByLabel("How it reaches this dashboard").fill("https://control-plane:9443");
-    await add.getByRole("button", { name: "Make the command" }).click();
-    const command = (await add.locator("pre.secret").textContent())!;
+    await admin.getByRole("button", { name: "Connect a new host" }).click();
+    const add = connectDialog();
+    await add.getByRole("textbox", { name: /^Name/ }).fill(label);
+    await add.getByRole("combobox", { name: /^Connection/ }).selectOption({ label: "Runner container" });
+    await add
+      .getByRole("textbox", { name: "Dashboard address, as the host reaches it" })
+      .fill("https://control-plane:9443");
+    await add.getByRole("button", { name: "Make install command" }).click();
+    const command = (await add.locator(".command-block pre").textContent())!;
     expect(command).toContain("docker compose up -d");
     await expect(add.getByText(`Waiting for ${label} to connect…`)).toBeVisible();
     return /AUTOHEAL_JOIN=(ahj_\S+)/.exec(command)![1]!;
   }
 
+  /** The runner joined: the dialog says so, and Done closes it, so the page can be used again. */
+  async function closeOnceJoined(label: string) {
+    const add = connectDialog();
+    await expect(add.getByText(`${label} is connected.`)).toBeVisible({ timeout: SLOW });
+    await add.getByRole("button", { name: "Done" }).click();
+    await expect(add).toBeHidden();
+  }
+
+  // Attention has one card for each place something needs a person on, named by its host. What only waits for a
+  // look there has a lighter card of the same name, which is not this one.
+  const placeCard = (host: string) =>
+    admin
+      .locator("article.place-card:not(.light)")
+      .filter({ has: admin.getByRole("heading", { name: host, exact: true }) });
+  // What waits for a decision there: a row of that card, named by its container.
+  const decisionRow = (container: string) => admin.getByRole("listitem", { name: container, exact: true });
+
   // Anywhere on a host's card opens it, not only its Open link.
   const openHost = async (label: string) => {
     await rail(admin, "Fleet").click();
+    // Attention names its cards by host too, and stays drawn until the Fleet page is: that page's card is the one.
+    await expect(admin.getByRole("heading", { name: "Fleet", exact: true, level: 1 })).toBeVisible();
     await admin.getByRole("article", { name: label, exact: true }).click();
     await expect(admin.getByRole("heading", { name: label, exact: true, level: 1 })).toBeVisible();
   };
@@ -250,13 +275,21 @@ test.describe("Autoheal, end to end on the real image", () => {
         { timeout: SLOW },
       )
       .toBeNull();
-    const journal = new ShutdownJournal(new DockerClient("/var/run/docker.sock"));
+    const journal = new ShutdownJournal(new DockerClient(engineSocket()));
     const pendingHostJobs = async () =>
       (await journal.pending()).filter((record) => record.operation.startsWith("host:")).length;
     await expect.poll(pendingHostJobs, { timeout: SLOW }).toBe(0);
     docker("stop", runnerName);
     await expect.poll(pendingHostJobs, { timeout: SLOW }).toBe(0);
     expect(docker("inspect", "-f", "{{.State.ExitCode}}", runnerName)).toBe("0");
+    // One runner at a time on this engine: with the fixture's stopped, the first host's reports again, as every
+    // test after this one expects.
+    docker("start", RUNNER);
+    const firstHostState = async () =>
+      ((await (await admin.request.get(API_ROUTES.hosts)).json()) as HostView[]).find(
+        (value) => value.label === FIRST_HOST,
+      )?.state;
+    await expect.poll(firstHostState, { timeout: SLOW }).toBe(HOST_STATE.online);
   }
 
   test.describe.serial("existing workflows", () => {
@@ -280,7 +313,9 @@ test.describe("Autoheal, end to end on the real image", () => {
       ).toBe(firstSignIn.passphrase);
       await rail(admin, "Settings").click();
       const sections = admin.getByRole("navigation", { name: "Settings sections" });
-      await expect(sections.getByRole("link", { name: "People and keys" })).toBeVisible();
+      const keys = sections.getByRole("link", { name: "Read-only integrations" });
+      await expect(keys).toBeVisible();
+      await expect(keys).toHaveAttribute("href", /#keys$/);
       await sections.getByRole("link", { name: "Your account" }).click();
       await expect(admin.getByText("Recovery codes: 10 of 10 left.")).toBeVisible();
       await expect(admin.getByRole("cell", { name: /^This browser · Chrome on Linux$/ })).toBeVisible();
@@ -384,7 +419,7 @@ test.describe("Autoheal, end to end on the real image", () => {
         E2E_IMAGE,
         "runner",
       );
-      await expect(admin.getByText("e2e-host is connected.")).toBeVisible({ timeout: SLOW });
+      await closeOnceJoined("e2e-host");
       await expect(admin.getByRole("article", { name: "e2e-host" })).toContainText("online");
     });
 
@@ -392,16 +427,16 @@ test.describe("Autoheal, end to end on the real image", () => {
       docker("run", "-d", "--name", VICTIM, "--label", E2E_LABEL, E2E_IMAGE, "check-config", "runner");
       const startedBefore = docker("inspect", "-f", "{{.State.StartedAt}}", VICTIM);
 
-      // Ollama handed it over: Attention shows it under Decide, and the board in Needs you.
+      // Ollama handed it over: Attention shows it in a row of its host's card, and the board in Needs you.
       await rail(admin, ATTENTION_LINK).click();
-      const card = admin.getByRole("article", { name: VICTIM });
-      await reloadUntil(admin, () => expect(card).toBeVisible());
-      await expect(card).toContainText("Escalated");
-      await expect(card).toContainText("Ollama did not find a safe fix and handed it to you.");
+      const decision = decisionRow(VICTIM);
+      await reloadUntil(admin, () => expect(decision).toBeVisible());
+      await expect(decision).toContainText("Escalated");
+      await expect(decision).toContainText("Ollama did not find a safe fix and handed it to you.");
       await admin.getByRole("link", { name: /^See all \d+ board items?$/ }).click();
       await expect(admin.getByRole("region", { name: "Needs you" })).toContainText(VICTIM);
       await rail(admin, ATTENTION_LINK).click();
-      await card.getByRole("button", { name: "Restart it" }).click();
+      await decision.getByRole("button", { name: "Restart it" }).click();
 
       await rail(admin, "Activity").click();
       await admin.getByRole("link", { name: VICTIM }).first().click();
@@ -463,12 +498,13 @@ test.describe("Autoheal, end to end on the real image", () => {
       await admin.getByRole("button", { name: CONTROL_PLANE_CONTAINER, exact: true }).click();
       await expect(admin).toHaveURL(new RegExp(`container=${CONTROL_PLANE_CONTAINER}`));
       const inspector = admin.getByRole("region", { name: CONTROL_PLANE_CONTAINER });
-      await expect(inspector.getByRole("img", { name: /^CPU: [\d.]+% of host$/ })).toBeVisible();
-      await expect(inspector.getByRole("img", { name: /^Memory: [\d.]+% of host$/ })).toBeVisible();
-      // Protected on its host: from here, only its logs, and why.
+      // Its own readings, in figures: what it uses now, and that nothing limits it.
+      await expect(inspector).toContainText(/[\d.]+%\s*CPU · no limit/);
+      await expect(inspector).toContainText(/[\d.]+ (kB|MB|GB)\s*RAM · no limit/);
+      // Protected on its host: from here, only what reads it, its logs among them, and why.
       await expect(inspector.getByText(/^Protected on e2e-host: Autoheal never changes it/)).toBeVisible();
       await expect(inspector.getByRole("button", { name: "Restart" })).toHaveCount(0);
-      await expect(inspector.getByRole("button", { name: "Logs" })).toBeVisible();
+      await expect(inspector.getByRole("tab", { name: "Logs" })).toBeVisible();
       expect(await cspViolations(admin)).toEqual([]);
       // A second click on the same container closes its stats.
       await admin.getByRole("button", { name: CONTROL_PLANE_CONTAINER, exact: true }).click();
@@ -494,7 +530,7 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(admin.getByText(/Home Assistant is not set up yet/)).toBeVisible();
       // Its restart did not hold, so it waits for a person again.
       await rail(admin, ATTENTION_LINK).click();
-      await expect(admin.getByRole("article", { name: VICTIM })).toBeVisible();
+      await expect(decisionRow(VICTIM)).toBeVisible();
     });
 
     test("a failing container's incident is a task too, which the admin works by hand", async () => {
@@ -566,16 +602,16 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(waiting).toContainText("1.1.0 → 1.2.0");
       await expect(waiting.getByRole("link", { name: "release notes" })).toHaveAttribute(
         "href",
-        `${E2E_APP_SOURCE}/releases`,
+        `${E2E_APP_SOURCE}/releases?q=1.2.0`,
       );
 
-      // Its task follows, and Attention lists it under Updates with the way to apply it.
+      // Its task follows, and Attention lists it on its host's card with the way to apply it.
       await rail(admin, ATTENTION_LINK).click();
-      const tick = admin.getByRole("checkbox", { name: `Update ${E2E_APP}` });
+      const place = placeCard("e2e-host");
+      const tick = place.getByRole("checkbox", { name: `Update ${E2E_APP}` });
       await reloadUntil(admin, () => expect(tick).toBeVisible());
-      const group = admin.locator("details.update-group", { has: tick });
-      await tickOnly(group, `Update ${E2E_APP}`);
-      await group.getByRole("button", { name: "Update 1 container now" }).click();
+      await tickOnly(place, `Update ${E2E_APP}`);
+      await place.getByRole("button", { name: "Update 1 container now" }).click();
       const impact = admin.getByRole("dialog", { name: /^Review update .*impact$/ });
       const confirm = impact.getByRole("button", { name: "Confirm reviewed operation", exact: true });
       await expect(confirm).toBeEnabled({ timeout: SLOW });
@@ -613,9 +649,13 @@ test.describe("Autoheal, end to end on the real image", () => {
       const row = images.getByRole("row").filter({ has: admin.getByRole("button", { name: `Remove ${kept}` }) });
       await expect(row.getByText("kept for going back to it by hand", { exact: false })).toBeVisible();
 
-      admin.once("dialog", (dialog) => void dialog.accept());
+      // Asked under its row, by its name: going back by hand needs this one.
       await remove.click();
-      await expect(images.getByText(/^Removed 1 image \(\d+ MB\)\.$/)).toBeVisible({ timeout: SLOW });
+      const asked = images.getByRole("group", { name: `Remove image ${kept}?`, exact: true });
+      await expect(asked).toContainText("Going back to it by hand needs it");
+      await asked.getByRole("button", { name: "Remove image", exact: true }).click();
+      // The size is what Docker lists for it, never said to be what was freed.
+      await expect(images.getByText(/^Removed 1 image \(listed at \d+ (kB|MB)\)\.$/)).toBeVisible({ timeout: SLOW });
       await expect(remove).toHaveCount(0, { timeout: SLOW });
       expect(spawnSync("docker", ["image", "inspect", kept]).status).not.toBe(0);
 
@@ -641,28 +681,32 @@ test.describe("Autoheal, end to end on the real image", () => {
       await admin.getByRole("searchbox", { name: "Find" }).fill(BULK_PREFIX);
       // The runner reports new containers within seconds.
       await expect(admin.getByRole("checkbox", { name: `Tick ${stopped}` })).toBeVisible({ timeout: SLOW });
-      await admin.getByRole("checkbox", { name: "Tick every container shown" }).check();
+      const tickAll = admin.getByRole("checkbox", { name: "Tick every container shown" });
+      await tickAll.check();
       const bar = admin.getByRole("group", { name: "Act on the ticked containers" });
       await expect(bar).toContainText("2 ticked");
 
-      // A row's own buttons pause it, and let it go on.
+      // A row's own buttons pause it, and let it go on. Any action asked clears the ticks, so none is repeated by mistake.
       await admin.getByRole("button", { name: `Pause ${running}` }).click();
       await expect.poll(() => docker("inspect", "-f", "{{.State.Paused}}", running), { timeout: SLOW }).toBe("true");
+      await expect(tickAll).not.toBeChecked();
       await admin.getByRole("button", { name: `Unpause ${running}` }).click();
       await expect.poll(() => docker("inspect", "-f", "{{.State.Paused}}", running), { timeout: SLOW }).toBe("false");
 
       // A stop reaches only the running one, at once: nothing asks again.
+      await tickAll.check();
       await bar.getByRole("button", { name: "Stop 1" }).click();
       await expect(bar).toContainText("Stop: 1 of 1 done.", { timeout: SLOW });
       expect(docker("inspect", "-f", "{{.State.Running}}", running)).toBe("false");
       // Running again, it is removed with the stopped one all the same, stopped first, once asked; nothing is left.
       docker("start", running);
+      await tickAll.check();
       const remove = bar.getByRole("button", { name: "Remove 2" });
       await expect(remove).toBeVisible({ timeout: SLOW });
       await remove.click();
       await admin
-        .getByRole("group", { name: /^Remove .+\? Volumes are kept\.$/ })
-        .getByRole("button", { name: "Yes" })
+        .getByRole("group", { name: "Remove 2 containers?", exact: true })
+        .getByRole("button", { name: "Remove 2", exact: true })
         .click();
       await expect(bar).toContainText("Remove: 2 of 2 done.", { timeout: SLOW });
       expect(docker("ps", "-aq", "--filter", `name=^${BULK_PREFIX}`)).toBe("");
@@ -725,7 +769,7 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(files.getByText("→ /srv")).toBeVisible();
       await files.getByRole("button", { name: "shared", exact: true }).click();
       await expect(files.getByRole("button", { name: "greeting.txt", exact: true })).toBeVisible();
-      await files.getByRole("button", { name: "Up" }).click();
+      await files.getByRole("button", { name: "Up", exact: true }).click();
       await files.getByRole("button", { name: "srv", exact: true }).click();
       await files.getByRole("button", { name: "greeting.txt", exact: true }).click();
 
@@ -737,8 +781,10 @@ test.describe("Autoheal, end to end on the real image", () => {
       expect(inContainer("cat", "/srv/greeting.txt")).toBe("bonjour");
       expect(inContainer("stat", "-c", "%u:%g %a", "/srv/greeting.txt")).toBe("1000:1000 644");
 
-      admin.once("dialog", (dialog) => void dialog.accept("notes"));
       await files.getByRole("button", { name: "New folder" }).click();
+      const folderName = files.getByRole("group", { name: "Name of the new folder" });
+      await folderName.getByRole("textbox").fill("notes");
+      await folderName.getByRole("button", { name: "Save" }).click();
       await expect(files.getByRole("button", { name: "notes", exact: true })).toBeVisible();
       await files
         .getByLabel("Upload")
@@ -751,11 +797,13 @@ test.describe("Autoheal, end to end on the real image", () => {
       expect(saved.suggestedFilename()).toBe("upload.txt");
       expect(readFileSync((await saved.path())!, "utf8")).toBe("uploaded");
 
-      admin.once("dialog", (dialog) => void dialog.accept("hi.txt"));
       await files.getByRole("button", { name: "Rename greeting.txt" }).click();
+      const newName = files.getByRole("group", { name: "New name for greeting.txt" });
+      await newName.getByRole("textbox").fill("hi.txt");
+      await newName.getByRole("button", { name: "Save" }).click();
       await expect(files.getByRole("button", { name: "hi.txt", exact: true })).toBeVisible();
-      admin.once("dialog", (dialog) => void dialog.accept());
       await files.getByRole("button", { name: "Remove hi.txt" }).click();
+      await files.getByRole("group", { name: "Remove hi.txt?" }).getByRole("button", { name: "Remove file" }).click();
       await expect(files.getByRole("button", { name: "hi.txt", exact: true })).toHaveCount(0);
       expect(inContainer("ls", "/srv")).toBe("notes\nupload.txt");
       await files.getByRole("button", { name: "Close" }).first().click();
@@ -792,8 +840,11 @@ test.describe("Autoheal, end to end on the real image", () => {
       await settings.getByRole("button", { name: "Add" }).nth(1).click();
       await settings.getByLabel("Host port 1").fill(String(SETTINGS_PORT));
       await settings.getByLabel("Host address 1").fill("127.0.0.1");
-      admin.once("dialog", (dialog) => void dialog.accept());
       await settings.getByRole("button", { name: "Apply" }).click();
+      await settings
+        .getByRole("group", { name: `Recreate ${SETTINGS_CONTAINER} with these settings?` })
+        .getByRole("button", { name: "Yes" })
+        .click();
 
       await expect(settings.getByText(`Changed the settings of ${SETTINGS_CONTAINER}, and it is running.`)).toBeVisible(
         {
@@ -859,7 +910,7 @@ test.describe("Autoheal, end to end on the real image", () => {
         E2E_IMAGE,
         "runner",
       );
-      await expect(admin.getByText(`${label} is connected.`)).toBeVisible({ timeout: SLOW });
+      await closeOnceJoined(label);
     }
 
     test("a host's OS updates: checked, a security fix installed and dpkg repaired from the dashboard, then rebooted", async () => {
@@ -877,15 +928,22 @@ test.describe("Autoheal, end to end on the real image", () => {
       await window.locator(":scope > summary").click();
       await window.getByRole("checkbox", { name: /^Install security fixes on their own/ }).uncheck();
       await expect(window.getByText("Saved")).toBeVisible();
-      // A time is saved once its field is left.
-      await window.getByLabel("From").fill(hourAway(6));
-      await window.getByLabel("From").blur();
-      await window.getByLabel("To", { exact: true }).fill(hourAway(7));
-      await window.getByLabel("To", { exact: true }).blur();
+      // A time is saved once its field is left. A window that would end when it starts is not saved, so the end
+      // moves first unless it would land on the start as it is now.
+      const windowFrom = window.getByLabel("From");
+      const windowTo = window.getByLabel("To", { exact: true });
+      const setTime = async (field: Locator, time: string) => {
+        await field.fill(time);
+        await field.blur();
+      };
+      const endFirst = (await windowFrom.inputValue()) !== hourAway(7);
+      if (endFirst) await setTime(windowTo, hourAway(7));
+      await setTime(windowFrom, hourAway(6));
+      if (!endFirst) await setTime(windowTo, hourAway(7));
+      // Folded again after a load, its line says the hours it keeps.
       await expect(async () => {
         await admin.reload();
-        await expect(window.getByLabel("From")).toHaveValue(hourAway(6));
-        await expect(window.getByLabel("To", { exact: true })).toHaveValue(hourAway(7));
+        await expect(window).toContainText(`${hourAway(6)} to ${hourAway(7)}`);
       }).toPass({ timeout: 10_000 });
 
       const fixture = await startFixtureHost(FIXTURE_HOST, FIXTURE_HOST_IMAGE, "test/fixtures/host-packages", {
@@ -910,7 +968,7 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(card).toBeInViewport();
       await security.getByRole("button", { name: "autoheal-security" }).click();
       await expect(security).toContainText("Autoheal test package");
-      await expect(security).toContainText("New version 1.1");
+      await expect(security).toContainText("1.0 → 1.1");
       await expect(security.getByText("Stable-security")).toHaveClass("security-source");
       await packageRow(card, "containerd.io").getByRole("button", { name: "containerd.io" }).click();
       await expect(packageRow(card, "containerd.io")).toContainText("container runtime");
@@ -923,9 +981,10 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(card).toContainText(/Check packages\s*for Autoheal/);
       await expect(card).toContainText(/Debian 13 gets security fixes until .*2030\./);
 
-      // Every update starts ticked: only the security fix this time.
+      // Every update starts ticked: only the security fix this time, asked first with how many go in.
       await tickOnly(card, "Select autoheal-security");
-      await card.getByRole("button", { name: "Install now" }).click();
+      await card.getByRole("button", { name: "Review 1 package" }).click();
+      await confirmInBand(card, "Install 1 of the 5 listed packages on fixture-host?", "Install 1");
       // As a terminal shows it: what it updates, the command, and apt's output while it still runs, as the
       // fix takes a few seconds to set up.
       const terminal = card.getByRole("group", { name: "What the host is doing" });
@@ -952,18 +1011,15 @@ test.describe("Autoheal, end to end on the real image", () => {
       // A package the rules hold for a person (another repository's), dragged on Attention onto the Ollama agent:
       // installed now, whatever held it.
       await rail(admin, ATTENTION_LINK).click();
-      // The first host's updates are open by themselves, the others closed; this one may be either, as this machine's
-      // own containers may have updates waiting too (e2e-host is this machine).
-      const fixtureUpdates = admin.locator("details.update-group").filter({ hasText: "fixture-host" });
-      await reloadUntil(admin, () => expect(fixtureUpdates).toBeVisible());
-      if ((await fixtureUpdates.getAttribute("open")) === null) {
-        await fixtureUpdates.locator("summary").click();
-      }
-      const vendor = fixtureUpdates
+      // Each place has one card: the fixture host's lists its packages once asked to.
+      const fixtureCard = placeCard("fixture-host");
+      await reloadUntil(admin, () => expect(fixtureCard).toBeVisible());
+      await fixtureCard.getByRole("button", { name: /^Review \d+$/ }).click();
+      const vendor = fixtureCard
         .getByRole("listitem")
         .filter({ has: admin.getByRole("checkbox", { name: "Update autoheal-vendor" }) });
       await expect(vendor).toBeVisible();
-      await expect(admin.getByText("Drag & drop active")).toBeVisible();
+      await expect(admin.getByText("Agent ready")).toBeVisible();
       // As a hand does it: a little way first, and the agent's card, far up the page, stays in sight while it drags.
       await vendor.hover();
       await admin.mouse.down();
@@ -999,10 +1055,10 @@ test.describe("Autoheal, end to end on the real image", () => {
         .toBe(true);
       await openHost("fixture-host");
 
-      // What nothing needs any more, named, then removed from the card.
+      // What nothing needs any more, named, then removed from the card once asked.
       await card.getByText(/^No longer needed \(1\)/).click();
-      admin.once("dialog", (dialog) => void dialog.accept());
       await card.getByRole("button", { name: "Remove unused (1)" }).click();
+      await confirmInBand(card, "Remove 1 unused package from fixture-host?", "Remove 1");
       await expect(terminal).toContainText(".. removal complete Removed the packages nothing needed any more.", {
         timeout: SLOW,
       });
@@ -1023,6 +1079,7 @@ test.describe("Autoheal, end to end on the real image", () => {
       await admin.getByRole("button", { name: "Check packages" }).click();
       await expect(card).toContainText("dpkg was left half-done", { timeout: SLOW });
       await card.getByRole("button", { name: "Repair dpkg" }).click();
+      await confirmInBand(card, "Repair dpkg on fixture-host?", "Repair dpkg");
       await expect(terminal).toContainText("Now finishing what dpkg left half-done ..");
       await expect(terminal).toContainText(".. repair complete Finished what dpkg had left half-done.", {
         timeout: SLOW,
@@ -1040,15 +1097,18 @@ test.describe("Autoheal, end to end on the real image", () => {
         docker("exec", FIXTURE_HOST, "sh", "-c", `printf '%s' '${answer}' > ${BACKUPS_FILE}`);
       docker("exec", FIXTURE_HOST, "sh", "-c", FAKE_PVESH);
       backups('[{"type":"vzdump","id":"101","status":"running"}]');
-      admin.once("dialog", (dialog) => void dialog.accept());
-      await warning.getByRole("button", { name: "Reboot now" }).click();
+      // Asked in the warning itself; until then its one Reboot now is the button that asks.
+      const rebootNow = async () => {
+        await warning.getByRole("button", { name: "Reboot now", exact: true }).click();
+        await confirmInBand(warning, "Reboot fixture-host now?", "Reboot now");
+      };
+      await rebootNow();
       await expect(warning).toContainText("Not rebooting: a Proxmox backup is running on this node.", {
         timeout: SLOW,
       });
       expect(docker("inspect", "-f", "{{.State.Running}}", FIXTURE_HOST)).toBe("true");
       backups("[]");
-      admin.once("dialog", (dialog) => void dialog.accept());
-      await warning.getByRole("button", { name: "Reboot now" }).click();
+      await rebootNow();
       await expect(warning).toContainText("Rebooting the host now.", { timeout: SLOW });
       await expect
         .poll(() => docker("inspect", "-f", "{{.State.Running}}", FIXTURE_HOST), { timeout: 60_000 })
@@ -1073,8 +1133,8 @@ test.describe("Autoheal, end to end on the real image", () => {
       // Its first check comes by itself.
       const security = packageRow(card, "autoheal-security");
       await expect(security).toContainText("security", { timeout: SLOW });
-      await expect(security).toContainText("Autoheal test package");
       await security.getByRole("button", { name: "autoheal-security" }).click();
+      await expect(security).toContainText("Autoheal test package");
       await expect(security.getByText("Updates")).toHaveClass("security-source");
       await packageRow(card, "autoheal-routine").getByRole("button", { name: "autoheal-routine" }).click();
       await expect(packageRow(card, "autoheal-routine")).toContainText("routine");
@@ -1084,7 +1144,8 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(card.getByRole("button", { name: "Repair dpkg" })).toHaveCount(0);
 
       await tickOnly(card, "Select autoheal-security");
-      await card.getByRole("button", { name: "Install now" }).click();
+      await card.getByRole("button", { name: "Review 1 package" }).click();
+      await confirmInBand(card, "Install 1 of the 3 listed packages on fedora-host?", "Install 1");
       const terminal = card.getByRole("group", { name: "What the host is doing" });
       await expect(terminal).toContainText(
         /Installing package\(s\) with command \/usr\/bin\/dnf -y upgrade autoheal-security \.\./,
@@ -1096,8 +1157,8 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(packageRow(card, "autoheal-security")).toHaveCount(0);
 
       await card.getByText(/^No longer needed \(1\)/).click();
-      admin.once("dialog", (dialog) => void dialog.accept());
       await card.getByRole("button", { name: "Remove unused (1)" }).click();
+      await confirmInBand(card, "Remove 1 unused package from fedora-host?", "Remove 1");
       await expect(terminal).toContainText("Removed the packages nothing needed any more.", { timeout: SLOW });
       await expect(terminal).toContainText("Re-fetching available packages .. done", { timeout: SLOW });
       expect(spawnSync("docker", ["exec", FEDORA_HOST, "rpm", "-q", "autoheal-orphan"]).status).not.toBe(0);

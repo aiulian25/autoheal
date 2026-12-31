@@ -3,11 +3,15 @@ import { z } from "zod";
 /** Conservative bound under the existing 128 MiB, privilege-restricted helper. */
 export const APPLICATION_BACKUPS = {
   sourceBytes: 32 * 1024 * 1024,
+  // Files and folders in one backup, counted across all its volumes together, each volume's own root included.
+  entries: 100_000,
   payloadBytes: 34 * 1024 * 1024,
   storedBytes: 512 * 1024 * 1024,
   mounts: 16,
   writers: 64,
   plans: 32,
+  // The newest runs the dashboard lists, across every host; one still open is listed however old.
+  runsListed: 100,
   retained: 8,
   scheduleMinimumHours: 1,
   scheduleMaximumHours: 24 * 365,
@@ -122,6 +126,10 @@ export const APPLICATION_BOOT_TEXT = {
   restarting: "it keeps restarting",
   unhealthy: "it reports unhealthy",
   slow: "it was not ready in time",
+  // A path of the application whose data the backup holds no copy of, as one of an older layout may not.
+  unmapped: (path: string) =>
+    `the backup holds no copy of what the application mounts at ${path}, so it was not started`,
+  sqliteUnmapped: (path: string) => `the application mounts nothing at ${path}, where its SQLite file is said to be`,
 } as const;
 const identifier = z.string().uuid();
 const name = z
@@ -221,6 +229,18 @@ export const applicationBootEvidenceSchema = z
   })
   .strict();
 export type ApplicationBootEvidence = z.infer<typeof applicationBootEvidenceSchema>;
+const sha256Text = z.string().regex(/^[a-f0-9]{64}$/u);
+// What a restore's runner says of the safety copy it took first: what it copied and from which writers. Without it
+// the dashboard holds a file it cannot review a restore of.
+export const applicationSafetyReceiptSchema = z
+  .object({
+    fingerprint: sha256Text,
+    payloadBytes: z.number().int().min(0).max(APPLICATION_BACKUPS.payloadBytes),
+    payloadSha256: sha256Text,
+    imageId: z.string().min(1).max(256).optional(),
+  })
+  .strict();
+export type ApplicationSafetyReceipt = z.infer<typeof applicationSafetyReceiptSchema>;
 export const applicationBackupResultSchema = z
   .object({
     id: identifier,
@@ -244,6 +264,7 @@ export const applicationBackupResultSchema = z
     integrity: z.enum(["metadata-verified", "sqlite-integrity-ok"]).optional(),
     imageId: z.string().min(1).max(256).optional(),
     boot: applicationBootEvidenceSchema.optional(),
+    safety: applicationSafetyReceiptSchema.optional(),
   })
   .strict();
 export type ApplicationBackupResult = z.input<typeof applicationBackupResultSchema>;
@@ -261,6 +282,8 @@ export const APPLICATION_BACKUP_FAILURE = {
   expired: "expired",
   notPrepared: "not_prepared",
   databaseRestored: "database_restored",
+  interrupted: "interrupted",
+  reviewUnanswered: "review_unanswered",
 } as const;
 export type ApplicationBackupFailure = (typeof APPLICATION_BACKUP_FAILURE)[keyof typeof APPLICATION_BACKUP_FAILURE];
 export interface ApplicationBackupRun {
@@ -288,6 +311,10 @@ export interface ApplicationBackupArtifact {
   bootVerifiedAt: number | null;
   imageId: string | null;
   retained: boolean;
+  // A retained copy a person may let go of: the run it was kept for is over, and no other still needs it.
+  releasable: boolean;
+  // Whether what it was copied from is on record, which a live restore is reviewed against.
+  restorable: boolean;
 }
 export interface ApplicationBackupsView {
   plans: ApplicationBackupPlan[];

@@ -10,7 +10,7 @@ import {
   type RunbookView,
   type SessionView,
 } from "../../../src/shared/api.js";
-import { PATHS, SESSION_QUERY_KEY } from "../constants.js";
+import { PATHS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { IncidentDetailPage } from "./incident-page.js";
 
 const HOSTILE = '<script>alert("pwned")</script><img src=x onerror=alert(1)>';
@@ -97,15 +97,21 @@ const runbooks: RunbookView[] = [
 const started = { id: "replay-1" } as ReplayRunView;
 
 // The incident by its path, the session, and no hosts or containers: what the page needs, nothing more.
-function renderIncident(shown: IncidentDetailView = incident) {
+function renderIncident(shown: IncidentDetailView = incident, more: Record<string, unknown> = {}) {
   const answers: Record<string, unknown> = {
     [API_ROUTES.session]: session,
     [apiPath(API_ROUTES.incident, { incidentId: incident.id })]: shown,
     [API_ROUTES.runbooks]: runbooks,
+    [API_ROUTES.notificationDeliveries]: { events: [], pendingCount: 0, overflowCount: 0, lastOverflowAt: null },
+    ...more,
   };
-  const fetch = vi.fn(async (url: string, init?: RequestInit) =>
-    json(init?.method === "POST" && url === API_ROUTES.replays ? started : (answers[url.split("?")[0]!] ?? [])),
-  );
+  // An answer may be a Response of its own, for one the dashboard gives badly.
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url === API_ROUTES.replays) return json(started);
+    const answer = answers[url.split("?")[0]!];
+    if (typeof answer === "function") return (answer as () => Response)();
+    return json(answer ?? []);
+  });
   vi.stubGlobal("fetch", fetch);
   const queryClient = new QueryClient();
   queryClient.setQueryData(SESSION_QUERY_KEY, session);
@@ -240,6 +246,126 @@ describe("incident detail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restart a dependency instead" }));
     const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
     expect(options).toEqual(["tika"]);
+  });
+
+  describe("the guard checks", () => {
+    const checks = TEXT.incidentPage.checks;
+    const hp = (restartBudget: Record<string, number>) => [{ id: "h1", label: "HP", restartBudget }];
+    const guardList = async () => {
+      const label = await screen.findByText(TEXT.incidentPage.guardChecks);
+      return label.closest<HTMLElement>(".guard")!;
+    };
+
+    it("says a dependency it would restart is protected, with that one's budget, and claims no passed guard", async () => {
+      renderIncident(
+        {
+          ...incident,
+          action: "restart_dependency",
+          target: "npm",
+          outcome: "Refused to restart npm: it is protected on this host.",
+        },
+        { [API_ROUTES.hosts]: hp({ npm: 3, paperless: 0 }) },
+      );
+      const guard = await guardList();
+      expect(within(guard).getByText(checks.protected).closest("li")!.className).toContain("text-warning");
+      expect(await within(guard).findByText(checks.restartsUsedBy("npm", 3))).toBeTruthy();
+      expect(screen.queryByText(TEXT.incidentPage.guardPassed)).toBeNull();
+    });
+
+    it("says when the container's own restarts are used up, and what is not known without its report or host", async () => {
+      renderIncident(
+        { ...incident, action: "restart", target: "paperless" },
+        { [API_ROUTES.hosts]: hp({ paperless: 3 }) },
+      );
+      const guard = await guardList();
+      expect((await within(guard).findByText(checks.restartsUsed(3))).closest("li")!.className).toContain(
+        "text-warning",
+      );
+      cleanup();
+
+      renderIncident({ ...incident, action: "restart", target: "paperless", report: null });
+      const unknown = await guardList();
+      expect(within(unknown).getByText(checks.protectionUnknown)).toBeTruthy();
+      expect(within(unknown).getByText(checks.restartsUnknown)).toBeTruthy();
+    });
+
+    it("says the guard let a restart through once it ran", async () => {
+      renderIncident(
+        {
+          ...incident,
+          status: "resolved",
+          action: "restart",
+          target: "paperless",
+          verdict: "restarted",
+          outcome: "Restarted paperless.",
+        },
+        { [API_ROUTES.hosts]: hp({ paperless: 1 }) },
+      );
+      expect(await screen.findByText(TEXT.incidentPage.guardPassed)).toBeTruthy();
+    });
+  });
+
+  describe("while it waits for a person, what became of its alerts", () => {
+    const alerts = TEXT.incidentPage.alerts;
+    const names = TEXT.services.names;
+    const delivery = (channel: "gotify" | "ntfy", status: string, id: string) => ({
+      id,
+      channel,
+      stage: 0,
+      status,
+      attempts: 1,
+      nextAttemptAt: null,
+      lastAttemptAt: Date.now(),
+      acceptedAt: status === "accepted" ? Date.now() : null,
+      failureCode: status === "failed" ? "provider_rejected" : null,
+    });
+    const inbox = (...deliveries: ReturnType<typeof delivery>[]) => ({
+      events: [
+        {
+          id: "e1",
+          kind: "incident",
+          hostId: "h1",
+          resourceKind: "incident",
+          resourceId: incident.id,
+          priority: "high",
+          createdAt: Date.now(),
+          acknowledgedAt: null,
+          acknowledgedBy: null,
+          escalationAt: null,
+          deliveries,
+        },
+      ],
+      pendingCount: 0,
+      overflowCount: 0,
+      lastOverflowAt: null,
+    });
+    const deliveries = API_ROUTES.notificationDeliveries;
+
+    it("says each outcome by its channels, and never that a phone showed it", async () => {
+      renderIncident(incident, {
+        [deliveries]: inbox(delivery("gotify", "accepted", "d1"), delivery("ntfy", "queued", "d2")),
+      });
+      expect(await screen.findByText(alerts.accepted(names.gotify))).toBeTruthy();
+      expect(screen.getByText(alerts.waiting(names.ntfy))).toBeTruthy();
+      cleanup();
+
+      renderIncident(incident, {
+        [deliveries]: inbox(delivery("gotify", "failed", "d1"), delivery("ntfy", "cancelled", "d2")),
+      });
+      expect(await screen.findByText(alerts.failed(names.gotify))).toBeTruthy();
+      expect(screen.getByText(alerts.cancelled(names.ntfy))).toBeTruthy();
+    });
+
+    it("says none went out when none did, and that it cannot say when its records cannot be read", async () => {
+      renderIncident(incident, {
+        [deliveries]: { events: [], pendingCount: 0, overflowCount: 0, lastOverflowAt: null },
+      });
+      expect(await screen.findByText(alerts.none)).toBeTruthy();
+      cleanup();
+
+      renderIncident(incident, { [deliveries]: () => new Response("<html>bad gateway</html>", { status: 502 }) });
+      expect(await screen.findByText(alerts.unknown)).toBeTruthy();
+    });
   });
 
   it("says what became of a person's restart that did not hold, while it waits for them again", async () => {

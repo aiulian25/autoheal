@@ -60,6 +60,22 @@ it("debounces a burst into one request and opens an existing container route wit
   expect(screen.getByTestId("location").textContent).toBe("/hosts/host?container=Atlas-db#containers");
   expect(input.getAttribute("aria-expanded")).toBe("false");
 });
+it("opens nothing on Enter once Escape has closed the list, and takes the keyboard again when it is reopened", async () => {
+  const input = show(vi.fn().mockImplementation(async () => json(response)));
+  fireEvent.change(input, { target: { value: "Atlas" } });
+  await screen.findByRole("option", { name: /Atlas-db/ });
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("option")).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.getByTestId("location").textContent).toBe("/");
+
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  const option = screen.getByRole("option", { name: /Atlas-db/ });
+  expect(input.getAttribute("aria-activedescendant")).toBe(option.id);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.getByTestId("location").textContent).toBe("/hosts/host?container=Atlas-db#containers");
+});
 it("cancels an obsolete request and does not render its result", async () => {
   let firstSignal: AbortSignal | undefined;
   const fetch = vi.fn((path: string, options: RequestInit) => {

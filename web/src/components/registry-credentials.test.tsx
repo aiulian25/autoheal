@@ -131,6 +131,34 @@ it("says what an asked-for try found, in the words the control plane sent", asyn
   expect(sent[0]).toMatchObject({ url: apiPath(API_ROUTES.registryCredentialTest, { credentialId: "c1" }) });
 });
 
+it("tries a whole registry's credential on a repository named for the try, its scope left whole", async () => {
+  credentials = [{ ...owner, repository: null }];
+  show();
+
+  const tryIt = await screen.findByRole<HTMLButtonElement>("button", { name: text.test });
+  expect(tryIt.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText(text.tryRepository), { target: { value: " team/app " } });
+  expect(tryIt.disabled).toBe(false);
+  fireEvent.click(tryIt);
+
+  expect(await screen.findByText(/refused the stored credential for owner/)).toBeTruthy();
+  expect(sent).toEqual([
+    {
+      url: apiPath(API_ROUTES.registryCredentialTest, { credentialId: "c1" }),
+      method: "POST",
+      body: { repository: "team/app" },
+    },
+  ]);
+});
+
+it("tries a scoped credential on its own repository, with nothing to name", async () => {
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: text.test }));
+  await screen.findByText(/refused the stored credential/);
+  expect(screen.queryByLabelText(text.tryRepository)).toBeNull();
+  expect(sent[0]?.body).toEqual({ repository: "owner/app" });
+});
+
 it("offers only the hosts still enrolled, and still names a revoked host a credential was given", async () => {
   const revoked = {
     id: "6f1c9a1e-0000-4000-8000-000000000003",

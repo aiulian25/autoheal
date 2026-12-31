@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addLegacyPeople } from "../../../test/support/legacy-people.js";
-import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
+import {
+  PUBLIC_HOST,
+  startTestControlPlane,
+  type TestClient,
+  type TestControlPlane,
+} from "../../../test/support/control-plane.js";
 import { NEW_ADMIN_PASSWORD, currentCode, fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import {
   API_ROUTES,
@@ -49,7 +54,7 @@ describe("your own account", () => {
     const view = await account();
     expect(view).toMatchObject({
       username: "admin",
-      authenticatorName: "admin@localhost",
+      authenticatorName: `admin@${PUBLIC_HOST}`,
       recoveryCodesLeft: 10,
     });
     expect(view.sessions.map((session) => session.current).sort()).toEqual([false, true]);
@@ -89,7 +94,10 @@ describe("your own account", () => {
       error: "username_taken",
     });
     const renamed = await rename({ username: "alex", currentPassword: NEW_ADMIN_PASSWORD });
-    expect(renamed.json<OwnAccountView>()).toMatchObject({ username: "alex", authenticatorName: "alex@localhost" });
+    expect(renamed.json<OwnAccountView>()).toMatchObject({
+      username: "alex",
+      authenticatorName: `alex@${PUBLIC_HOST}`,
+    });
     nextStep();
     expect(
       (await signedIn("alex", NEW_ADMIN_PASSWORD, currentCode(secret, controlPlane.clock.now))).verified.statusCode,
@@ -106,7 +114,7 @@ describe("your own account", () => {
       code: currentCode(secret, controlPlane.clock.now),
     });
     const moved = started.json<TotpSetupView>();
-    expect(decodeURIComponent(new URL(moved.otpauthUri).pathname)).toBe("/Autoheal:admin@localhost");
+    expect(decodeURIComponent(new URL(moved.otpauthUri).pathname)).toBe(`/Autoheal:admin@${PUBLIC_HOST}`);
 
     nextStep();
     // Not confirmed yet: the old entry still signs in.

@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { API_ROUTES } from "../../../src/shared/api.js";
+import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
+import { openBand } from "../test-support/confirm-band.js";
 import {
   APPLICATION_BACKUP_FAILURE,
   type ApplicationBackupRun,
@@ -9,7 +10,7 @@ import {
   type ApplicationBootEvidence,
   type BootDrillRecipe,
 } from "../../../src/shared/application-backups.js";
-import { TEXT } from "../constants.js";
+import { APPLICATION_BACKUP_FORM, TEXT } from "../constants.js";
 import { ApplicationBackupPlans } from "./application-backup-plan.js";
 let client: QueryClient;
 afterEach(() => {
@@ -39,7 +40,15 @@ const reviewed: Pick<ApplicationBackupRun, "status" | "result" | "failure"> = {
 function show(
   review = reviewed,
   runs: ApplicationBackupRun[] = [],
-  boot: { recipe?: BootDrillRecipe | null; imageId?: string | null; verifiedAt?: number | null } = {},
+  boot: {
+    recipe?: BootDrillRecipe | null;
+    imageId?: string | null;
+    verifiedAt?: number | null;
+    restorable?: boolean;
+    retained?: boolean;
+    releasable?: boolean;
+    payloadBytes?: number | null;
+  } = {},
 ) {
   const value: ApplicationBackupsView = {
     available: true,
@@ -73,18 +82,20 @@ function show(
         hostId: host,
         status: "ready",
         createdAt: Date.now(),
-        payloadBytes: 200,
+        payloadBytes: boot.payloadBytes === undefined ? 200 : boot.payloadBytes,
         verifiedAt: Date.now(),
         lastDrillAt: Date.now(),
         bootVerifiedAt: boot.verifiedAt ?? null,
         imageId: boot.imageId ?? null,
-        retained: false,
+        retained: boot.retained ?? false,
+        releasable: boot.releasable ?? false,
+        restorable: boot.restorable ?? true,
       },
     ],
   };
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
     let body: unknown = value;
-    if (url === API_ROUTES.hosts) body = [];
+    if (url === API_ROUTES.hosts) body = [{ id: host, label: "Alder" }];
     else if (url.endsWith("prepare-restore")) {
       body = { id: preview };
       value.runs.push({
@@ -149,6 +160,143 @@ it("says why the dashboard ended a run, in the run list and in a writer review",
   await screen.findByText(TEXT.applicationBackups.failure[APPLICATION_BACKUP_FAILURE.expired]);
   expect(screen.queryByText(/Waiting for the runner/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Restore reviewed application data" })).toBeNull();
+});
+
+it("keeps a run that waits for a person, with its button, however many runs came after it", async () => {
+  const run = (place: number, status: ApplicationBackupRun["status"]): ApplicationBackupRun => ({
+    id: `00000000-0000-4000-8000-${String(place).padStart(12, "0")}`,
+    planId: plan,
+    hostId: host,
+    operation: "capture",
+    status,
+    artifactId: artifact,
+    createdAt: Date.now() - place,
+    finishedAt: Date.now() - place,
+    result: null,
+    failure: null,
+  });
+  const newer = Array.from({ length: APPLICATION_BACKUP_FORM.runsShown + 1 }, (_, place) => run(place, "failed"));
+  show(reviewed, [...newer, run(newer.length, "recovery-required")]);
+  await screen.findByText("Shared app");
+  expect(screen.getAllByRole("button", { name: TEXT.applicationBackups.plans.resume })).toHaveLength(1);
+});
+
+it("offers no live restore of a backup with no record of what it was copied from, and says why", async () => {
+  show(reviewed, [], { restorable: false });
+  await screen.findByText(new RegExp(TEXT.applicationBackups.plans.byHandOnly));
+  const review = screen.getByRole<HTMLButtonElement>("button", { name: TEXT.applicationBackups.plans.reviewRestore });
+  expect(review.disabled).toBe(true);
+});
+
+describe("a backup retained for recovery", () => {
+  const RELEASE = apiPath(API_ROUTES.applicationBackupRelease, { artifactId: artifact });
+  // What the question says a yes means: the part after its question mark.
+  const afterQuestion = (sentence: string) => sentence.slice(sentence.indexOf("?") + 2);
+  const released = (fetch: ReturnType<typeof show>) => fetch.mock.calls.filter(([url]) => url === RELEASE).length;
+
+  it("is let go only on a yes that says what that means for a copy holding data", async () => {
+    const fetch = show(reviewed, [], { retained: true, releasable: true });
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.applicationBackups.plans.release }));
+
+    expect(openBand().textContent).toContain(afterQuestion(TEXT.applicationBackups.plans.releaseAsk(true)));
+    expect(released(fetch)).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: TEXT.applicationBackups.plans.releaseConfirm }));
+    await waitFor(() => expect(released(fetch)).toBe(1));
+  });
+
+  it("says nothing is lost for one that never received its data", async () => {
+    show(reviewed, [], { retained: true, releasable: true, payloadBytes: null });
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.applicationBackups.plans.release }));
+
+    expect(openBand().textContent).toContain(afterQuestion(TEXT.applicationBackups.plans.releaseAsk(false)));
+  });
+
+  it("offers no release while a run still needs it", async () => {
+    show(reviewed, [], { retained: true, releasable: false });
+
+    expect(await screen.findByText(new RegExp(TEXT.applicationBackups.plans.retained))).toBeTruthy();
+    expect(screen.queryByRole("button", { name: TEXT.applicationBackups.plans.release })).toBeNull();
+  });
+});
+
+describe("adding a plan after another", () => {
+  const plans = TEXT.applicationBackups.plans;
+  const field = <Element extends HTMLElement = HTMLInputElement>(label: string | RegExp) =>
+    screen.getByLabelText<Element>(label);
+  const confirmation = () => field(/only Docker containers write/);
+  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: plans.save });
+  // The first plan as a person fills it in: scheduled, with a SQLite file and boot drills, and the yes it needs.
+  const fillFirstPlan = async () => {
+    await screen.findByRole("option", { name: "Alder" });
+    fireEvent.change(field(plans.name), { target: { value: "Wiki" } });
+    fireEvent.change(field<HTMLSelectElement>(plans.host), { target: { value: host } });
+    fireEvent.change(field(plans.containerName), { target: { value: "wiki" } });
+    fireEvent.change(field(plans.repeat), { target: { value: "6" } });
+    fireEvent.change(field(plans.sqliteMount), { target: { value: "/data" } });
+    fireEvent.change(field(plans.sqliteFile), { target: { value: "wiki.sqlite" } });
+    fireEvent.click(field(TEXT.applicationBackups.boot.allow));
+    fireEvent.change(field(TEXT.applicationBackups.boot.environment), { target: { value: "MODE=test" } });
+    fireEvent.click(confirmation());
+  };
+
+  it("starts the next plan with nothing of the one just saved: no yes, no schedule, no boot settings", async () => {
+    const fetch = show();
+    await fillFirstPlan();
+    expect(save().disabled).toBe(false);
+
+    fireEvent.click(save());
+    await waitFor(() => expect(field(plans.name).value).toBe(""));
+
+    const saved = fetch.mock.calls.find(
+      ([url, options]) => url === API_ROUTES.applicationBackups && options?.method === "POST",
+    )!;
+    expect(JSON.parse(String(saved[1]!.body))).toMatchObject({
+      hostId: host,
+      definition: { name: "Wiki", containerName: "wiki", intervalHours: 6, exclusiveDockerWriters: true },
+    });
+    expect(confirmation().checked).toBe(false);
+    expect(save().disabled).toBe(true);
+    expect(field<HTMLSelectElement>(plans.host).value).toBe("");
+    expect(field(plans.containerName).value).toBe("");
+    expect(field(plans.repeat).value).toBe("");
+    expect(field(plans.sqliteMount).value).toBe("");
+    expect(field(plans.sqliteFile).value).toBe("");
+    expect(field(TEXT.applicationBackups.boot.allow).checked).toBe(false);
+  });
+
+  it("asks for the yes again when the container or the host it was said of is changed", async () => {
+    show();
+    await fillFirstPlan();
+
+    fireEvent.change(field(plans.containerName), { target: { value: "other" } });
+    expect(confirmation().checked).toBe(false);
+    expect(save().disabled).toBe(true);
+
+    fireEvent.click(confirmation());
+    fireEvent.change(field<HTMLSelectElement>(plans.host), { target: { value: "" } });
+    expect(confirmation().checked).toBe(false);
+  });
+
+  it("keeps what was typed when the save is refused, the yes included", async () => {
+    const fetch = show();
+    await fillFirstPlan();
+    const answering = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url: string, options?: RequestInit) =>
+      url === API_ROUTES.applicationBackups && options?.method === "POST"
+        ? new Response(JSON.stringify({ error: "invalid_request" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        : answering(url, options),
+    );
+
+    fireEvent.click(save());
+
+    await waitFor(() => expect(save().disabled).toBe(false));
+    expect(field(plans.name).value).toBe("Wiki");
+    expect(field(plans.containerName).value).toBe("wiki");
+    expect(confirmation().checked).toBe(true);
+  });
 });
 
 describe("boot drills", () => {

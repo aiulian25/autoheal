@@ -129,6 +129,55 @@ describe("a container's settings, in the dashboard", () => {
         { timeout: FOLLOWED_LONG_ENOUGH },
       ),
     ).toBeTruthy();
+    // What was sent is saved: the form is the container's own settings again, with nothing left to apply.
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(true),
+    );
+  });
+
+  describe("with more typed after a change was accepted, while its job still runs", () => {
+    const applyThenTypeMore = async () => {
+      const value = await screen.findByLabelText("Environment Value 1");
+      fireEvent.change(value, { target: { value: "UTC" } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+      await screen.findByText(TEXT.actions.waiting);
+      fireEvent.change(screen.getByLabelText("Environment Value 1"), { target: { value: "Europe/Madrid" } });
+    };
+    const typedLater = () => (screen.getByLabelText("Environment Value 1") as HTMLInputElement).value;
+
+    it("keeps what was typed since when the job ends well, and sends nothing again", async () => {
+      const sent = serve({ error: null, settings });
+      show();
+      await applyThenTypeMore();
+
+      await screen.findByText(
+        "Changed the settings of paperless, and it is running.",
+        {},
+        { timeout: FOLLOWED_LONG_ENOUGH },
+      );
+
+      expect(typedLater()).toBe("Europe/Madrid");
+      expect((screen.getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(false);
+      expect(sent).toHaveLength(1);
+    });
+
+    it("says when the job can no longer be looked at, and keeps what was typed", async () => {
+      serve({ error: null, settings });
+      const answering = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (url, init) =>
+        url === JOB_PATH ? new Response(JSON.stringify({ error: "internal" }), { status: 500 }) : answering(url, init),
+      );
+      show();
+      const value = await screen.findByLabelText("Environment Value 1");
+      fireEvent.change(value, { target: { value: "UTC" } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      fireEvent.click(screen.getByRole("button", { name: TEXT.yes }));
+
+      expect(await screen.findByRole("alert")).toBeTruthy();
+      fireEvent.change(screen.getByLabelText("Environment Value 1"), { target: { value: "Europe/Madrid" } });
+      expect(typedLater()).toBe("Europe/Madrid");
+    });
   });
 
   it("says what its memory readings suggest for its limit, and warns when it keeps running out", async () => {

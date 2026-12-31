@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   startTestControlPlane,
@@ -14,8 +15,8 @@ import {
   type EnrolledHostView,
   type WidgetKeyView,
 } from "../../shared/api.js";
-import { HTTP_STATUS, MILLISECONDS_PER_MINUTE } from "../../shared/constants.js";
-import { jobs } from "../database/schema.js";
+import { HTTP_STATUS, INCIDENT_LIST_LIMIT, INCIDENT_STATUS, MILLISECONDS_PER_MINUTE } from "../../shared/constants.js";
+import { hosts, jobs } from "../database/schema.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 
 // Signed out, or refused the request it brings: a key is never let past the sign-in.
@@ -84,6 +85,39 @@ describe("the Homepage widget", () => {
     const [listed] = (await admin.get(API_ROUTES.widgetKeys)).json<WidgetKeyView[]>();
     expect(listed?.lastUsedAt).toBe(controlPlane.clock.now);
     expect(JSON.stringify(listed)).not.toContain(created.secret);
+  });
+
+  it("counts every incident waiting for a person, in the widget and the metrics, past the most a list shows", async () => {
+    const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>();
+    const { incidentsService, databaseHandle } = controlPlane.services;
+    const hostRow = databaseHandle.database.select().from(hosts).where(eq(hosts.id, enrolled.host.id)).get()!;
+    const waiting = INCIDENT_LIST_LIMIT + 1;
+    for (let index = 0; index < waiting; index += 1) {
+      incidentsService.create(
+        hostRow,
+        {
+          detectedAt: 0,
+          report: {
+            containerName: `app-${index}`,
+            image: "app:1",
+            trigger: "die",
+            stateSummary: "status=exited",
+            healthOutputs: [],
+            knownContainers: [`app-${index}`],
+            protectedContainers: [],
+            logs: "",
+          },
+        },
+        INCIDENT_STATUS.awaitingApproval,
+      );
+    }
+    const widgetKey = (await admin.post(API_ROUTES.widgetKeys, { name: "Homepage" })).json<CreatedWidgetKeyView>();
+    const metricsKey = await keyFor("Prometheus", "metrics");
+
+    expect((await widget(widgetKey.secret)).json()).toMatchObject({ needsYou: waiting });
+    expect((await metrics(`Bearer ${metricsKey.secret}`)).body.split("\n")).toContain(
+      `autoheal_incidents_awaiting_approval ${waiting}`,
+    );
   });
 
   it("notes a key's use at most once a minute, however often Homepage asks, and corrects a time from the future", async () => {

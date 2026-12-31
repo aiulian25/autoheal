@@ -76,6 +76,50 @@ describe("what the files alone can tell", () => {
   });
 });
 
+describe("a variable named where Compose substitutes nothing", () => {
+  const missingIn = (file: string, env = "") =>
+    lintOwnFiles(file, env)
+      .filter(({ level }) => level === "error")
+      .map(({ message }) => message);
+  const service = (line: string) => `services:\n  app:\n${line}\n`;
+
+  it.each([
+    ["after a value", service("    image: alpine # use $TAG for custom builds")],
+    ["on a line of its own", service("    # image: alpine:${TAG}\n    image: alpine")],
+    [
+      "after a value, in a file written with Windows line ends",
+      service("    image: alpine # $TAG").replaceAll("\n", "\r\n"),
+    ],
+    ["after a quoted value", service('    image: "alpine" # ${TAG}')],
+  ])("is no missing setting when it is in a comment %s", (_where, file) => {
+    expect(missingIn(file)).toEqual([]);
+  });
+
+  it.each([
+    ["in double quotes", service('    command: "echo # $TAG"')],
+    ["in single quotes, a doubled quote among them", service("    command: 'it''s # $TAG'")],
+    ["before a comment", service("    image: alpine:${TAG} # pinned")],
+    ["after a # with no space before it", service("    command: echo a#$TAG")],
+    [
+      "in block text, where a # is the text's own",
+      service("    command: |\n      echo hello # $TAG\n      # $TAG too"),
+    ],
+  ])("is still missing when it is substituted %s", (_where, file) => {
+    expect(missingIn(file)).toEqual([expect.stringContaining("TAG")]);
+  });
+
+  it("takes a quote inside a plain value for a letter of it, so a # after it still begins a comment", () => {
+    expect(missingIn(service("    command: echo don't # $TAG"))).toEqual([]);
+  });
+
+  it("counts a setting named only in a comment as unused, and one substituted as used", () => {
+    const unused = (file: string) =>
+      lintOwnFiles(file, "TAG=1\n").filter(({ file: which, level }) => which === "env" && level === "warning");
+    expect(unused(service("    image: alpine # $TAG"))).toHaveLength(1);
+    expect(unused(service("    image: alpine:$TAG"))).toEqual([]);
+  });
+});
+
 describe("a line in the wrong place", () => {
   const compose = (...lines: string[]) => `services:\n  wiki:\n    image: a\n${lines.join("\n")}\n`;
 

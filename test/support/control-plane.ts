@@ -12,7 +12,7 @@ import { buildRunnerServer } from "../../src/control-plane/runner-api/runner-ser
 import { AuditLog } from "../../src/control-plane/audit/audit-log.js";
 import { ensureFirstAdmin } from "../../src/control-plane/auth/bootstrap.js";
 import { DatabaseHandle } from "../../src/control-plane/database/connection.js";
-import { buildUserInterfaceServer, type StaticSettingsView } from "../../src/control-plane/server.js";
+import { buildUserInterfaceServer } from "../../src/control-plane/server.js";
 import {
   createControlPlaneServices,
   type ControlPlaneServices,
@@ -23,11 +23,12 @@ import {
 const tradedTokens = new Map<string, string>();
 let newestServices: ControlPlaneServices | null = null;
 
-export const PUBLIC_HOST = "autoheal.test";
-export const PUBLIC_ORIGIN = `https://${PUBLIC_HOST}`;
+export const PUBLIC_ORIGIN = "https://autoheal.test";
+export const PUBLIC_HOST = new URL(PUBLIC_ORIGIN).host;
 export const TRUSTED_PROXY = "10.0.0.1";
 
 export interface TestControlPlane {
+  publicOrigin: string;
   app: FastifyInstance;
   runnerApp: FastifyInstance;
   services: ControlPlaneServices;
@@ -37,17 +38,10 @@ export interface TestControlPlane {
   firstAdminPassword: () => Promise<string>;
 }
 
-const TEST_SETTINGS: StaticSettingsView = {
-  version: "2.0.0",
-  publicBaseUrl: PUBLIC_ORIGIN,
-  offboxBackupsConfigured: false,
-  certificate: "autoheal",
-  backupPassphrase: "operator",
-};
-
 export const TEST_BACKUP_PASSPHRASE = "test-backup-passphrase-0123456789abcdef";
 
 export interface TestControlPlaneOptions {
+  publicBaseUrl?: string;
   extendApp?: (app: FastifyInstance) => void;
   ollamaUrl?: string;
   webAssetsDirectory?: string | null;
@@ -62,8 +56,9 @@ export interface TestControlPlaneOptions {
   runners?: ServiceSettings["runners"];
 }
 
-/** The real dashboard server on an in-memory database with a controllable clock. */
+/** The real dashboard server with a controllable clock and, by default, an in-memory database. */
 export async function startTestControlPlane({
+  publicBaseUrl = PUBLIC_ORIGIN,
   extendApp = () => {},
   ollamaUrl = "https://localhost:1",
   webAssetsDirectory = null,
@@ -74,11 +69,13 @@ export async function startTestControlPlane({
   trustedProxyAddresses = [TRUSTED_PROXY],
   runners,
 }: TestControlPlaneOptions = {}): Promise<TestControlPlane> {
+  const site = new URL(publicBaseUrl);
   const clock = { now: Date.UTC(2026, 9, 20, 12) };
   const stdout: string[] = [];
   const databaseHandle = new DatabaseHandle(databasePath);
   const auditLog = new AuditLog(databaseHandle, (line) => stdout.push(line), Date.now, { refuseSecretFields: true });
   const services = createControlPlaneServices(databaseHandle, auditLog, {
+    publicBaseUrl: site.origin,
     ollama: { url: ollamaUrl, model: "qwen3:4b-instruct", contextTokens: 16_384 },
     backups: {
       dataDirectory: mkdtempSync(join(tmpdir(), "autoheal-data-")),
@@ -100,11 +97,17 @@ export async function startTestControlPlane({
   });
   newestServices = services;
   const app = await buildUserInterfaceServer({
-    publicHost: PUBLIC_HOST,
-    publicOrigin: PUBLIC_ORIGIN,
+    publicHost: site.host,
+    publicOrigin: site.origin,
     tls: null,
     services,
-    settings: TEST_SETTINGS,
+    settings: {
+      version: "2.0.0",
+      publicBaseUrl: site.origin,
+      offboxBackupsConfigured: false,
+      certificate: "autoheal",
+      backupPassphrase: "operator",
+    },
     webAssetsDirectory,
   });
   extendApp(app);
@@ -117,12 +120,13 @@ export async function startTestControlPlane({
   const runnerApp = await buildRunnerServer(null, services);
   await runnerApp.ready();
   return {
+    publicOrigin: site.origin,
     app,
     runnerApp,
     services,
     stdout,
     clock,
-    client: () => new TestClient(app),
+    client: () => new TestClient(app, site),
     firstAdminPassword: async () => {
       let password = "";
       await ensureFirstAdmin(
@@ -147,10 +151,13 @@ export class TestClient {
   sessionToken: string | null = null;
   csrfToken: string | null = null;
 
-  constructor(private readonly app: FastifyInstance) {}
+  constructor(
+    private readonly app: FastifyInstance,
+    private readonly site: URL,
+  ) {}
 
   async request(options: InjectOptions): Promise<LightMyRequestResponse> {
-    const headers: Record<string, string> = { host: PUBLIC_HOST, origin: PUBLIC_ORIGIN };
+    const headers: Record<string, string> = { host: this.site.host, origin: this.site.origin };
     if (this.sessionToken !== null) {
       headers.cookie = `${SESSION_COOKIE_NAME}=${this.sessionToken}`;
     }

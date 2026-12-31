@@ -16,6 +16,8 @@ export const serviceProbes = sqliteTable(
     answers: integer("answers").notNull(),
     lastCheckedAt: integer("last_checked_at"),
     lastLatencyMilliseconds: integer("last_latency_milliseconds"),
+    // When the check behind the latest answer was asked for; null for an answer from before this was kept.
+    lastAskedAt: integer("last_asked_at"),
     lastProblem: text("last_problem"),
     certificateJson: text("certificate_json"),
     createdAt: integer("created_at").notNull(),

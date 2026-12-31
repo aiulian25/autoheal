@@ -29,10 +29,10 @@ const IDLE: NetworkRun = { status: "idle", text: null, error: null, server: null
 
 export interface NetworkReviewDependencies {
   store: NetworkStore;
-  watch: Pick<NetworkWatch, "deviceDetail" | "overview" | "devices" | "internet">;
+  watch: Pick<NetworkWatch, "deviceDetail" | "overview" | "devices" | "internet" | "watching">;
   // What was asked and who answered, without saying how: the Ollama server the router is ticked under.
   ask: (system: string, user: string, format: object) => Promise<{ content: string; server: string | null }>;
-  notify: (title: string, body: string) => Promise<unknown>;
+  notify: (title: string, body: string, writtenAt: number) => Promise<unknown>;
   clock: () => number;
 }
 
@@ -114,9 +114,10 @@ export class NetworkReview {
     };
   }
 
-  /** The week written up, if a week has passed and there is a week to write about. */
+  /** The week written up, if a week has passed and there is a week to write about, from a router still watched. */
   async weekly() {
-    const { store, ask, notify, clock } = this.dependencies;
+    const { store, ask, notify, clock, watch } = this.dependencies;
+    if (!watch.watching) return;
     const at = clock();
     const watchedSince = store.watchedSince();
     if (watchedSince === null || at - watchedSince < WEEK || at - store.lastReportAt() < WEEK) return;
@@ -136,7 +137,7 @@ export class NetworkReview {
     const shown = Object.entries(figures).map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
     const report = { summary, points, figures: shown, server };
     store.addReport(at, report);
-    await notify(NETWORK_TEXT.reportTitle, [summary, ...points].join("\n"));
+    await notify(NETWORK_TEXT.reportTitle, [summary, ...points].join("\n"), at);
   }
 
   reports(): NetworkReportView[] {

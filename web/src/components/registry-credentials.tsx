@@ -30,6 +30,10 @@ const hostNames = (credential: RegistryCredentialView, hosts: HostView[]) =>
         .map((hostId) => hosts.find((host) => host.id === hostId)?.label ?? text.goneHost)
         .join(TEXT.listComma);
 
+// The repository a try is made on: the credential's own, or for a whole registry's, the one typed for it.
+const repositoryToTry = (credential: RegistryCredentialView, typed: Record<string, string>) =>
+  credential.repository ?? (typed[credential.id]?.trim() || null);
+
 const requestFrom = (form: FormData): CredentialRequest => ({
   registry: String(form.get("registry") ?? "").trim(),
   repository: String(form.get("repository") ?? "").trim() || null,
@@ -48,6 +52,8 @@ export function RegistryCredentialsCard() {
   const credentials = useQuery(registryCredentialsQuery);
   const hosts = useQuery(hostsQuery);
   const [tested, setTested] = useState<{ id: string; answer: RegistryCredentialTestView } | null>(null);
+  // For a whole registry's credential, the repository each try is made on: its saved scope stays whole.
+  const [tryOn, setTryOn] = useState<Record<string, string>>({});
   const refresh = () => queryClient.invalidateQueries({ queryKey: registryCredentialsQuery.queryKey });
   const addCredential = useMutation({
     mutationFn: (request: CredentialRequest) => api<{ id: string }>("POST", API_ROUTES.registryCredentials, request),
@@ -149,11 +155,22 @@ export function RegistryCredentialsCard() {
             <button type="submit" disabled={rotate.isPending}>
               {text.rotate}
             </button>
+            {credential.repository === null && (
+              <label>
+                {text.tryRepository}
+                <input
+                  placeholder={text.tryRepositoryPlaceholder}
+                  maxLength={REGISTRY_CREDENTIALS.repositoryLength}
+                  value={tryOn[credential.id] ?? ""}
+                  onChange={(event) => setTryOn({ ...tryOn, [credential.id]: event.target.value })}
+                />
+              </label>
+            )}
             <button
               type="button"
               className="quiet"
-              disabled={check.isPending}
-              onClick={() => check.mutate({ id: credential.id, repository: credential.repository })}
+              disabled={check.isPending || repositoryToTry(credential, tryOn) === null}
+              onClick={() => check.mutate({ id: credential.id, repository: repositoryToTry(credential, tryOn) })}
             >
               {text.test}
             </button>

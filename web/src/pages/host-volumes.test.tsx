@@ -11,7 +11,8 @@ import {
   type SessionView,
 } from "../../../src/shared/api.js";
 import type { VolumeLookAnswer, VolumeReport } from "../../../src/shared/volumes.js";
-import { SESSION_QUERY_KEY } from "../constants.js";
+import { JOB_EXPIRED } from "../../../src/shared/constants.js";
+import { JOB_REFRESH_MILLISECONDS, SESSION_QUERY_KEY } from "../constants.js";
 import { HostVolumes, VolumesChip, VolumesHeading, VolumesLeftOffer } from "./host-volumes.js";
 
 const session: SessionView = {
@@ -61,8 +62,21 @@ const job = (overrides: Partial<JobView>) =>
 let view: HostVolumesView;
 let look: VolumeLookAnswer;
 let posts: { url: string; body: Record<string, unknown> }[];
+// The accepted job as it is found when looked at again by its id: still on its way, unless a test says otherwise.
+const JOB_URL = apiPath(API_ROUTES.job, { jobId: "j1" });
+let followed: () => Response;
+const foundAs = (overrides: Partial<JobView>) => {
+  followed = () => new Response(JSON.stringify(job(overrides)), { status: 200 });
+};
+const notFoundAgain = () => {
+  followed = () => new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+};
+// Long enough for the job to have been looked at again.
+const FOLLOWED = 3 * JOB_REFRESH_MILLISECONDS;
+const NEVER_TAKEN = `${JOB_EXPIRED} ${TEXT.actions.neverTaken}`;
 
 beforeEach(() => {
+  foundAs({});
   HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
     this.open = true;
   };
@@ -73,6 +87,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url === JOB_URL) return followed();
       if (url === LOOK_URL) return answer(look);
       if (init?.method === "POST") {
         posts.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
@@ -265,7 +280,20 @@ describe("a host's volumes", () => {
     fireEvent.click(
       within(asked("Remove 2 volumes?")).getByRole("button", { name: "Remove 2 volumes and their data" }),
     );
-    await waitFor(() => expect(posts).toEqual([removal(["936121521c033724", "charon_data"], true)]));
+    // The yes to their data is for the one shown with data: the one shown empty goes only if still empty.
+    await waitFor(() =>
+      expect(posts.map(({ body }) => body.volumeRemoval)).toEqual([
+        { names: ["936121521c033724", "charon_data"], evenWithData: false, withData: ["charon_data"] },
+      ]),
+    );
+  });
+
+  it("agrees to an empty volume going as empty, never to whatever it holds by then", async () => {
+    show();
+    await ready();
+    fireEvent.click(within(row("old-backups")).getByRole("button", { name: "Remove old-backups" }));
+    fireEvent.click(within(asked("Remove volume old-backups?")).getByRole("button", { name: "Remove volume" }));
+    await waitFor(() => expect(posts).toEqual([removal(["old-backups"])]));
   });
 
   it("says what is known of several and how many were never counted, apart: not counted is not nothing", async () => {
@@ -308,6 +336,39 @@ describe("a host's volumes", () => {
     expect(within(files).queryByText("config.json")).toBeNull();
     fireEvent.click(within(files).getByRole("button", { name: "Up a folder" }));
     expect(within(files).getByText("config.json")).toBeTruthy();
+  });
+
+  describe("with nothing listed inside one", () => {
+    const lookedInto = async () => {
+      show();
+      await ready();
+      fireEvent.click(within(row("charon_data")).getByRole("button", { name: "Look inside charon_data" }));
+    };
+
+    it("says it is empty only when all of it was read", async () => {
+      look = { error: null, entries: [], partial: false };
+      await lookedInto();
+
+      expect(await screen.findByText(TEXT.hostVolumes.lookEmpty)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: TEXT.hostVolumes.lookAgain })).toBeNull();
+    });
+
+    it("says it was not read, not that it is empty, when the read was cut short, and shows what a fresh look finds", async () => {
+      look = { error: null, entries: [], partial: true };
+      await lookedInto();
+
+      expect(await screen.findByText(new RegExp(`^${TEXT.hostVolumes.lookNotRead}`))).toBeTruthy();
+      expect(screen.queryByText(TEXT.hostVolumes.lookEmpty)).toBeNull();
+
+      look = {
+        error: null,
+        partial: false,
+        entries: [{ path: "db.sqlite", folder: false, sizeBytes: 4096, modifiedAt: 1 }],
+      };
+      fireEvent.click(screen.getByRole("button", { name: TEXT.hostVolumes.lookAgain }));
+      expect(await screen.findByText("db.sqlite")).toBeTruthy();
+      expect(screen.queryByText(new RegExp(`^${TEXT.hostVolumes.lookNotRead}`))).toBeNull();
+    });
   });
 
   it("says why it could not look inside", async () => {
@@ -371,6 +432,74 @@ describe("a host's volumes", () => {
         },
       ]),
     );
+  });
+});
+
+describe("a new volume, once it was asked for", () => {
+  const askFor = async (name: string) => {
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: "New volume" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: name } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+  };
+  const madeTitle = (name: string) => TEXT.hostVolumes.create.doneTitle(name, host.label);
+
+  it("is not called made when the runner never took it, and can be asked for again by a person", async () => {
+    foundAs({ status: "expired" });
+    await askFor("nas");
+
+    expect((await screen.findByRole("alert")).textContent).toBe(NEVER_TAKEN);
+    expect(screen.queryByText(madeTitle("nas"))).toBeNull();
+    expect(screen.queryByText(TEXT.hostVolumes.create.composeLine("nas"))).toBeNull();
+    expect((screen.getByRole("button", { name: "Create" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(posts).toHaveLength(1);
+  });
+
+  it("names the volume that was sent, whatever is typed while the host makes it", async () => {
+    await askFor("nas");
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "nas-two" } });
+    view = { volumes: VOLUMES, lastJob: job({ id: "j2", status: "succeeded", outcome: "Removed 1 volume." }) };
+    foundAs({ status: "succeeded", outcome: "Made the volume nas." });
+
+    expect(await screen.findByRole("heading", { name: madeTitle("nas") }, { timeout: FOLLOWED })).toBeTruthy();
+    expect(screen.getByText(TEXT.hostVolumes.create.composeLine("nas"))).toBeTruthy();
+    expect(screen.queryByText(/nas-two/)).toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("says it does not know when the job cannot be looked at again, and offers no second Create", async () => {
+    notFoundAgain();
+    await askFor("nas");
+
+    expect(await screen.findByText(TEXT.actions.lost)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create" })).toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+});
+
+describe("a removal of volumes, told by its own job", () => {
+  const cleanedUp = async () => {
+    show();
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: /^Clean up/ }));
+    return (await screen.findByRole("alert")).textContent;
+  };
+
+  it("says why it failed, though the host's newest job is another that went well", async () => {
+    view = { volumes: VOLUMES, lastJob: job({ id: "j2", status: "succeeded", outcome: "Made the volume nas." }) };
+    foundAs({ status: "failed", outcome: "Could not remove the volume: it is in use." });
+
+    expect(await cleanedUp()).toBe("Could not remove the volume: it is in use.");
+    expect(screen.queryByText("Made the volume nas.")).toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("says one the runner never took changed nothing", async () => {
+    foundAs({ status: "expired" });
+
+    expect(await cleanedUp()).toBe(NEVER_TAKEN);
+    expect(posts).toHaveLength(1);
   });
 });
 

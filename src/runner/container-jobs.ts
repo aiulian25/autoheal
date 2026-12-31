@@ -5,7 +5,6 @@ import { operationFingerprint, publicOperationResources, OPERATION_SCOPE_CHANGED
 import type { OperationPreviewAnswer, PreviewAction } from "../shared/topology.js";
 import { isolatedContainer } from "./container-isolation.js";
 import { sharesRollbackData } from "./rollback-data.js";
-import { updateGroupOf } from "./update-group.js";
 import {
   COMPOSE_PROJECT_LABEL,
   HOST_DEPLOY_REFUSALS,
@@ -107,7 +106,10 @@ export interface ContainerJobsDependencies {
     | "removeVolume"
   > &
     Partial<Pick<DockerClient, "inspectImage">>;
-  updater: Pick<ContainerUpdater, "update" | "rollBack" | "edit" | "editRefusal" | "recreate" | "dependentsOf">;
+  updater: Pick<
+    ContainerUpdater,
+    "update" | "rollBack" | "edit" | "editRefusal" | "recreate" | "dependentsOf" | "retainedGroupOf"
+  >;
   // A container given to Ollama: its update is undone at once when the new version starts badly.
   undoesFailedUpdate: (name: string) => boolean;
   // The settings an edit applies, fetched from the control plane when it runs: they are kept nowhere.
@@ -551,6 +553,9 @@ export class ContainerJobs {
         if (job.expectedResourcesFingerprint && operationFingerprint(resources) !== job.expectedResourcesFingerprint)
           return asJobResult({ succeeded: false, outcome: OPERATION_SCOPE_CHANGED });
         if (this.maintenanceBlocks(job, [name, canonical, ...group])) return this.maintenanceRefusal();
+        // Asked again now that nothing else may change its successor: that may have been started while this waited.
+        const besideSuccessor = isParkedContainer(name) ? await this.keptAsideRefusal(name, action) : null;
+        if (besideSuccessor !== null) return asJobResult({ succeeded: false, outcome: besideSuccessor });
         if (recovery !== null && (action !== JOB_ACTION.rollBack || name !== recovery.owner)) {
           return asJobResult({ succeeded: false, outcome: JOB_OUTCOMES.rollbackPending(recovery.owner) });
         }
@@ -711,10 +716,8 @@ export class ContainerJobs {
     }
 
     for (const { details } of [...identities]) {
-      const retained = updateGroupOf(details);
+      const retained = details === null ? null : await updater.retainedGroupOf(details);
       if (retained === null) continue;
-      const original = await docker.inspect(retained.provider.id);
-      if (original === null) continue; // A committed group's old provider no longer exists.
       pending = retained.provider.name;
       for (const member of [retained.provider, ...retained.dependents]) {
         group.add(member.name);
@@ -1052,7 +1055,8 @@ export class ContainerJobs {
         );
         continue;
       }
-      if (volume.sizeBytes !== 0 && !removal.evenWithData) {
+      const dataAgreedTo = removal.evenWithData || removal.withData?.includes(name) === true;
+      if (volume.sizeBytes !== 0 && !dataAgreedTo) {
         stayed.push(VOLUME_OUTCOMES.notEmpty(name));
         continue;
       }

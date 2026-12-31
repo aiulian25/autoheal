@@ -179,6 +179,10 @@ export const CONTAINERS_TEXT = {
       failed: "failed",
     },
     readLogs: "Read the logs again",
+    logsEmpty: "It has written nothing to its logs.",
+    logsFailed: "The logs could not be read.",
+    logsExpired:
+      "The host's runner did not take this read in time, so there is nothing to show. Check that the host is online, then read the logs again.",
   },
   // A container's story at the bottom of its opened row, newest first.
   containerTimeline: {
@@ -336,6 +340,8 @@ export const CONTAINERS_TEXT = {
       } satisfies Record<BulkAction, (count: number) => string>,
       going: (action: string, done: number, total: number) => `${action}: ${done} of ${total} done…`,
       finished: (action: string, succeeded: number, total: number) => `${action}: ${succeeded} of ${total} done.`,
+      unknown: (count: number) =>
+        ` The dashboard no longer lists ${count === 1 ? "one of its jobs" : `${count} of its jobs`}.`,
       updating: (count: number) => `Updating ${count} one at a time: each row shows how its update goes.`,
     },
   },
@@ -358,8 +364,8 @@ export const CONTAINERS_TEXT = {
       ssh: (user: string) => `${user} · over SSH`,
     },
     note: {
-      helper: (label: string) =>
-        `A root shell on ${label} itself. It closes when you sign out or after ${TERMINAL_IDLE_MILLISECONDS / MILLISECONDS_PER_MINUTE} minutes idle; the audit log keeps who opened it, never what was typed.`,
+      helper: (label: string, user: string | null) =>
+        `A shell on ${label} itself, as ${user ?? "the login its runner is set to use"}. It closes when you sign out or after ${TERMINAL_IDLE_MILLISECONDS / MILLISECONDS_PER_MINUTE} minutes idle; the audit log keeps who opened it, never what was typed.`,
       ssh: (label: string, user: string | null) =>
         `A shell on ${label} over Autoheal's SSH connection, as ${user ?? "its SSH user"}. It closes when you sign out or after ${TERMINAL_IDLE_MILLISECONDS / MILLISECONDS_PER_MINUTE} minutes idle; the audit log keeps who opened it, never what was typed.`,
     },
@@ -572,6 +578,10 @@ export const CONTAINERS_TEXT = {
     },
     by: (who: string) => `for ${who}`,
     waiting: "On its way to the host's runner…",
+    // After the reason a job gave, or instead of one.
+    neverTaken: "Nothing was changed. Ask again once the host reports.",
+    failedUnsaid: "It failed, and the host's runner did not say why.",
+    lost: "Autoheal could not look at this action again, so what it came to is not known. It may have been done: look at the list before asking again.",
     checkImages: "Check images",
     checkPackages: "Check packages",
     hostCheck: {

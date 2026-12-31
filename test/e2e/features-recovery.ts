@@ -10,6 +10,8 @@ import {
 
 const HOST = "e2e-host";
 const WAIT = 150_000;
+// How long the trend seeding waits before it tries again.
+const SEED_AGAIN = 10_000;
 const node = (context: FeatureUIContext, container: string, program: string, ...args: string[]) =>
   context.docker("exec", container, "/nodejs/bin/node", "-e", program, ...args);
 const safely = (context: FeatureUIContext, ...args: string[]) => {
@@ -106,7 +108,8 @@ export async function verifyApplicationBackups(context: FeatureUIContext) {
     ).toBe("flushed");
     expect(docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", name)).toBe("unless-stopped");
     await plan.getByRole("button", { name: "Run isolated restore drill", exact: true }).click();
-    await expect(plan.getByText("Isolated integrity drill passed", { exact: true })).toBeVisible({ timeout: WAIT });
+    await expect(plans.getByText("drill · succeeded", { exact: true })).toBeVisible({ timeout: WAIT });
+    await expect(plans.getByText(/integrity verified\. Live mounts were unchanged\.$/)).toBeVisible();
     expect(
       node(context, name, "process.stdout.write(require('node:fs').readFileSync('/data/content.txt','utf8'))"),
     ).toBe(original);
@@ -256,6 +259,10 @@ export async function verifyCanary(context: FeatureUIContext) {
 }
 
 /** Seed bounded synthetic history in the isolated DB, then exercise real chart/detector/feedback code. */
+// A host's page keeps its history of readings folded, and the learned trends are in it.
+const openStatsHistory = (page: FeatureUIContext["page"]) =>
+  page.locator("summary").filter({ hasText: "Stats history" }).click();
+
 export async function verifyTrends(context: FeatureUIContext) {
   const { page, docker } = context;
   // Keep these synthetic completed buckets stable during the initial chart and feedback assertions.
@@ -266,7 +273,7 @@ export async function verifyTrends(context: FeatureUIContext) {
   await expect
     .poll(() => node(context, CONTROL_PLANE_CONTAINER, seriesProgram, HOST), { timeout: WAIT })
     .not.toBe("null");
-  const seeded = JSON.parse(
+  const seed = () =>
     node(
       context,
       CONTROL_PLANE_CONTAINER,
@@ -285,15 +292,23 @@ export async function verifyTrends(context: FeatureUIContext) {
       const handle=new DatabaseHandle('/data/autoheal.sqlite'),audit=new AuditLog(handle,()=>{}),tasks=new TasksService(handle,audit,{containers:()=>[]});
       const rollups=new MetricRollups({databaseHandle:handle,auditLog:audit,maintenance:()=>[]});
       const detection=new AnomalyDetector({rollups,owner:()=>tasks.owner()}).detect();
-      for(const finding of detection.problems.filter(finding=>finding.hostId===row.host_id))tasks.openOrJoin(finding);
-      handle.close();process.stdout.write(JSON.stringify({id:row.id,first,hostId:row.host_id}));
+      const found=detection.problems.filter(finding=>finding.hostId===row.host_id);
+      for(const finding of found)tasks.openOrJoin(finding);
+      handle.close();process.stdout.write(JSON.stringify({id:row.id,first,hostId:row.host_id,found:found.length}));
     })().catch(error=>{console.error(error);process.exitCode=1});
   `,
       HOST,
-    ),
-  ) as { id: string; first: number; hostId: string };
+    );
+  // The detector passes over a series whose last reading on record is over two minutes old, and readings reach the
+  // record in batches: seeded again, the same buckets each time, until it finds the rise.
+  let seeded = { id: "", first: 0, hostId: "", found: 0 };
+  await expect(async () => {
+    seeded = JSON.parse(seed()) as typeof seeded;
+    expect(seeded.found).toBeGreaterThan(0);
+  }).toPass({ timeout: WAIT, intervals: [SEED_AGAIN] });
   await context.openHost(HOST);
   await page.reload();
+  await openStatsHistory(page);
   const trends = page.getByRole("region", { name: "Learned resource trends" });
   await expect(trends.getByText(/Status: ready/)).toBeVisible({ timeout: WAIT });
   await trends.getByText("Retained five-minute history", { exact: true }).click();
@@ -303,7 +318,10 @@ export async function verifyTrends(context: FeatureUIContext) {
   const card = page
     .getByRole("article")
     .filter({ has: page.getByRole("heading", { name: `${HOST}: unusually high CPU use`, exact: true }) });
-  await expect(card.getByText(/1440 samples/)).toBeVisible({ timeout: WAIT });
+  // Sixty samples a bucket, three recent ones; a seeding that had to wait past a five-minute mark adds a bucket.
+  await expect(card.getByText(/2[45] baseline buckets \((1440|1500) samples\), 180 recent samples/)).toBeVisible({
+    timeout: WAIT,
+  });
   await card.getByRole("button", { name: "Expected", exact: true }).click();
   await expect(card.getByRole("status").filter({ hasText: "Last review: expected" })).toBeVisible();
   docker("restart", CONTROL_PLANE_CONTAINER);
@@ -332,6 +350,7 @@ export async function verifyTrends(context: FeatureUIContext) {
   expect(persisted).toMatchObject({ point: { cpu: 8, cpu_samples: 60 }, feedback: { feedback: "expected" } });
   await context.openHost(HOST);
   await page.reload();
+  await openStatsHistory(page);
   const restored = page.getByRole("region", { name: "Learned resource trends" });
   await restored.getByText("Retained five-minute history", { exact: true }).click();
   await expect(restored.locator("polyline.chart-line").first()).toBeVisible({ timeout: WAIT });

@@ -297,6 +297,8 @@ export const BACKUP_TEXT = {
   feedFailed: (reason: string) => `Loading the dump failed, so the database was put back as it was: ${reason}`,
   feedMissing: (names: string) => `After loading the dump these databases were missing, so it was put back: ${names}`,
   notReady: (name: string) => `${name} did not come up in time.`,
+  recordUnclear: (volumes: string) =>
+    `A backup or restore left a record that cannot be read, or two that disagree. They are kept as they are, and what they name stays blocked: ${volumes}`,
   blocked: (names: string) =>
     `A restore of ${names} was interrupted, so they stay stopped rather than start on half-written data. Restore any backup to go on.`,
   backedUp: (size: string) => `Backup saved and checked: ${size}.`,
@@ -317,6 +319,8 @@ export const BACKUP_TEXT = {
   restoreFailedStopped: (reason: string, names: string) =>
     `The restore did not finish: ${reason}. ${names} stay stopped rather than start on half-written data. Try it again, or restore the backup taken just before it.`,
   restoreRefused: (reason: string) => `Nothing was changed: ${reason}`,
+  settingsUnread: "its files as they are now could not be read.",
+  settingsFileGone: (paths: string) => `${paths} is not among its files any more.`,
   settingsNotRestored: (reason: string) => `The data is back, but its Compose files were left as they are: ${reason}`,
   keptStoppedForSettings: (names: string) =>
     `${names} stay stopped rather than start under settings this data does not belong with. Put the files right and restore again, or start them by hand if the version they run suits this data.`,

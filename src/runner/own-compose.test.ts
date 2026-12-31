@@ -13,7 +13,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { COMPOSE_PROJECT_LABEL, COMPOSE_WORKING_DIR_LABEL, OWN_COMPOSE_TEXT } from "../shared/constants.js";
+import {
+  COMPOSE_PROJECT_LABEL,
+  COMPOSE_SERVICE_LABEL,
+  COMPOSE_WORKING_DIR_LABEL,
+  INSTALL_OUTCOMES,
+  OWN_COMPOSE_TEXT,
+} from "../shared/constants.js";
 import { COMPOSE_FILE, ENV_FILE } from "../shared/install.js";
 import type { OwnIssue, OwnRetry, OwnRun } from "../shared/own-compose.js";
 import type { ContainerSummary } from "./docker-client.js";
@@ -33,16 +39,25 @@ describe("a second try at an install of a person's own files", () => {
   let protectedContainers: Set<string>;
   let held: Set<string>;
   let now = 0;
+  // The files as Compose reads them, and what its `up` leaves of each service: a container in that state, or none.
+  let resolved: { services: Record<string, { image: string; deploy?: { replicas: number } }> };
+  let upMakes: (service: string) => "running" | "exited" | null;
 
   // The files and their checks really run; Compose itself and Docker do not.
   const hostScript = async (script: string) => {
     if (script.includes("config --no-path-resolution")) {
       const mark = /echo "(AUTOHEAL-[0-9a-f-]+)"/.exec(script)![1]!;
-      const config = Buffer.from(JSON.stringify({ services: { wiki: { image: "wiki:2" } } })).toString("base64");
+      const config = Buffer.from(JSON.stringify(resolved)).toString("base64");
       return { exitCode: 0, output: `${mark}\n${config}\n${mark}\n\n${mark}\n0\n` };
     }
     if (/\bup -d\b/.test(script)) {
       ups += 1;
+      for (const [service, { deploy }] of Object.entries(resolved.services)) {
+        const made = containers.some((container) => container.Labels?.[COMPOSE_SERVICE_LABEL] === service);
+        const state = upMakes(service);
+        if (!made && deploy?.replicas !== 0 && state !== null)
+          containers.push({ ...member(`wiki-${service}-1`, "wiki", folder, service), State: state });
+      }
       return { exitCode: 0, output: "" };
     }
     if (script.includes("writable=") || script.includes("taken=")) {
@@ -52,13 +67,22 @@ describe("a second try at an install of a person's own files", () => {
     const ran = spawnSync("sh", ["-c", script], { encoding: "utf8" });
     return { exitCode: ran.status ?? 1, output: `${ran.stdout}${ran.stderr}` };
   };
-  const member = (name: string, project: string, workingDirectory: string): ContainerSummary => ({
+  const member = (
+    name: string,
+    project: string,
+    workingDirectory: string,
+    service: string = project,
+  ): ContainerSummary => ({
     Id: name,
     Names: [`/${name}`],
     State: "running",
     Status: "Up",
     Image: "wiki:2",
-    Labels: { [COMPOSE_PROJECT_LABEL]: project, [COMPOSE_WORKING_DIR_LABEL]: workingDirectory },
+    Labels: {
+      [COMPOSE_PROJECT_LABEL]: project,
+      [COMPOSE_WORKING_DIR_LABEL]: workingDirectory,
+      [COMPOSE_SERVICE_LABEL]: service,
+    },
   });
   const own = () =>
     new OwnCompose({
@@ -106,6 +130,8 @@ describe("a second try at an install of a person's own files", () => {
     ups = 0;
     protectedContainers = new Set();
     held = new Set();
+    resolved = { services: { wiki: { image: "wiki:2" } } };
+    upMakes = () => "running";
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -146,6 +172,39 @@ describe("a second try at an install of a person's own files", () => {
     });
   });
 
+  describe("what its Compose start shows", () => {
+    it("is not running while no container of its service has appeared", async () => {
+      upMakes = () => null;
+      const result = await own().install(run(null), report);
+      expect(result).toMatchObject({ succeeded: false, outcome: INSTALL_OUTCOMES.servicesMissing("wiki", ["wiki"]) });
+    });
+
+    it("names the services missing when only some appeared", async () => {
+      resolved = { services: { wiki: { image: "wiki:2" }, db: { image: "postgres:17" } } };
+      upMakes = (service) => (service === "wiki" ? "running" : null);
+      const result = await own().install(run(null), report);
+      expect(result).toMatchObject({ succeeded: false, outcome: INSTALL_OUTCOMES.servicesMissing("wiki", ["db"]) });
+    });
+
+    it("is running once every service it starts is there, one scaled to none left out", async () => {
+      resolved = { services: { wiki: { image: "wiki:2" }, spare: { image: "wiki:2", deploy: { replicas: 0 } } } };
+      const result = await own().install(run(null), report);
+      expect(result).toMatchObject({ succeeded: true, outcome: INSTALL_OUTCOMES.running("wiki") });
+    });
+
+    it("takes a setup step that ran and ended well for one that is there", async () => {
+      resolved = { services: { wiki: { image: "wiki:2" }, setup: { image: "wiki:2" } } };
+      upMakes = (service) => (service === "setup" ? "exited" : "running");
+      expect(await own().install(run(null), report)).toMatchObject({ succeeded: true });
+    });
+
+    it("is not running when its files start nothing", async () => {
+      resolved = { services: { wiki: { image: "wiki:2", deploy: { replicas: 0 } } } };
+      const result = await own().install(run(null), report);
+      expect(result).toMatchObject({ succeeded: false, outcome: INSTALL_OUTCOMES.startsNothing("wiki") });
+    });
+  });
+
   it("goes ahead over what that install left, replacing its files", async () => {
     leftBehind();
     containers = [member("wiki-1", "wiki", folder)];
@@ -153,6 +212,41 @@ describe("a second try at an install of a person's own files", () => {
     expect(result.succeeded, result.outcome).toBe(true);
     expect(readFileSync(join(folder, COMPOSE_FILE), "utf8")).toContain("# edited");
     expect(ups).toBe(1);
+  });
+
+  it("leaves no settings file behind when the second try asks for none, so what starts is what was reviewed", async () => {
+    leftBehind();
+
+    const result = await own().install(run(RETRY, { env: "" }), report);
+
+    expect(result.succeeded).toBe(true);
+    expect(existsSync(join(folder, ENV_FILE))).toBe(false);
+    expect(readFileSync(join(folder, COMPOSE_FILE), "utf8")).toBe(`${COMPOSE}# edited\n`);
+    expect(ups).toBe(1);
+    // And a third try, told the last one wrote no settings, finds the folder as that one left it.
+    const again = await own().install(
+      run({ composeSha256: sha256(`${COMPOSE}# edited\n`), envSha256: sha256("") }),
+      report,
+    );
+    expect(again.succeeded).toBe(true);
+  });
+
+  it("still keeps out when the settings file there is not the one the first try wrote, asking for none or not", async () => {
+    leftBehind();
+    writeFileSync(join(folder, ENV_FILE), "SOMEONE=else\n");
+
+    const result = await own().install(run(RETRY, { env: "" }), report);
+
+    expect(result.succeeded).toBe(false);
+    expect(readFileSync(join(folder, ENV_FILE), "utf8")).toBe("SOMEONE=else\n");
+    expect(ups).toBe(0);
+  });
+
+  it("makes no settings file, and removes none, on a first try that asks for none", async () => {
+    const result = await own().install(run(null, { env: "" }), report);
+
+    expect(result.succeeded).toBe(true);
+    expect(readdirSync(folder)).toEqual([COMPOSE_FILE]);
   });
 
   it("goes ahead when that install stopped before writing anything", async () => {

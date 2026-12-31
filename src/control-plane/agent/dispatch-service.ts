@@ -22,6 +22,7 @@ import {
   TASK_ACTIVITY,
   TASK_LABEL,
   TASK_RESOURCE,
+  TASK_STATUS,
   TRACE,
 } from "../../shared/constants.js";
 import { imageTag } from "../../shared/image-reference.js";
@@ -240,12 +241,17 @@ export class DispatchService {
     );
   }
 
-  // Its task, opened now if its detector has not yet, goes to the agent, whose worker asks the host's runner for it.
+  /**
+   * Its task, opened now if its detector has not yet, goes to the agent, whose worker asks the host's runner for it.
+   * One a person closed while this version waited, which detection leaves closed, is opened again: handing it over is
+   * that person's word too, and newer. Never only counted while it stays closed, where nothing would pick it up.
+   */
   private handOverTag(actor: Actor, { container, tag }: TagHandOver) {
     const { tasks, auditLog } = this.dependencies;
     const key = newerVersionTaskKey(container.hostId, container.name, tag);
     const task = tasks.openFor(key) ?? tasks.openOrJoin(newerVersionFinding(container, tasks.owner())).task;
-    tasks.setByAutoheal(task.id, { assignee: TO_AUTOHEAL });
+    const reopened = isOpen(task) ? {} : { status: TASK_STATUS.todo };
+    tasks.setByAutoheal(task.id, { assignee: TO_AUTOHEAL, ...reopened });
     tasks.addActivity(task.id, TASK_ACTIVITY.dispatched, { kind: "user", actor }, { tag });
     tasks.comment(
       AUTOHEAL,

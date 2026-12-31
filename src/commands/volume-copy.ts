@@ -74,6 +74,9 @@ interface ScanOptions {
   // A person reviewed this mount: its sockets and named pipes are passed over, each told to `onLeftOut`.
   leaveRuntimeObjects?: boolean;
   onLeftOut?: () => void;
+  // Each entry as it is counted: for a caller that keeps a limit over several mounts together. What it throws stops
+  // the scan there.
+  onEntry?: () => void;
   // The bounds it keeps to: the copy's own unless a test gives smaller ones.
   limits?: ScanLimits;
 }
@@ -99,7 +102,13 @@ const WITHOUT_RUNTIME_OBJECTS = ["--no-specials", "--info=nonreg0"];
 export async function scanMount(
   path: string,
   budget: number,
-  { inUse = false, leaveRuntimeObjects = false, onLeftOut = () => undefined, limits = CHECKPOINT }: ScanOptions = {},
+  {
+    inUse = false,
+    leaveRuntimeObjects = false,
+    onLeftOut = () => undefined,
+    onEntry = () => undefined,
+    limits = CHECKPOINT,
+  }: ScanOptions = {},
 ): Promise<number> {
   const links = new Map<string, { expected: bigint; seen: bigint }>();
   let bytes = 0;
@@ -114,6 +123,7 @@ export async function scanMount(
   // while another is read, however deep the tree.
   const look = async (entry: string): Promise<void> => {
     if (++entries > limits.entryLimit) throw new Error(VOLUME_COPY_MESSAGES.entryLimit);
+    onEntry();
     const stats = await read(lstat(entry, { bigint: true }));
     if (stats === null) return;
     if (stats.isDirectory()) {

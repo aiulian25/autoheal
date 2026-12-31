@@ -145,8 +145,8 @@ describe("TOTP for every account", () => {
     await client.signIn("admin", firstPassword);
     await client.post(API_ROUTES.changePassword, { currentPassword: firstPassword, newPassword: NEW_ADMIN_PASSWORD });
     const { otpauthUri } = (await client.post(API_ROUTES.totpSetup)).json<{ otpauthUri: string }>();
-    expect(decodeURIComponent(new URL(otpauthUri).pathname)).toBe("/Autoheal:admin@localhost");
-    expect(new URL(otpauthUri).searchParams.get("image")).toBe("https://localhost/brand/autoheal-512.png");
+    expect(decodeURIComponent(new URL(otpauthUri).pathname)).toBe(`/Autoheal:admin@${PUBLIC_HOST}`);
+    expect(new URL(otpauthUri).searchParams.get("image")).toBe(`${PUBLIC_ORIGIN}/brand/autoheal-512.png`);
   });
 
   it("takes a code typed with a space, and says when a clock is behind instead of just refusing", async () => {

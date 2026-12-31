@@ -18,13 +18,17 @@ export class ContainerAccessService {
     private readonly owner: Pick<OwnerCheck, "require">,
   ) {}
 
-  /** Whom a shell on the host runs as, once the owner may open one there: the SSH user over SSH, root through a helper. */
-  requireHostShell(hostId: string, userId: string): { user: string } {
+  /**
+   * Whom a shell on the host runs as, once the owner may open one there: the SSH user over SSH, and through a runner's
+   * helper the login its runner says. Null where that runner does not say, as one from before it.
+   */
+  requireHostShell(hostId: string, userId: string): { user: string | null } {
     this.owner.require(userId);
     const host = this.databaseHandle.database.select().from(hosts).where(eq(hosts.id, hostId)).get();
     if (host === undefined || host.status === HOST_STATUS_REVOKED) throw new DomainError(API_ERRORS.hostNotFound);
     if (host.hostTerminal !== true) throw new DomainError(API_ERRORS.hostTerminalOff);
-    return { user: host.kind === HOST_KIND.ssh ? (host.sshUser ?? HOST_TERMINAL_ROOT) : HOST_TERMINAL_ROOT };
+    if (host.kind === HOST_KIND.ssh) return { user: host.sshUser ?? HOST_TERMINAL_ROOT };
+    return { user: host.hostTerminalUser };
   }
 
   /** The owner adding an app to a host whose runner can, and whose .env lets it. */

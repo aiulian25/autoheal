@@ -5,6 +5,7 @@ import { API_ROUTES, apiPath, type ContainerView, type JobView } from "../../../
 import {
   DOCKER_OWN_NETWORKS,
   JOB_ACTION,
+  JOB_STATUS,
   MILLISECONDS_PER_SECOND,
   PORT_PROTOCOL,
   sizeText,
@@ -14,7 +15,7 @@ import { api } from "../api-client.js";
 import { CONTAINER_DETAILS_REFRESH_MILLISECONDS, SECRET_NAME_PATTERN, TEXT } from "../constants.js";
 import { ErrorNotice, Loading, PlainText, TimeAgo } from "./common.js";
 import { BAND_TONE, ConfirmBand, FACT_TONE } from "./confirm-band.js";
-import { jobsQuery } from "./container-actions.js";
+import { isWaiting, jobsQuery } from "./container-actions.js";
 import { ContainerFiles } from "./container-files.js";
 import { ContainerTimeline } from "./container-timeline.js";
 import { TakeAway } from "./take-away.js";
@@ -123,17 +124,30 @@ function Overview({ container, details }: { container: ContainerView; details: C
   );
 }
 
-// Asked for when the tab opens, the same read as the button on its row, and shown here.
+// A read of the logs that is over: what it brought, that it brought nothing, or why it brought none. The button above
+// asks again.
+function LogsRead({ job }: { job: JobView }) {
+  const written = job.output ?? "";
+  const succeeded = job.status === JOB_STATUS.succeeded;
+  const reason = job.status === JOB_STATUS.expired ? text.logsExpired : (job.outcome ?? text.logsFailed);
+  return (
+    <>
+      {!succeeded && (
+        <p className="notice error" role="alert">
+          {reason}
+        </p>
+      )}
+      {written !== "" && <PlainText text={written} />}
+      {succeeded && written === "" && <p className="small muted">{text.logsEmpty}</p>}
+    </>
+  );
+}
+
+// Asked for when the tab opens, the same read as the button on its row, and shown here. The read that was asked is
+// followed by its own id until it is over, however it ends: one that failed or was never taken has no output to wait
+// for.
 function Logs({ container }: { container: ContainerView }) {
   const queryClient = useQueryClient();
-  const logsJobs = jobsQuery(container.hostId, container.name);
-  const jobs = useQuery({
-    ...logsJobs,
-    refetchInterval: (query) =>
-      query.state.data?.find((job) => job.action === JOB_ACTION.logs)?.output == null
-        ? CONTAINER_DETAILS_REFRESH_MILLISECONDS
-        : false,
-  });
   const read = useMutation({
     mutationFn: () =>
       api<JobView>(
@@ -141,10 +155,20 @@ function Logs({ container }: { container: ContainerView }) {
         apiPath(API_ROUTES.containerActions, { hostId: container.hostId, containerName: container.name }),
         { action: JOB_ACTION.logs },
       ),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: logsJobs.queryKey }),
+    onSuccess: () =>
+      void queryClient.invalidateQueries({ queryKey: jobsQuery(container.hostId, container.name).queryKey }),
   });
   useEffect(() => read.mutate(), []);
-  const latest = jobs.data?.find((job) => job.action === JOB_ACTION.logs);
+  const askedId = read.data?.id;
+  const job = useQuery({
+    queryKey: ["job", askedId],
+    queryFn: () => api<JobView>("GET", apiPath(API_ROUTES.job, { jobId: askedId! })),
+    enabled: askedId !== undefined,
+    refetchInterval: (query) =>
+      query.state.data !== undefined && !isWaiting(query.state.data) ? false : CONTAINER_DETAILS_REFRESH_MILLISECONDS,
+  });
+  const failedToAsk = read.isError || job.isError;
+  const over = !read.isPending && job.data !== undefined && !isWaiting(job.data);
   return (
     <div className="stack">
       <p>
@@ -152,8 +176,9 @@ function Logs({ container }: { container: ContainerView }) {
           {text.readLogs}
         </button>
       </p>
-      {latest?.output != null ? <PlainText text={latest.output} /> : <Loading />}
-      <ErrorNotice error={read.error ?? jobs.error} />
+      {!over && !failedToAsk && <Loading />}
+      {over && <LogsRead job={job.data} />}
+      <ErrorNotice error={read.error ?? job.error} />
     </div>
   );
 }

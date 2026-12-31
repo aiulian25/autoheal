@@ -205,6 +205,8 @@ describe("the resource advisor", () => {
 
   describe("with a container its CPU limit holds back", () => {
     const HELD_BACK = "burn on Alder is held back by its CPU limit";
+    // How often the detectors look, as they do in a running dashboard.
+    const HALF_A_MINUTE = MILLISECONDS_PER_MINUTE / 2;
     const cpuLimitKey = () => `cpu-limit:${hostId}:burn`;
     const runner = (url: string, payload: object) =>
       controlPlane.runnerApp.inject({ method: "POST", url, headers: { authorization: `Bearer ${token}` }, payload });
@@ -263,6 +265,32 @@ describe("the resource advisor", () => {
       await controlPlane.services.detectorService.run();
       expect(openKeys()).toContain(cpuLimitKey());
       await readFor(16, [{ ...burn, cpuLimitCores: 1, throttledPercent: 2 }]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).not.toContain(cpuLimitKey());
+    });
+
+    it("keeps the task through a gap in readings, looked at every half minute for longer than the window", async () => {
+      await readFor(16, [burn]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+      for (let passed = 0; passed <= 16 * MILLISECONDS_PER_MINUTE; passed += HALF_A_MINUTE) {
+        controlPlane.clock.now += HALF_A_MINUTE;
+        await controlPlane.services.detectorService.run();
+        expect(openKeys()).toContain(cpuLimitKey());
+      }
+    });
+
+    it("closes after such a gap only once fresh readings reach back far enough to say it is no longer held back", async () => {
+      await readFor(16, [burn]);
+      await controlPlane.services.detectorService.run();
+      controlPlane.clock.now += 20 * MILLISECONDS_PER_MINUTE;
+      const easy = { ...burn, cpuLimitCores: 1, throttledPercent: 2 };
+
+      await readFor(1, [easy]);
+      await controlPlane.services.detectorService.run();
+      expect(openKeys()).toContain(cpuLimitKey());
+
+      await readFor(12, [easy]);
       await controlPlane.services.detectorService.run();
       expect(openKeys()).not.toContain(cpuLimitKey());
     });

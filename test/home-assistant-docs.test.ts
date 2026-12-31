@@ -108,4 +108,31 @@ describe("the assistant's blueprint and its contract page", () => {
   it("says its word after an answer only after a yes: Autoheal answers a no itself", () => {
     expect(trimmed).toContain(`value_template: "{{ thanks != '' and said == 'yes' }}"`);
   });
+
+  it("writes heard for a message said aloud only once it was said; one the satellite fails to say goes to the phone", () => {
+    // Said, then heard, then the end of the run: one part, which a failure ends alone.
+    const start = lines.indexOf("      - sequence:");
+    const end = lines.indexOf("        continue_on_error: true", start);
+    expect(start).toBeGreaterThan(0);
+    const part = lines.slice(start, end + 1);
+    const at = (line: string) => part.indexOf(line);
+    expect(at("          - action: assist_satellite.announce")).toBe(1);
+    expect(at("          - *heard")).toBeGreaterThan(at('              message: "{{ trigger.json.say }}"'));
+    expect(at("          - stop: Said aloud")).toBeGreaterThan(at("          - *heard"));
+    // The announcement does not carry on past its own failure to the heard after it.
+    expect(part.slice(0, at("          - *heard")).map((line) => line.trim())).not.toContain("continue_on_error: true");
+    // Nothing heard beside it once said aloud, and next comes the phone, as for a message not said aloud now.
+    const aloud = lines.indexOf(`        value_template: "{{ satellite != '' and is_state(satellite, 'idle') }}"`);
+    expect(lines.slice(aloud, start)).not.toContain("      - *heard");
+    const after = lines.slice(end + 1).filter((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+    expect(after.slice(0, 3).map((line) => line.trim())).toEqual([
+      "- if:",
+      "- condition: template",
+      `value_template: "{{ phone != '' }}"`,
+    ]);
+  });
+
+  it("tells a house how to take a newer blueprint", () => {
+    expect(page).toContain("**Re-import blueprint**");
+  });
 });

@@ -57,6 +57,7 @@ const previewWith = (problem: string | null): RebootPlanPreview => ({
   ],
   checks: [],
   problem,
+  groups: { "group-1": "revision-1" },
 });
 
 let plans: RebootPlanView[];
@@ -193,6 +194,8 @@ describe("planning reboots from the fleet page", () => {
     fireEvent.click(button(text.approve));
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]).toMatchObject({ url: REBOOT_PLAN_ROUTES.plans, body: { hostIds: ["h2", "h1"] } });
+    // With the availability groups as the review saw them, for the approval to be held to.
+    expect(sent[1]!.body).toMatchObject({ groups: { "group-1": "revision-1" } });
   });
 
   it("will not approve what would not start, and says why", async () => {

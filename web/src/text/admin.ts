@@ -19,7 +19,11 @@ export const ADMIN_TEXT = {
     check: "Check",
     offbox: "Off-box copy",
     download: "Download",
+    // A manifest whose backup file is gone: listed to be looked into, nothing to download or restore.
+    fileMissing: "File missing: not a copy to restore",
     restore: "Restore…",
+    // The review's time ran out: the dashboard takes no confirmation of it now.
+    reviewExpired: "This review has expired. Ask for a new one, from the file or the list.",
     uploadLabel: "Restore from a backup file (.sqlite.age)",
     uploadButton: "Check this file",
     previewTitle: "Before you restore",
@@ -85,6 +89,13 @@ export const ADMIN_TEXT = {
       enable: "Enable plan",
       notDrilled: "Not yet restore-drilled",
       retained: "Retained for recovery",
+      release: "Release",
+      releaseAsk: (hasData: boolean) =>
+        hasData
+          ? "Stop retaining this backup for recovery? It becomes a backup like the others, and goes when its plan's count of backups to keep is passed. Check the application's live data first: this copy may be newer than what the dashboard knows of it."
+          : "Stop retaining this backup for recovery? It never received its data, so nothing is lost: the room it reserves is given back.",
+      releaseConfirm: "Release it",
+      byHandOnly: "No record of what it was copied from: recover it by hand",
       drill: "Run isolated restore drill",
       reviewRestore: "Review live restore",
       restoreReview: "Application restore review",
@@ -131,6 +142,10 @@ export const ADMIN_TEXT = {
       [APPLICATION_BACKUP_FAILURE.expired]: `Not run: the host's runner did not collect it within ${APPLICATION_BACKUPS.taskMilliseconds / MILLISECONDS_PER_MINUTE} minutes. Check that the host is online, then ask again.`,
       [APPLICATION_BACKUP_FAILURE.notPrepared]:
         "Not run: the dashboard could not save its encryption key. Check that the dashboard's data and off-box backup folders are writable and not full, then ask again.",
+      [APPLICATION_BACKUP_FAILURE.reviewUnanswered]:
+        "Not finished: no answer to this restore review reached the dashboard. A review only reads, so nothing was changed. Review the restore again.",
+      [APPLICATION_BACKUP_FAILURE.interrupted]:
+        "Not run: the dashboard stopped while it was preparing this run, before any runner could collect it. Nothing was changed on the host. Ask again if it is still needed.",
       [APPLICATION_BACKUP_FAILURE.databaseRestored]:
         "Ended by a dashboard restore: the restored data is from before this run finished, so its outcome is not known here. Check the application's live data and retained backups before asking again.",
     } satisfies Record<ApplicationBackupFailure, string>,

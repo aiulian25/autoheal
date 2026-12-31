@@ -1,6 +1,6 @@
 import { runCheck } from "../control-plane/probes/probe-checks.js";
 import { PROBE_LIMITS } from "../shared/probes.js";
-import type { ProbeReport, RemoteProbe } from "../shared/protocol.js";
+import { probeReportSchema, type ProbeReport, type RemoteProbe } from "../shared/protocol.js";
 
 /**
  * The service checks this host is given to make from where it is: the same checking code the control plane runs, so
@@ -35,14 +35,17 @@ export class ServiceProbes {
       problem: error instanceof Error ? error.message.slice(0, PROBE_LIMITS.problemCharacters) : null,
       certificate: undefined,
     }));
-    return {
+    const answer = {
       id: probe.id,
       generation: probe.generation,
       ...(probe.attempt === undefined ? {} : { attempt: probe.attempt }),
       ok: result.ok,
       latencyMilliseconds: result.latencyMilliseconds,
       problem: result.problem === null ? null : result.problem.slice(0, PROBE_LIMITS.problemCharacters),
-      ...(result.certificate === undefined ? {} : { certificate: result.certificate }),
     };
+    if (result.certificate === undefined) return answer;
+    // What it saw of the certificate goes only if it fits what a report may hold: the answer itself still does.
+    const withCertificate = { ...answer, certificate: result.certificate };
+    return probeReportSchema.safeParse(withCertificate).success ? withCertificate : answer;
   }
 }

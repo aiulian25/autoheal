@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDockerEngine, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 import { instantTime } from "../../test/support/instant-time.js";
-import { RESTART_CHOICE } from "../shared/constants.js";
+import { OUTCOMES, RESTART_CHOICE } from "../shared/constants.js";
 import type { ContainerJob, IncidentNotice, Job, JobResult, Outcome, WorkItem } from "../shared/protocol.js";
 import { ControlPlaneError } from "./control-plane-client.js";
 import { DockerClient } from "./docker-client.js";
@@ -9,6 +9,7 @@ import { Executor } from "./executor.js";
 import type { FollowedRun } from "./host-package-jobs.js";
 import { RemedyGuard } from "./remedy-guard.js";
 import { ApprovedWork } from "./approved-work.js";
+import { ResultJournal } from "./result-journal.js";
 
 const item = (overrides: Partial<WorkItem> = {}): WorkItem => ({
   id: "w1",
@@ -57,49 +58,53 @@ describe("ApprovedWork", () => {
     followable: FollowedRun[] = [],
     executor?: Pick<Executor, "carryOut">,
     runJob?: (job: Job) => Promise<JobResult>,
+    results?: ResultJournal,
   ) => {
     const docker = new DockerClient(engine.socketPath);
     const time = instantTime();
-    return new ApprovedWork({
-      controlPlane: {
-        takeWork: async () => ({ items: items.splice(0), jobs: jobs.splice(0) }),
-        reportJobResult: async (id, result) => {
-          jobResults.push([id, result]);
+    return new ApprovedWork(
+      {
+        controlPlane: {
+          takeWork: async () => ({ items: items.splice(0), jobs: jobs.splice(0) }),
+          reportJobResult: async (id, result) => {
+            jobResults.push([id, result]);
+          },
+          reportWorkResult: async (id, outcome) => {
+            if (refusedForGood.has(id)) {
+              throw new ControlPlaneError(404, '{"error":"work_item_not_found"}');
+            }
+            if (reportFailures > 0) {
+              reportFailures -= 1;
+              throw new Error("control plane unreachable");
+            }
+            reported.push([id, outcome]);
+          },
         },
-        reportWorkResult: async (id, outcome) => {
-          if (refusedForGood.has(id)) {
-            throw new ControlPlaneError(404, '{"error":"work_item_not_found"}');
-          }
-          if (reportFailures > 0) {
-            reportFailures -= 1;
-            throw new Error("control plane unreachable");
-          }
-          reported.push([id, outcome]);
+        docker,
+        // Every container here asks first: a person's approval is that answer, so it restarts all the same.
+        executor:
+          executor ??
+          new Executor(
+            docker,
+            new RemedyGuard(protectedContainers),
+            { dryRun: false, protectedContainers },
+            () => RESTART_CHOICE.ask,
+            time.wait,
+            time.clock,
+          ),
+        jobs: {
+          run:
+            runJob ??
+            (async (job) => ({ succeeded: true, outcome: `ran ${job.action} on ${job.containerName}`, output: null })),
         },
+        hostJobs: { run: () => upgradeResult(), followable: async () => followable },
+        notify: async (notice) => {
+          notifications.push(notice);
+        },
+        settings: { protectedContainers },
       },
-      docker,
-      // Every container here asks first: a person's approval is that answer, so it restarts all the same.
-      executor:
-        executor ??
-        new Executor(
-          docker,
-          new RemedyGuard(protectedContainers),
-          { dryRun: false, protectedContainers },
-          () => RESTART_CHOICE.ask,
-          time.wait,
-          time.clock,
-        ),
-      jobs: {
-        run:
-          runJob ??
-          (async (job) => ({ succeeded: true, outcome: `ran ${job.action} on ${job.containerName}`, output: null })),
-      },
-      hostJobs: { run: () => upgradeResult(), followable: async () => followable },
-      notify: async (notice) => {
-        notifications.push(notice);
-      },
-      settings: { protectedContainers },
-    });
+      results,
+    );
   };
 
   // Approved actions run in the background; what each did goes out with the poll after it.
@@ -380,6 +385,29 @@ describe("ApprovedWork", () => {
     expect(reported.map(([id]) => id)).toEqual(["w1"]);
     expect(runner.pendingResults).toBe(0);
   });
+
+  it.each(["inspect", "containerNames"] as const)(
+    "answers an approved restart, nothing done, when Docker's %s fails first, until the dashboard takes it",
+    async (read) => {
+      const failing = vi
+        .spyOn(DockerClient.prototype, read)
+        .mockRejectedValueOnce(new Error("Docker is not answering"));
+      const results = new ResultJournal();
+      reportFailures = 1;
+      const runner = approvedWorkFor([item()], [], [], undefined, undefined, results);
+      await runToTheEnd(runner);
+      failing.mockRestore();
+
+      expect(engine.restarts).toEqual([]);
+      expect(reported).toEqual([]);
+      expect(runner.pendingResults).toBe(1);
+      await runner.runOnce();
+      const outcome = OUTCOMES.notLookedAt("paperless", "Docker is not answering");
+      expect(reported).toEqual([["w1", { outcome, verdict: "needs you", executed: false }]]);
+      expect(results.count(["work"])).toBe(0);
+      expect(engine.restarts).toEqual([]);
+    },
+  );
 
   it("drops a result refused for good while later results still get through", async () => {
     refusedForGood = new Set(["w1"]);

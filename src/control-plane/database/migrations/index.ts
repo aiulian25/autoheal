@@ -55,6 +55,9 @@ import { signInStepMigration } from "./0081-sign-in-step.js";
 import { networkFlowPairsMigration } from "./0082-network-flow-pairs.js";
 import { checkpointExceptionsMigration } from "./0083-checkpoint-exceptions.js";
 import { tagChangeEndingMigration } from "./0084-tag-change-ending.js";
+import { probeAskedAtMigration } from "./0085-probe-asked-at.js";
+import { replayAnsweredByMigration } from "./0086-replay-answered-by.js";
+import { hostTerminalUserMigration } from "./0087-host-terminal-user.js";
 import { searchMigration } from "./0027-search.js";
 import { notificationDeliveriesMigration } from "./0026-notification-deliveries.js";
 import { topologyMigration } from "./0025-topology.js";
@@ -176,6 +179,9 @@ export const MIGRATIONS: readonly Migration[] = [
   networkFlowPairsMigration,
   checkpointExceptionsMigration,
   tagChangeEndingMigration,
+  probeAskedAtMigration,
+  replayAnsweredByMigration,
+  hostTerminalUserMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.length;

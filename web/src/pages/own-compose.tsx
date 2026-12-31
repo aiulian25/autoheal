@@ -238,7 +238,7 @@ function Running({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const job = useInstallJob(host.id, started)!;
+  const job = useInstallJob(started)!;
   const waiting = isWaiting(job);
   useEffect(() => {
     if (waiting) return;

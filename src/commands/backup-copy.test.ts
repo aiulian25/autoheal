@@ -514,6 +514,30 @@ describe("the helper's copying", () => {
       expect(left).toEqual([3, 4, 5, 6, 7].map(idOf));
     });
 
+    it("keeps the one just made and the one being restored when the clock went back behind five others", async () => {
+      for (let day = 2; day <= 6; day += 1) await finished(idOf(day));
+      await finished(idOf(1), { protect: idOf(2) });
+      const left = (await readdir(join(roots.backups, "app"))).toSorted();
+      expect(left).toEqual([1, 2, 3, 4, 5, 6].map(idOf));
+      expect((await read(roots, { folder: `app/${idOf(1)}` })).manifest.id).toBe(idOf(1));
+      // Once neither is the one just made nor being restored, they go as any other does.
+      await finished(idOf(7));
+      expect((await readdir(join(roots.backups, "app"))).toSorted()).toEqual([3, 4, 5, 6, 7].map(idOf));
+    });
+
+    it("keeps the second copy just made too, when the clock went back", async () => {
+      for (let day = 2; day <= 6; day += 1) await finished(idOf(day), { copy: true });
+      const { copyError } = await finished(idOf(1), { copy: true });
+      expect(copyError).toBeNull();
+      expect(await readdir(join(roots.copy, "app"))).toContain(idOf(1));
+    });
+
+    it("refuses a backup under a name already taken, and leaves that one as it is", async () => {
+      await finished(idOf(1));
+      await expect(finished(idOf(1))).rejects.toThrow();
+      expect((await read(roots, { folder: `app/${idOf(1)}` })).manifest.id).toBe(idOf(1));
+    });
+
     it("clears away what a crash left half-made", async () => {
       await mkdir(join(roots.backups, "app", `${CONTAINER_BACKUP.unfinishedPrefix}${idOf(9)}`), { recursive: true });
       await finished(idOf(1));

@@ -73,6 +73,8 @@ export const ATTENTION_TEXT = {
     close: "Close",
     details: "Logs and every step",
     asList: "As a list",
+    // A column holds more than it shows: the next page of them.
+    more: (count: number) => `Show more (${count} not shown)`,
   },
   attention: {
     title: "Attention",
@@ -103,6 +105,8 @@ export const ATTENTION_TEXT = {
     },
     snoozed: (count: number) => `${count} snoozed`,
     snoozedUntil: (when: string) => `until ${when}`,
+    // The containers' state could not be read yet: an update waiting may not show, so nothing is said to be clear.
+    incomplete: "The containers' state is not known yet, so not everything waiting may show here.",
     allClear: {
       title: "All clear",
       nothing: "Nothing needs you and nothing waits for a look.",
@@ -130,6 +134,8 @@ export const ATTENTION_TEXT = {
     handTicked: (count: number) => `Hand ${count} to Ollama`,
     imageCheckIn: (minutes: number) => `in ${minutes} min`,
     allItems: (count: number) => `See all ${count} board ${count === 1 ? "item" : "items"}`,
+    // What needs a person beyond the first the page draws: on the board, every one of them.
+    moreOnBoard: (count: number) => `${count} more ${count === 1 ? "needs" : "need"} you: see them on the board`,
     services: "Hosts and services",
     fullestDisk: (percent: string) => `disk ${percent}`,
     homeAssistant: {

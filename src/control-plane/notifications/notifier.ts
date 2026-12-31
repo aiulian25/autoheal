@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { channelFingerprint, type DeliveryService } from "./delivery-service.js";
-import type { DeliveryContext } from "../../shared/notification-deliveries.js";
+import { DELIVERY_RESOURCE, type DeliveryContext } from "../../shared/notification-deliveries.js";
 import type { GotifySettings, NtfySettings, WebhookSettings } from "../../config/shared-settings.js";
 import {
   BEARER_PREFIX,
@@ -192,16 +192,29 @@ export class Notifier {
     record.health.failureCode = failure;
   }
 
-  /** The weekly network report: to whichever channels are set up, not tied to a task. */
-  async networkReport(title: string, body: string) {
-    await this.send(this.channels(), {
-      title,
-      body,
-      priority: TASK_PRIORITY.low,
-      link: `${this.publicBaseUrl}/network`,
-      action: title,
-      tag: NTFY_TAGS[TASK_PRIORITY.low],
-    });
+  /**
+   * The weekly network report, not tied to a task. It goes the way alerts go: by the routing rules for its low
+   * priority, waiting out quiet hours, and tried again when a channel is down. One report is one event, whenever it
+   * is handed over again: it is known by the moment it was written.
+   */
+  async networkReport(title: string, body: string, writtenAt: number) {
+    await this.send(
+      this.channels(),
+      {
+        title,
+        body,
+        priority: TASK_PRIORITY.low,
+        link: `${this.publicBaseUrl}/network`,
+        action: title,
+        tag: NTFY_TAGS[TASK_PRIORITY.low],
+      },
+      {
+        key: `network-report:${writtenAt}`,
+        kind: "network_report",
+        resourceKind: DELIVERY_RESOURCE.system,
+        resourceId: null,
+      },
+    );
   }
 
   async taskOpened(task: NotifiedTask, reopened: boolean) {
@@ -315,9 +328,14 @@ export class Notifier {
     );
   }
 
-  /** "Send a test" in Settings: what went wrong, or null when the channel took the message. */
+  /**
+   * "Send a test" in Settings: what went wrong, or null when the channel took the message. One saved but not usable
+   * as it is says so: with nothing to send to, nothing was tried, and nothing can be said to have worked.
+   */
   async test(kind: NotificationKind): Promise<string | null> {
-    const [problem = null] = await this.send(only(this.channels(), kind), {
+    const channels = only(this.channels(), kind);
+    if (channels[kind] === null) return NOTIFY_TEXT.testUnusable;
+    const [problem = null] = await this.send(channels, {
       title: NOTIFY_TEXT.testTitle,
       body: NOTIFY_TEXT.testBody,
       priority: NOTIFY_FROM_PRIORITY,

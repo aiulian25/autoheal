@@ -101,7 +101,13 @@ function answerIn(stream: string, tokens: number): ModelAnswer {
 }
 
 /** The names a pulled model can be listed under: as configured, and with Ollama's default tag. */
-export const modelNamesOf = (model: string): ReadonlySet<string> => new Set([model, `${model}${OLLAMA_LATEST_TAG}`]);
+const modelNamesOf = (model: string): ReadonlySet<string> => new Set([model, `${model}${OLLAMA_LATEST_TAG}`]);
+
+/** The entry Ollama's whole listing gives for this model, under either name it lists one by; undefined without. */
+export const listedModel = (listed: TagsResponse, model: string) => {
+  const names = modelNamesOf(model);
+  return listed.models?.find((entry) => names.has(entry.name ?? "") || names.has(entry.model ?? ""));
+};
 
 /**
  * Asks Ollama for one decision. TLS is verified against the system store plus the private CA in
@@ -130,9 +136,7 @@ export class OllamaClient {
 
   /** Whether this Ollama has the model, under either name it lists one by; throws when it does not answer. */
   async hasModel(model: string): Promise<boolean> {
-    const names = modelNamesOf(model);
-    const listed = await this.models();
-    return (listed.models ?? []).some((entry) => names.has(entry.name ?? "") || names.has(entry.model ?? ""));
+    return listedModel(await this.models(), model) !== undefined;
   }
 
   /** The same Ollama asked about another model: a candidate tried before switching to it. */
@@ -237,9 +241,6 @@ export class OllamaClient {
   }
 
   private async fetchDigest(): Promise<string | null> {
-    const tags = await this.models();
-    const names = modelNamesOf(this.settings().model);
-    const model = tags.models?.find((entry) => names.has(entry.name ?? "") || names.has(entry.model ?? ""));
-    return model?.digest ?? null;
+    return listedModel(await this.models(), this.settings().model)?.digest ?? null;
   }
 }

@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -140,6 +141,7 @@ function stacksWith(
         return overrides.membersBefore ?? [member("Wiki", "wiki", HASH_A)];
       },
       networks: async () => [],
+      volumes: async () => [],
       inspectImage: async () => null,
       pull: async () => undefined,
       inspect: async (name: string) =>
@@ -297,6 +299,37 @@ describe("a stack's files", () => {
     expect((await ask({ kind: "logs" })).error).toBeNull();
   });
 
+  describe("its logs", () => {
+    const logsWith = (answer: { exitCode: number | null; output: string }) => {
+      const { ask, stacks } = stacksWith();
+      (stacks as unknown as { dependencies: { hostScript: unknown } }).dependencies.hostScript = async () => answer;
+      return ask({ kind: "logs" });
+    };
+
+    it("are every container's lines in time order", async () => {
+      const output = "db-1    | 2026-12-01T10:00:02Z ready\nwiki-1  | 2026-12-01T10:00:01Z starting\n";
+      expect(await logsWith({ exitCode: 0, output })).toEqual({
+        error: null,
+        logs: "wiki-1  | 2026-12-01T10:00:01Z starting\ndb-1    | 2026-12-01T10:00:02Z ready",
+      });
+    });
+
+    it("are empty, with no error, when the stack has written none", async () => {
+      expect(await logsWith({ exitCode: 0, output: "" })).toEqual({ error: null, logs: "" });
+    });
+
+    it.each([
+      ["fails part way", 1, "wiki-1  | 2026-12-01T10:00:01Z PASSWORD=hunter2-but-longer\nno such service: wiki"],
+      ["is not there", 127, "sh: docker: not found"],
+    ])("are none when Compose %s, only why, masked", async (_, exitCode, output) => {
+      const answer = await logsWith({ exitCode, output });
+      expect(answer).not.toHaveProperty("logs");
+      expect(answer.error).toContain("Could not read the logs of wiki.");
+      expect(answer.error).toContain(output.split("\n").at(-1));
+      expect(answer.error).not.toContain("hunter2-but-longer");
+    });
+  });
+
   it("asks Compose nothing about a stack whose Compose file lies outside its folder", async () => {
     const { ask, scripts } = stacksWith({ outside: [COMPOSE] });
 
@@ -336,6 +369,7 @@ describe("a stack's files, opened only inside its folder", () => {
       docker: {
         containerSummaries: async () => [labelled],
         networks: async () => [],
+        volumes: async () => [],
         inspectImage: async () => null,
         pull: async () => undefined,
         inspect: async () => null,
@@ -555,7 +589,8 @@ describe("a stack as one thing", () => {
     await stacks.run("stack_remove", { project: "wiki", removeData: false });
     expect(scripts.some((script) => script.includes("rm -rf"))).toBe(false);
 
-    await stacks.run("stack_remove", { project: "wiki", removeData: true });
+    const reviewed = { data: [inside], volumes: [] };
+    await stacks.run("stack_remove", { project: "wiki", removeData: true, reviewed });
     const script = scripts.find((each) => each.includes("rm -rf"))!;
     expect(script).toContain("down -v");
     expect(script).toContain(`rm -rf '${inside}'`);
@@ -598,6 +633,7 @@ describe("every lifecycle command on one stack", () => {
       docker: {
         containerSummaries: async () => summaries,
         networks: async () => [],
+        volumes: async () => [],
         inspectImage: async () => null,
         pull: async () => undefined,
         inspect: async () => ({ Config: {}, State: { Running: true, Status: "running" }, RestartCount: 0 }) as never,
@@ -769,6 +805,40 @@ describe("a stack compared with its files", () => {
     const result = await up(host, revision);
     expect(result).toMatchObject({ succeeded: true, outcome: STACK_OUTCOMES.reconciled("wiki", ["wiki"]) });
     expect(host.scripts.some((script) => script.includes("up -d --force-recreate --no-deps 'wiki'"))).toBe(true);
+  });
+
+  describe("after a change, with no timer's look in between", () => {
+    // Long enough for a look that was started to have been written down.
+    const LOOK_WOULD_SHOW_MILLISECONDS = 50;
+
+    it("looks again once a stack was brought up, the change having let go", async () => {
+      const host = stale();
+      await host.stacks.refreshDrift();
+      const before = host.stacks.currentDrift()!;
+
+      expect(await up(host, before.stacks[0]!.revision)).toMatchObject({ succeeded: true });
+
+      await vi.waitFor(() => expect(host.stacks.currentDrift()!.checkedAt).toBeGreaterThan(before.checkedAt));
+    });
+
+    it("looks again when what came up did not hold", async () => {
+      const exited = { ...running, State: { Running: false, Status: "exited", ExitCode: 1 } };
+      const host = stale({ inspected: { Wiki: exited } });
+
+      const result = await host.stacks.run("stack_up", { project: "wiki", removeData: false });
+
+      expect(result).toMatchObject({ succeeded: false });
+      await vi.waitFor(() => expect(host.stacks.currentDrift()).not.toBeNull());
+    });
+
+    it("does not look after a change that was refused", async () => {
+      const host = stale();
+
+      expect(await up(host, "0".repeat(64))).toMatchObject({ succeeded: false });
+      await new Promise((resolve) => setTimeout(resolve, LOOK_WOULD_SHOW_MILLISECONDS));
+
+      expect(host.stacks.currentDrift()).toBeNull();
+    });
   });
 
   it("refuses a review gone stale, recreating nothing", async () => {
@@ -953,7 +1023,14 @@ describe("removing a stack with its data, when something else uses that data", (
   };
   const removed = (scripts: readonly string[]) =>
     scripts.flatMap((script) => [...script.matchAll(/rm -rf '([^']+)'/g)].map((match) => match[1]));
-  const remove = (stacks: Stacks) => stacks.run("stack_remove", { project: "wiki", removeData: true });
+  // What the dashboard sends once its review is on the screen: the folders and volumes it was shown would go.
+  const reviewedBy = async (stacks: Stacks) => {
+    const { removal } = await stacks.answer({ id: "review", project: "wiki", kind: "removal" });
+    return { data: removal!.data.map(({ path }) => path), volumes: removal!.volumes };
+  };
+  const removeAs = (stacks: Stacks, reviewed?: { data: string[]; volumes: string[] }) =>
+    stacks.run("stack_remove", { project: "wiki", removeData: true, ...(reviewed === undefined ? {} : { reviewed }) });
+  const remove = async (stacks: Stacks) => removeAs(stacks, await reviewedBy(stacks));
 
   it.each([
     ["the same folder", INSIDE],
@@ -1041,6 +1118,142 @@ describe("removing a stack with its data, when something else uses that data", (
     expect(removal?.kept).toEqual([{ path: INSIDE, why: "shared", usedBy: ["neighbour"] }]);
     await remove(stacks);
     expect(removed(scripts)).toEqual(removal?.data.map(({ path }) => path));
+  });
+});
+
+describe("removing a stack with its data, when what would go has changed since the review", () => {
+  const INSIDE = `${FOLDER}/db`;
+  const OWN = `${FOLDER}/own`;
+  const bind = (Source: string) => ({ Type: "bind", Source, Destination: "/mount" });
+  const wiki = () => ({ ...member("Wiki", "wiki", HASH_A), Mounts: [bind(INSIDE), bind(OWN)] });
+  const neighbour = () => ({
+    Id: "neighbour",
+    Names: ["/neighbour"],
+    State: "running",
+    Status: "running",
+    Labels: {},
+    Mounts: [bind(INSIDE)],
+  });
+  type Fleet = (ReturnType<typeof wiki> | ReturnType<typeof neighbour>)[];
+  const docker = (stacks: Stacks) =>
+    (stacks as unknown as { dependencies: { docker: Record<string, unknown> } }).dependencies.docker;
+  const withFleet = (fleet: Fleet, canonical?: Record<string, string | null>) => {
+    const made = stacksWith(canonical === undefined ? {} : { canonical });
+    docker(made.stacks).containerSummaries = async () => fleet;
+    return made;
+  };
+  const reviewedBy = async (stacks: Stacks) => {
+    const { removal } = await stacks.answer({ id: "review", project: "wiki", kind: "removal" });
+    return { data: removal!.data.map(({ path }) => path), volumes: removal!.volumes };
+  };
+  const removeAs = (stacks: Stacks, reviewed?: { data: string[]; volumes: string[] }) =>
+    stacks.run("stack_remove", { project: "wiki", removeData: true, ...(reviewed === undefined ? {} : { reviewed }) });
+  const removed = (scripts: readonly string[]) =>
+    scripts.flatMap((script) => [...script.matchAll(/rm -rf '([^']+)'/g)].map((match) => match[1]));
+  const composeRan = (scripts: readonly string[]) => scripts.some((script) => script.includes(" down"));
+  const setVolumes = (stacks: Stacks, names: string[]) => {
+    docker(stacks).volumes = async (label: string) =>
+      label === "com.docker.compose.project=wiki" ? names.map((Name) => ({ Name })) : [];
+  };
+
+  it("removes nothing when a folder shown as staying would now go, its neighbour gone since", async () => {
+    const { stacks, scripts } = withFleet([wiki(), neighbour()]);
+    const reviewed = await reviewedBy(stacks);
+    expect(reviewed.data).toEqual([OWN]);
+    docker(stacks).containerSummaries = async () => [wiki()];
+
+    const { succeeded, outcome } = await removeAs(stacks, reviewed);
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toBe(STACK_OUTCOMES.removalChanged("wiki", INSIDE));
+    expect(composeRan(scripts)).toBe(false);
+    expect(removed(scripts)).toEqual([]);
+  });
+
+  it("removes nothing when a folder that could not be placed at the review can be now", async () => {
+    const { stacks, scripts } = withFleet([wiki()], { [INSIDE]: null });
+    const reviewed = await reviewedBy(stacks);
+    expect(reviewed.data).toEqual([OWN]);
+    const later = withFleet([wiki()]);
+
+    const { succeeded, outcome } = await removeAs(later.stacks, reviewed);
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toContain(INSIDE);
+    expect(composeRan([...scripts, ...later.scripts])).toBe(false);
+    expect(removed(later.scripts)).toEqual([]);
+  });
+
+  it("removes less than was reviewed when a neighbour has come to use a folder since", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    const reviewed = await reviewedBy(stacks);
+    expect(reviewed.data.toSorted()).toEqual([INSIDE, OWN].toSorted());
+    docker(stacks).containerSummaries = async () => [wiki(), neighbour()];
+
+    const { succeeded, outcome } = await removeAs(stacks, reviewed);
+
+    expect(succeeded).toBe(true);
+    expect(outcome).toContain(INSIDE);
+    expect(removed(scripts)).toEqual([OWN]);
+  });
+
+  it("removes nothing for a request that says nothing of what was reviewed, as one from before did not", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+
+    const { succeeded, outcome } = await removeAs(stacks);
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toContain(OWN);
+    expect(composeRan(scripts)).toBe(false);
+  });
+
+  it("still removes a stack with nothing of its own to remove, whatever the request says of a review", async () => {
+    const bare = { ...member("Wiki", "wiki", HASH_A), Mounts: [] };
+    const made = stacksWith({});
+    docker(made.stacks).containerSummaries = async () => [bare];
+
+    const { succeeded } = await removeAs(made.stacks);
+
+    expect(succeeded).toBe(true);
+    expect(composeRan(made.scripts)).toBe(true);
+  });
+
+  it("shows the volumes Compose made for it, and removes nothing when there is one more than was shown", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    setVolumes(stacks, ["wiki_data"]);
+    const reviewed = await reviewedBy(stacks);
+    expect(reviewed.volumes).toEqual(["wiki_data"]);
+    setVolumes(stacks, ["wiki_data", "wiki_uploads"]);
+
+    const { succeeded, outcome } = await removeAs(stacks, reviewed);
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toBe(STACK_OUTCOMES.removalChanged("wiki", "wiki_uploads"));
+    expect(composeRan(scripts)).toBe(false);
+  });
+
+  it("says so when one folder would not go, though a later one did", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    const reviewed = await reviewedBy(stacks);
+    const { hostScript } = (stacks as unknown as { dependencies: { hostScript: (script: string) => Promise<unknown> } })
+      .dependencies;
+    (stacks as unknown as { dependencies: { hostScript: unknown } }).dependencies.hostScript = async (
+      script: string,
+    ) => {
+      if (!script.includes(" down")) return hostScript(script);
+      scripts.push(script);
+      // What the shell answers when the first folder will not go and the second does.
+      return { exitCode: 5, output: STACK_OUTCOMES.notRemoved(INSIDE) };
+    };
+
+    const { succeeded, outcome, output } = await removeAs(stacks, reviewed);
+
+    expect(succeeded).toBe(false);
+    expect(outcome).toBe(STACK_OUTCOMES.dataLeft("wiki"));
+    expect(output).toContain(INSIDE);
+    const script = scripts.find((each) => each.includes(" down"))!;
+    expect(script.trimEnd().endsWith("exit $left")).toBe(true);
+    for (const path of [INSIDE, OWN]) expect(script).toContain(`rm -rf '${path}' || {`);
   });
 });
 
@@ -1164,6 +1377,7 @@ exec /usr/bin/mv "$@"
         containerSummaries: async () =>
           composeRan && membersAfterUp !== undefined ? membersAfterUp : [member("Wiki", "wiki", HASH_A)],
         networks: async () => [],
+        volumes: async () => [],
         inspectImage: async () => null,
         pull: async () => undefined,
         inspect: async () => details,
@@ -1528,6 +1742,100 @@ exec /usr/bin/mv "$@"
     expect(host.contents()).toEqual(OLD);
   });
 
+  describe("settings that did not hold, and what then became of the files", () => {
+    const wanted = () => ({ ...settingsOf(WIKI_DETAILS, {}), environment: [{ name: "ADDED", value: "1" }] });
+    type Host = ReturnType<typeof onDisk>;
+    // From the moment the new settings are in the Compose file, the host refuses to move anything back onto it.
+    const refusePuttingBack = (host: Host) => {
+      const run = host.hostScript.getMockImplementation()!;
+      host.hostScript.mockImplementation(async (script: string) => {
+        if (readFileSync(host.composeFile, "utf8").includes("ADDED")) host.failRenames("fail-compose");
+        return run(script);
+      });
+    };
+    // Compose recreates once, and refuses every time after.
+    const refuseSecondUp = (host: Host) => {
+      const run = host.hostScript.getMockImplementation()!;
+      let ups = 0;
+      host.hostScript.mockImplementation(async (script: string) => {
+        const isUp = script.includes("docker compose version") && / up -d/.test(script);
+        if (isUp) ups += 1;
+        return isUp && ups > 1 ? { exitCode: 1, output: "no such image" } : run(script);
+      });
+    };
+
+    it("says the files were not put back when they were not, after a container that did not come back", async () => {
+      const host = onDisk({ agreeingCompose: true, membersAfterUp: [] });
+      refusePuttingBack(host);
+
+      const applied = await host.stacks.applySettings("Wiki", wanted());
+
+      expect(applied).toMatchObject({ written: true, result: { succeeded: false } });
+      const outcome = applied.written ? applied.result.outcome : "";
+      expect(outcome).toContain("could not be put back");
+      expect(outcome).not.toContain(STACK_OUTCOMES.filesPutBack);
+      expect(readFileSync(host.composeFile, "utf8")).toContain("ADDED");
+      // Nothing is recreated from files that are not the ones of before.
+      expect(host.composeCommands).toHaveLength(1);
+    });
+
+    it("does not go on to change the container alone, calling its file unchanged, when Compose disagreed and the file stayed changed", async () => {
+      const host = onDisk({ agreeingCompose: true, droppedBySave: { TZ: "Etc/UTC" } });
+      refusePuttingBack(host);
+
+      const applied = await host.stacks.applySettings("Wiki", wanted());
+
+      expect(applied).toMatchObject({ written: true, result: { succeeded: false } });
+      const outcome = applied.written ? applied.result.outcome : "";
+      expect(outcome).toContain("could not be put back");
+      expect(readFileSync(host.composeFile, "utf8")).toContain("ADDED");
+      expect(host.composeCommands).toEqual([]);
+    });
+
+    it("says so when the files went back but the container could not be recreated from them", async () => {
+      const host = onDisk({ agreeingCompose: true, membersAfterUp: [] });
+      refuseSecondUp(host);
+
+      const applied = await host.stacks.applySettings("Wiki", wanted());
+
+      expect(applied).toMatchObject({ written: true, result: { succeeded: false } });
+      expect(applied.written ? applied.result.outcome : "").toContain(STACK_OUTCOMES.filesPutBackNotUp("Wiki"));
+      expect(host.contents()).toEqual(OLD);
+    });
+
+    it("takes away a settings file the save itself made, so nothing of settings that did not hold is read later", async () => {
+      const host = onDisk({ agreeingCompose: true, membersAfterUp: [] });
+      const before = "services:\n  wiki:\n    image: wiki:2\n    environment:\n      TOKEN: ${TOKEN}\n";
+      writeFileSync(host.composeFile, before);
+      unlinkSync(host.envFile);
+      const withToken = { ...settingsOf(WIKI_DETAILS, {}), environment: [{ name: "TOKEN", value: "abc" }] };
+      let made = false;
+      const run = host.hostScript.getMockImplementation()!;
+      host.hostScript.mockImplementation(async (script: string) => {
+        made ||= existsSync(host.envFile);
+        return run(script);
+      });
+
+      const applied = await host.stacks.applySettings("Wiki", withToken);
+
+      // It was made on the way, and is gone again: the folder is as it was found.
+      expect(made).toBe(true);
+      expect(existsSync(host.envFile)).toBe(false);
+      expect(readFileSync(host.composeFile, "utf8")).toBe(before);
+      expect(applied.written ? applied.result.succeeded : false).toBe(false);
+    });
+
+    it("says they were put back only when they were, and the container recreated from them", async () => {
+      const host = onDisk({ agreeingCompose: true, membersAfterUp: [] });
+
+      const applied = await host.stacks.applySettings("Wiki", wanted());
+
+      expect(applied.written ? applied.result.outcome : "").toContain(STACK_OUTCOMES.filesPutBack);
+      expect(host.contents()).toEqual(OLD);
+      expect(host.composeCommands).toHaveLength(2);
+    });
+  });
+
   it("will not start Compose on what an interrupted save left, putting it right first", async () => {
     const host = onDisk({ agreeingCompose: true });
     const hash = await host.hashes();
@@ -1741,6 +2049,7 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
           ...(sharedWriter ? [outsider] : []),
         ],
         networks: async () => [],
+        volumes: async () => [],
         inspectImage: async () =>
           provenance === undefined ? null : ({ Id: "sha256:new", RepoDigests: [`wiki@${PULLED}`] } as never),
         pull: async (reference: string) => void pulled.push(reference),
@@ -1789,6 +2098,8 @@ describe("a newer version handed to the agent, its tag changed in its files", ()
       tagEnding: "moved",
     });
     expect(host.composeText()).toBe(TAGGED.replace("wiki:2.0", "wiki:2.1"));
+    // With the change let go of, the stack is compared with its files again at once, with no timer's look.
+    await vi.waitFor(() => expect(host.stacks.currentDrift()).not.toBeNull());
     expect(host.commands).toEqual(["stop 'wiki'", "up -d --no-deps 'wiki'"]);
     expect(host.keeper.take).toHaveBeenCalledTimes(1);
     expect(host.keeper.discard).toHaveBeenCalledWith("Wiki");
@@ -2200,6 +2511,7 @@ describe("a stack brought up, held to the publisher rules an update is held to",
       docker: {
         containerSummaries: async () => [member("Wiki", "wiki", HASH_A)],
         networks: async () => [],
+        volumes: async () => [],
         inspectImage: async (reference: string) =>
           onHost.has(reference) ? ({ Id: "sha256:here", RepoDigests: [`wiki@${PULLED_DIGEST}`] } as never) : null,
         pull: async (reference: string) => {

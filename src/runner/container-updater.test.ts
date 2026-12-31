@@ -18,6 +18,7 @@ import type { ContainerDetails, NetworkEndpoint } from "./incident-report.js";
 import type { PullLine } from "./update-progress.js";
 import {
   EDIT_OUTCOMES,
+  GROUP_COMMIT_VOLUME,
   HELD_REASON,
   JOB_OUTCOMES,
   RECREATE_OUTCOMES,
@@ -2128,6 +2129,116 @@ describe("ContainerUpdater", () => {
       expect(result.outcome).toContain(JOB_OUTCOMES.originalKept("qbittorrent-autoheal-old"));
       expect(discarded).toEqual(["app"]);
       expect(docker.find("qbittorrent-autoheal-old")?.Id).toBe(vpnId);
+    });
+
+    describe("once the group verified, when its clean-up is cut short", () => {
+      const discarded: string[] = [];
+      // A runner as one started again is: nothing in memory, the same engine.
+      const keeping = () =>
+        new ContainerUpdater(
+          docker,
+          async (milliseconds) => {
+            now += milliseconds;
+          },
+          () => now,
+          {
+            fetchHelperImage: async () => {},
+            take: async (_name, details) => completeCheckpoint(details),
+            verify: async () => ({ at: null, problem: null }),
+            restore: async () => ({ at: null, problem: null }),
+            discard: async (name) => void discarded.push(name),
+          },
+        );
+      // Docker refuses to remove these, as one busy does.
+      const refusing = (ids: readonly string[]) => {
+        const remove = docker.remove.bind(docker);
+        docker.remove = async (reference) => {
+          if (ids.includes(reference)) throw new Error("device or resource busy");
+          return remove(reference);
+        };
+        return remove;
+      };
+      const groupRecords = () =>
+        [...docker.journalVolumes.keys()].filter((name) => name.startsWith(GROUP_COMMIT_VOLUME.prefix));
+      const forgetRecords = () => {
+        for (const name of docker.journalVolumes.keys()) {
+          if (name.startsWith(GROUP_COMMIT_VOLUME.prefix)) docker.journalVolumes.delete(name);
+        }
+      };
+      beforeEach(() => {
+        discarded.length = 0;
+      });
+
+      it("keeps the old provider and its copy to remove, not for a roll back, through a restart", async () => {
+        addDependent();
+        const appId = app().Id!;
+        const remove = refusing([appId]);
+
+        const result = await keeping().update("app");
+
+        expect(result.succeeded).toBe(true);
+        expect(result.outcome).toContain(JOB_OUTCOMES.originalKept("app-autoheal-old"));
+        expect(discarded).toEqual(["qbittorrent"]);
+        expect(docker.find(appId)?.Name).toBe("/app-autoheal-old");
+        expect(await keeping().retainedGroupOf(app())).toBeNull();
+
+        expect(groupRecords()).toHaveLength(1);
+
+        docker.remove = remove;
+        await docker.remove(appId);
+        // A newer image still: the provider it recorded is replaced in turn, and goes with its record.
+        docker.pulledImage = `sha256:${"3".repeat(64)}`;
+        expect(await keeping().update("app")).toMatchObject({ succeeded: true });
+        expect(groupRecords()).toEqual([]);
+      });
+
+      it("leaves an older version's group with an original gone to be managed, as no roll back can bring it back whole", async () => {
+        addDependent();
+        refusing([app().Id!]);
+        await keeping().update("app");
+
+        forgetRecords();
+
+        expect(await keeping().retainedGroupOf(app())).toBeNull();
+      });
+
+      it("keeps every original to remove when none goes, and only an older version's group waits to be rolled back", async () => {
+        addDependent();
+        refusing([app().Id!, vpnId]);
+
+        const result = await keeping().update("app");
+
+        expect(result).toMatchObject({ succeeded: true });
+        expect(discarded).toEqual([]);
+        expect(await keeping().retainedGroupOf(app())).toBeNull();
+        forgetRecords();
+        expect(await keeping().retainedGroupOf(app())).toMatchObject({ provider: { name: "app" } });
+      });
+
+      it("removes no original when it cannot record the group done, which can then still be rolled back", async () => {
+        addDependent();
+        const appId = app().Id!;
+        const create = docker.createVolume.bind(docker);
+        docker.createVolume = async (name, labels) => {
+          if (name.startsWith(GROUP_COMMIT_VOLUME.prefix)) throw new Error("no space left on device");
+          return create(name, labels);
+        };
+
+        const result = await keeping().update("app");
+
+        expect(result.succeeded).toBe(true);
+        expect(result.outcome).toContain(JOB_OUTCOMES.groupCommitUnrecorded("app"));
+        expect(docker.find(appId)).toBeDefined();
+        expect(docker.find(vpnId)).toBeDefined();
+        expect(discarded).toEqual([]);
+        expect(await keeping().retainedGroupOf(app())).toMatchObject({ provider: { name: "app", id: appId } });
+      });
+
+      it("keeps no record once every original went", async () => {
+        addDependent();
+        await keeping().update("app");
+        expect(groupRecords()).toEqual([]);
+      });
     });
 
     it("updates one of them on its own, without asking for the names Docker gives it from the other", async () => {

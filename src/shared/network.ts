@@ -263,6 +263,9 @@ export interface NetworkFirewallView {
   logIgnored: { sender: string; at: number; lines: number } | null;
   logNameUnresolved: boolean;
   exposureReadable: boolean;
+  // The firewall snapshot shown, by when it was taken: what "I made this" confirms, and only while it is the latest.
+  // Null before the first.
+  snapshotAt: number | null;
 }
 
 export interface NetworkMapView {

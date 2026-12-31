@@ -4,8 +4,13 @@ import { FakeOllama } from "../../../test/fakes/fake-ollama.js";
 import { startTestControlPlane, type TestClient, type TestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES } from "../../shared/api.js";
-import { ROUTER_KIND, type RouterCertificateView, type RouterSettingsView } from "../../shared/network.js";
-import { settings } from "../database/schema.js";
+import {
+  ROUTER_KIND,
+  type NetworkFirewallView,
+  type RouterCertificateView,
+  type RouterSettingsView,
+} from "../../shared/network.js";
+import { auditEvents, settings } from "../database/schema.js";
 
 describe("the router's settings and the network's pages", () => {
   let ollama: FakeOllama;
@@ -170,5 +175,34 @@ describe("the router's settings and the network's pages", () => {
     await admin.put(API_ROUTES.routerSettings, await approved());
     expect((await admin.delete(API_ROUTES.routerSettings)).statusCode).toBe(204);
     expect((await admin.get(API_ROUTES.routerSettings)).json<RouterSettingsView>().configured).toBe(false);
+  });
+
+  it("confirms only the firewall snapshot a page showed, while it is the latest, and asks a page that says none to look again", async () => {
+    const store = controlPlane.services.networkStore;
+    const web = { name: "web", detail: "443 to 192.0.2.9:443" };
+    store.addExposure(1_000, { rules: [], forwards: [web] }, true);
+    store.addExposure(2_000, { rules: [], forwards: [web, { name: "ssh", detail: "22 to 192.0.2.9:22" }] }, false);
+    expect((await admin.get(API_ROUTES.networkFirewall)).json<NetworkFirewallView>().snapshotAt).toBe(2_000);
+    const latestConfirmed = () => store.latestExposure()?.confirmed;
+    const refusedToLookAgain = (response: { statusCode: number; json: () => unknown }) => {
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: API_ERRORS.networkSnapshotChanged });
+    };
+
+    // A page that showed the snapshot before: the newer one stays waiting.
+    refusedToLookAgain(await admin.post(API_ROUTES.networkFirewallConfirm, { snapshotAt: 1_000 }));
+    expect(latestConfirmed()).toBe(false);
+    // A page from before it said which it showed.
+    refusedToLookAgain(await admin.post(API_ROUTES.networkFirewallConfirm));
+    expect(latestConfirmed()).toBe(false);
+
+    expect((await admin.post(API_ROUTES.networkFirewallConfirm, { snapshotAt: 2_000 })).statusCode).toBe(204);
+    expect(latestConfirmed()).toBe(true);
+    const confirmed = controlPlane.services.databaseHandle.database
+      .select()
+      .from(auditEvents)
+      .all()
+      .filter(({ action }) => action === "network.exposure_confirmed");
+    expect(confirmed.map(({ detailsJson }) => JSON.parse(detailsJson) as unknown)).toEqual([{ snapshotAt: 2_000 }]);
   });
 });

@@ -25,6 +25,36 @@ import { containerResources } from "./operation-coordinator.js";
 import { operationFingerprint } from "./operation-impact.js";
 import { sharesRollbackData, rollbackDataSources } from "./rollback-data.js";
 import { dataMountsOf, type DataMount } from "./volume-checkpoints.js";
+
+// Which copy of the backup the application's data at a path is: found by the source it mounts there, never by the path
+// alone, as another service of the group may mount other data at the same path. -1 where it has nothing there, or the
+// backup holds no copy of what it does.
+function copyIndexAt(copies: readonly DataMount[], application: ContainerDetails | undefined, path: string) {
+  const mounted = application === undefined ? [] : dataMountsOf(application);
+  const mount = mounted.find(({ target }) => target === path);
+  return mount === undefined
+    ? -1
+    : copies.findIndex(({ type, source }) => type === mount.type && source === mount.source);
+}
+
+/**
+ * The application's own mounts, each on the clone of the copy it was backed up from and at its own path: one copy at
+ * two of its paths is mounted at both, and a copy only another service of the group uses is left out. Where a path
+ * of it has no copy, that path.
+ */
+function bootVolumesOf(
+  copies: readonly DataMount[],
+  clones: readonly DataMount[],
+  application: ContainerDetails,
+): { volumes: { source: string; target: string }[] } | { unmapped: string } {
+  const volumes: { source: string; target: string }[] = [];
+  for (const { target } of dataMountsOf(application)) {
+    const index = copyIndexAt(copies, application, target);
+    if (index < 0) return { unmapped: target };
+    volumes.push({ source: clones[index]!.source, target });
+  }
+  return { volumes };
+}
 import { ApplicationBackupJournal, type ApplicationJournalRecord } from "./application-backup-journal.js";
 
 export interface ApplicationBackupClient {
@@ -381,8 +411,14 @@ export class ApplicationBackups {
             else {
               if (!task.identity || !task.safetyArtifactId || !task.safetyRecipient)
                 throw new Error("Restore key or safety backup binding is missing.");
-              if (!dataStarted) await this.capture(task, scope, task.safetyArtifactId, task.safetyRecipient);
-              record = await this.journal.save({ ...record, phase: "restoring" });
+              const safety = dataStarted
+                ? record.safety
+                : {
+                    ...(await this.capture(task, scope, task.safetyArtifactId, task.safetyRecipient)),
+                    fingerprint: scope.fingerprint,
+                    ...this.imageOf(task, scope),
+                  };
+              record = await this.journal.save({ ...record, phase: "restoring", ...(safety ? { safety } : {}) });
               dataStarted = true;
               await this.apply(task, scope);
             }
@@ -403,6 +439,7 @@ export class ApplicationBackups {
               ...delivered,
               fingerprint: scope.fingerprint,
               ...(task.operation === "restore" ? { restored: true } : {}),
+              ...(record.safety ? { safety: record.safety } : {}),
               ...(task.operation === "capture" ? this.imageOf(task, scope) : {}),
               integrity:
                 task.operation === "restore" && task.definition.sqlite ? "sqlite-integrity-ok" : "metadata-verified",
@@ -425,6 +462,7 @@ export class ApplicationBackups {
                   : "Application quiesce/copy failed. Originally running writers were restarted where possible.",
                 writers: record.members.map((m) => m.name),
                 stopped,
+                ...(record.safety ? { safety: record.safety } : {}),
               },
               dataStarted || stopped.length > 0,
             );
@@ -508,6 +546,8 @@ export class ApplicationBackups {
     recipient?: string,
     identity?: string,
     sqlite: ApplicationBackupTask["definition"]["sqlite"] = null,
+    // Which of the scope's copies holds the SQLite file: one of the application's own.
+    sqliteIndex = -1,
   ) {
     const { docker } = this.dependencies;
     const image = await this.helperImage();
@@ -572,7 +612,7 @@ export class ApplicationBackups {
                 JSON.stringify({
                   identity,
                   sqlite,
-                  index: sqlite ? scope.mounts.findIndex((m) => m.target === sqlite.mountTarget) : -1,
+                  index: sqlite ? sqliteIndex : -1,
                 }),
               ),
               8192,
@@ -708,7 +748,11 @@ export class ApplicationBackups {
     const { docker } = this.dependencies;
     const volume = await this.download(task);
     const clones: string[] = [];
+    const application = scope.members.find(({ name }) => name === task.definition.containerName)?.details;
+    const sqlite = task.definition.sqlite;
+    const sqliteIndex = sqlite === null ? -1 : copyIndexAt(scope.mounts, application, sqlite.mountTarget);
     try {
+      if (sqlite !== null && sqliteIndex < 0) throw new Error(APPLICATION_BOOT_TEXT.sqliteUnmapped(sqlite.mountTarget));
       const mounts: DataMount[] = [];
       for (const [i, mount] of scope.mounts.entries()) {
         const name = `autoheal-application-drill-${task.id}-${i}`;
@@ -724,6 +768,7 @@ export class ApplicationBackups {
         undefined,
         task.identity,
         task.definition.sqlite,
+        sqliteIndex,
       );
       await this.removeHelper(helper);
       await withClones(mounts);
@@ -737,7 +782,8 @@ export class ApplicationBackups {
   private async executeBootDrill(task: ApplicationBackupTask, scope: Discovery) {
     const { docker, guard } = this.dependencies;
     const recipe = task.definition.bootDrill!;
-    const user = scope.members.find(({ name }) => name === task.definition.containerName)?.details.Config.User ?? "";
+    const application = scope.members.find(({ name }) => name === task.definition.containerName)?.details;
+    const user = application?.Config.User ?? "";
     let evidence: ApplicationBootEvidence = {
       imageId: task.imageId ?? null,
       readySeconds: recipe.readySeconds,
@@ -747,16 +793,19 @@ export class ApplicationBackups {
       left: [],
     };
     const wait = this.dependencies.wait ?? ((milliseconds) => delay(milliseconds));
-    const restored = await this.drill(task, scope, async (mounts) => {
+    const restored = await this.drill(task, scope, async (clones) => {
+      if (application === undefined) {
+        evidence = { ...evidence, problem: APPLICATION_BOOT_TEXT.gone };
+        return;
+      }
+      const mapped = bootVolumesOf(scope.mounts, clones, application);
+      if ("unmapped" in mapped) {
+        evidence = { ...evidence, problem: APPLICATION_BOOT_TEXT.unmapped(mapped.unmapped) };
+        return;
+      }
       evidence = await bootOnClones(
         { docker, guard, wait, clock: this.clock },
-        {
-          taskId: task.id,
-          imageId: task.imageId ?? null,
-          user,
-          volumes: mounts.map(({ source, target }) => ({ source, target })),
-          recipe,
-        },
+        { taskId: task.id, imageId: task.imageId ?? null, user, volumes: mapped.volumes, recipe },
       );
     }).catch((error: unknown) => {
       evidence = { ...evidence, problem: describeError(error).slice(0, APPLICATION_BOOT_DRILL.problemCharacters) };

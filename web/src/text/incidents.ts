@@ -232,6 +232,12 @@ export const INCIDENTS_TEXT = {
       notStoppedOnPurpose: `Nobody stopped it on purpose in the ${DELIBERATE_STOP_WINDOW_SECONDS} s before it died`,
       noRecentRestart: `No restart in the last ${HANDLE_COOLDOWN_SECONDS / SECONDS_PER_MINUTE} minutes`,
       restartsUsed: (used: number) => `${used} of ${MAX_RESTARTS_PER_WINDOW} restarts used this hour`,
+      // What is not on record is said to be unknown, never taken as passed.
+      protectionUnknown: "Not known whether it is on the protected list: its report did not say",
+      restartsUnknown: "Not known how many restarts it used this hour: its host is not on the board",
+      // A dependency is restarted in the container's place: its own budget is what counts.
+      restartsUsedBy: (target: string, used: number) =>
+        `${target}: ${used} of ${MAX_RESTARTS_PER_WINDOW} restarts used this hour, as its host says now`,
     },
     approve: "Approve restart",
     dependencyInstead: "Restart a dependency instead",
@@ -285,8 +291,15 @@ export const INCIDENTS_TEXT = {
     guardPassed: "Guard checks passed",
     allFour: "All four, listed above.",
     waitingFor: (duration: string) => `Waiting for you · ${duration}`,
-    sentThrough: (channels: string) => `Sent to your phone through ${channels}.`,
-    notSent: "No notification channel is set up: it waits here.",
+    // What became of this incident's alerts, as its delivery records say: a service taking one is not a phone showing it.
+    alerts: {
+      accepted: (channels: string) => `${channels} took the alert; whether your phone showed it, they cannot say.`,
+      waiting: (channels: string) => `Waiting to go through ${channels}.`,
+      failed: (channels: string) => `Could not go through ${channels}.`,
+      cancelled: (channels: string) => `Called off for ${channels}.`,
+      none: "No alert went out for it: it waits here.",
+      unknown: "Whether an alert went out could not be read: see Notifications above.",
+    },
     channelsJoin: " and ",
     approvedBy: (choice: string, who: string) => `${who} chose: ${choice}`,
     next: {
@@ -375,7 +388,8 @@ export const INCIDENTS_TEXT = {
       explanation:
         "Escalations that came back three times in 30 days, each settled by the same fix a person approved. " +
         "A draft is saved and tried on them only when you ask; publishing it, or archiving it to set the case " +
-        "aside, stays yours.",
+        "aside, stays yours. A draft is for a container by its name: hosts that each run a container of that name " +
+        "share the one draft, and once published it applies to that name on every host.",
       escalated: (host: string, count: number) => `On ${host}: escalated ${count} times, the same fix each time:`,
       makeDraft: "Make a draft",
       tryAgain: "Try the draft again",
@@ -419,6 +433,8 @@ export const INCIDENTS_TEXT = {
     now: "Now",
     run: "Replay",
     model: "Model",
+    // A run from before the answering model was kept: known only by the one it was to ask.
+    notKept: (model: string) => `${model}, as planned: which model answered was not kept then`,
     inUse: (model: string) => `${model} (in use)`,
     inUseOnEachHost: "Each host's own Ollama and model (in use)",
     otherModelsOn: (server: string) => `Other models on ${server}`,

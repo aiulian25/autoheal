@@ -164,6 +164,7 @@ export class ProbeService {
       .where(and(eq(serviceProbes.hostId, hostId), eq(serviceProbes.id, probeId)))
       .run();
     if (changes === 0) throw new DomainError(API_ERRORS.probeNotFound);
+    this.waiting.delete(probeId);
   }
 
   private rowsOnActiveHosts() {
@@ -186,7 +187,11 @@ export class ProbeService {
   /** Starts what is due, as many as are allowed at once, and waits for those it started. */
   async tick() {
     const now = this.dependencies.clock();
-    const due = this.rowsOnActiveHosts()
+    const rows = this.rowsOnActiveHosts();
+    // A hand-out of a check that is gone, or whose host is, waits for nothing.
+    const kept = new Set(rows.map(({ probe }) => probe.id));
+    for (const probeId of [...this.waiting.keys()].filter((id) => !kept.has(id))) this.waiting.delete(probeId);
+    const due = rows
       .map(({ probe }) => ({ probe, body: probeBodySchema.parse(JSON.parse(probe.bodyJson)) }))
       .filter(({ probe, body }) => {
         const next = (probe.lastCheckedAt ?? 0) + body.intervalSeconds * MILLISECONDS_PER_SECOND;
@@ -195,6 +200,13 @@ export class ProbeService {
       .toSorted((one, other) => (one.probe.lastCheckedAt ?? 0) - (other.probe.lastCheckedAt ?? 0));
     // A check made from a host is not made here: its runner is given it, and silence past the deadline is unknown.
     for (const { probe, body } of due.filter(({ body }) => body.vantage !== null)) {
+      // The host it is about is in maintenance: nothing is asked of it, its turn is noted as maintenance, and an answer
+      // to what was asked before is no answer, now or after the window.
+      if (this.inMaintenance(probe.hostId)) {
+        this.waiting.delete(probe.id);
+        this.record(probe.id, body, null, now);
+        continue;
+      }
       const waiting = this.waiting.get(probe.id);
       const overdue =
         waiting !== undefined && now - waiting.at >= PROBE_LIMITS.vantageDeadlineSeconds * MILLISECONDS_PER_SECOND;
@@ -235,6 +247,8 @@ export class ProbeService {
     const due = this.rowsOnActiveHosts().filter(({ probe }) => {
       const body = this.bodyOf(probe.bodyJson);
       if (body === null || body.vantage !== hostId) return false;
+      // Nothing is asked about a host in maintenance, wherever from: the pass notes its turn instead.
+      if (this.inMaintenance(probe.hostId)) return false;
       const waiting = this.waiting.get(probe.id);
       if (waiting !== undefined && now - waiting.at < PROBE_LIMITS.vantageDeadlineSeconds * MILLISECONDS_PER_SECOND) {
         return false;
@@ -264,10 +278,11 @@ export class ProbeService {
       if (row === undefined || body === null || body.vantage !== hostId) continue;
       if (generationOf(row.bodyJson) !== report.generation) continue;
       if (!this.answersHandOut(report)) continue;
+      const handedOutAt = this.waiting.get(report.id)!.at;
       this.waiting.delete(report.id);
       const { id: _id, generation: _generation, attempt: _attempt, ...result } = report;
       // Maintenance is the host's the check is about, as for a check made here: not the one that made it.
-      this.record(report.id, body, this.inMaintenance(row.hostId) ? null : result);
+      this.record(report.id, body, this.inMaintenance(row.hostId) ? null : result, handedOutAt);
     }
   }
 
@@ -279,7 +294,9 @@ export class ProbeService {
 
   /**
    * A check made from a host whose runner has not answered: not known, with why. Never taken as answering, and
-   * never as not answering either, so no sample is kept and no failure counts towards down.
+   * never as not answering either, so no sample is kept and no failure counts towards down. An outage it saw stands
+   * until it is seen to be over, by as many answers in a row as ever: silence ends nothing, so nothing is told as
+   * recovered.
    */
   private noteUnknown(probeId: string, hostId: string) {
     const vantages = this.dependencies.vantages;
@@ -294,11 +311,12 @@ export class ProbeService {
     const at = this.dependencies.clock();
     const row = this.database.select().from(serviceProbes).where(eq(serviceProbes.id, probeId)).get();
     if (row === undefined) return;
+    const outage = row.state === PROBE_STATE.down;
     this.database
       .update(serviceProbes)
       .set({
-        state: PROBE_STATE.unknown,
-        stateSince: row.state === PROBE_STATE.unknown ? row.stateSince : at,
+        state: outage ? PROBE_STATE.down : PROBE_STATE.unknown,
+        stateSince: outage || row.state === PROBE_STATE.unknown ? row.stateSince : at,
         failures: 0,
         answers: 0,
         lastCheckedAt: at,
@@ -317,17 +335,21 @@ export class ProbeService {
   private async checkOne(probeId: string, hostId: string, body: ProbeBody) {
     const { signal } = this.stopping;
     this.inFlight.add(probeId);
+    const askedAt = this.dependencies.clock();
     try {
       const held = this.inMaintenance(hostId);
       const result = held ? null : await (this.dependencies.check ?? runCheck)(body, signal);
-      if (!signal.aborted) this.record(probeId, body, result);
+      if (!signal.aborted) this.record(probeId, body, result, askedAt);
     } finally {
       this.inFlight.delete(probeId);
     }
   }
 
   // No result means a maintenance window: nothing was asked, and what came before stays as it was.
-  private record(probeId: string, body: ProbeBody, result: ProbeResult | null) {
+  // `askedAt` is when this check was asked for: the earliest its answer can have been looked at. An answer arrives
+  // later than it was sampled, by a slow check or a runner's delayed report, so only this, kept with the answer, says
+  // the answer is from after some moment.
+  private record(probeId: string, body: ProbeBody, result: ProbeResult | null, askedAt: number) {
     const at = this.dependencies.clock();
     const outcome = outcomeOf(result);
     this.database.transaction(() => {
@@ -353,6 +375,7 @@ export class ProbeService {
           ...next,
           stateSince: next.state === row.state ? row.stateSince : at,
           lastCheckedAt: at,
+          lastAskedAt: result === null ? row.lastAskedAt : askedAt,
           lastLatencyMilliseconds: result?.latencyMilliseconds ?? null,
           lastProblem: result?.problem ?? null,
           certificateJson: certificate === null ? null : JSON.stringify(certificate),
@@ -453,7 +476,10 @@ export class ProbeService {
     const recent = this.dependencies.clock() - FRESH_INTERVALS * intervalSeconds * MILLISECONDS_PER_SECOND;
     const answered = row.lastCheckedAt !== null && row.lastLatencyMilliseconds !== null;
     if (!answered || row.lastCheckedAt! < (since ?? recent)) return REBOOT_PLAN_TEXT.checkStale(name);
-    return null;
+    // Since a moment, as since a host came back: the check itself must have been asked for after it. One asked
+    // before and answered after may have looked before, and one whose asking is not known is not known to be after.
+    const askedAfter = since === null || (row.lastAskedAt !== null && row.lastAskedAt >= since);
+    return askedAfter ? null : REBOOT_PLAN_TEXT.checkStale(name);
   }
 
   private certificateFinding(
@@ -561,10 +587,14 @@ export class ProbeService {
       });
   }
 
-  /** What is under way is dropped: its answer would land on a database that may have been replaced. */
+  /**
+   * What is under way is dropped, and what was handed out forgotten: its answer would land on a database that may have
+   * been replaced, though its check there looks the same. Each check is handed out afresh when next due.
+   */
   reset() {
     this.stopping.abort();
     this.stopping = new AbortController();
+    this.waiting.clear();
   }
 
   stop() {

@@ -425,6 +425,7 @@ export function createControlPlaneServices(
       socketPath: localHostRunner.socketPath,
       reference: runners.image,
       outcomes: new SelfUpdateOutcomeFile(backups.dataDirectory),
+      dataDirectory: backups.dataDirectory,
       auditLog,
       clock,
       provenance: selfUpdateProvenance,
@@ -540,6 +541,8 @@ export function createControlPlaneServices(
   const networkWatch = tracked(
     new NetworkWatch({ store: networkStore, settings: routerSettings, clock, logPort: routerLogPort }),
   );
+  // Another router, or none: what was read live of the one before is not read of it.
+  routerSettings.onChange(() => networkWatch.sourceChanged());
   const networkSpeed = tracked(
     new NetworkSpeedRun({
       store: networkStore,
@@ -560,7 +563,7 @@ export function createControlPlaneServices(
         );
         return { content, server: server.name };
       },
-      notify: (title, body) => notifier.networkReport(title, body),
+      notify: (title, body, writtenAt) => notifier.networkReport(title, body, writtenAt),
       clock,
     }),
   );
@@ -615,10 +618,15 @@ export function createControlPlaneServices(
         const host = inventoryService.hosts().find(({ id }) => id === hostId);
         return host === undefined ? null : hostPackages.rebootNeeded(host);
       },
-      availability: { problemFor: (asking) => availabilityGroups.problemFor(asking) },
+      availability: {
+        problemFor: (asking) => availabilityGroups.problemFor(asking),
+        membershipOf: (affected) => availabilityGroups.membershipOf(affected),
+      },
       clock,
     }),
   );
+  // A plan's reboot is asked about once more as its host collects it: what let it be queued may no longer hold.
+  jobsService.deliveryProblem = (jobId) => rebootPlans.deliveryProblem(jobId);
   const availabilityGroups: AvailabilityGroupsService = tracked(
     new AvailabilityGroupsService({
       databaseHandle,
@@ -629,7 +637,9 @@ export function createControlPlaneServices(
         const container = inventoryService.containers({ hostId }).find(({ name }) => name === containerName);
         return {
           hostLabel: host.label,
-          reportedAt: host.lastHeartbeatAt,
+          // When its containers were last listed: a report whose listing failed carries the rows of before, and is
+          // no newer word on whether this one runs.
+          reportedAt: host.containersStaleSince ?? host.lastHeartbeatAt,
           running: container === undefined ? null : container.state === CONTAINER_STATE_RUNNING,
         };
       },
@@ -667,6 +677,9 @@ export function createControlPlaneServices(
   const containerAccess = tracked(new ContainerAccessService(databaseHandle, inventoryService, ownerCheck));
   const waitingRunners = tracked(new WaitingRunners());
   const topology = tracked(new TopologyService(databaseHandle, inventoryService, ownerCheck, waitingRunners, clock));
+  // What a review of an operation on a container saw of its availability groups, for the operation to be held to.
+  topology.availabilityOf = (hostId, containerName) =>
+    availabilityGroups.membershipOf({ containers: [{ hostId, containerName }] });
   const rollouts: RolloutService = tracked(
     new RolloutService(
       databaseHandle,
@@ -677,7 +690,10 @@ export function createControlPlaneServices(
       jobsService,
       (hostId, name) => maintenance.held(hostId, name),
       clock,
-      { problemFor: (asking, asker) => availabilityGroups.problemFor(asking, asker) },
+      {
+        problemFor: (asking, asker) => availabilityGroups.problemFor(asking, asker),
+        membershipOf: (affected) => availabilityGroups.membershipOf(affected),
+      },
     ),
   );
   const applicationBackups = tracked(

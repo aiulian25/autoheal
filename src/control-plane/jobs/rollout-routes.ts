@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { ROLLOUT_ROUTES, rolloutCreateSchema } from "../../shared/rollouts.js";
+import { ROLLOUT_ROUTES, rolloutCreateSchema, rolloutPromoteSchema } from "../../shared/rollouts.js";
 import { parseBody } from "../http/errors.js";
 import { actorOf } from "../http/request-context.js";
 import type { RolloutService } from "./rollout-service.js";
@@ -15,10 +15,6 @@ export function registerRolloutRoutes(app: FastifyInstance, service: RolloutServ
   );
   app.post(ROLLOUT_ROUTES.rolloutHold, async (request) => service.hold(actorOf(request), id(request.params)));
   app.post(ROLLOUT_ROUTES.rolloutPromote, async (request) =>
-    service.promote(
-      actorOf(request),
-      id(request.params),
-      parseBody(z.object({ serviceVerified: z.boolean() }).strict(), request.body).serviceVerified,
-    ),
+    service.promote(actorOf(request), id(request.params), parseBody(rolloutPromoteSchema, request.body)),
   );
 }

@@ -226,12 +226,12 @@ export class RegistryClient {
   }
 
   /**
-   * What an image's build says it is: the labels of its configuration, this machine's variant of it. Its
-   * manifest GET counts as one pull on Docker Hub (with the platform's manifest an index points to); the
-   * configuration does not. One anonymous token serves every request.
+   * What an image's build says it is: the labels of its configuration, its variant for that architecture, this
+   * machine's where none is given. Its manifest GET counts as one pull on Docker Hub (with the platform's manifest an
+   * index points to); the configuration does not. One anonymous token serves every request.
    */
-  async labels(reference: ImageReference, digest: string): Promise<RemoteImage> {
-    const configuration = await this.configuration(reference, digest);
+  async labels(reference: ImageReference, digest: string, architecture: string | null = null): Promise<RemoteImage> {
+    const configuration = await this.configuration(reference, digest, architecture);
     return {
       ...imageLabelsOf(configuration.config?.Labels ?? {}, configuration.created),
       configDigest: configuration.digest,

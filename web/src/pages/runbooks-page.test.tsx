@@ -180,6 +180,75 @@ describe("a runbook's versions", () => {
     expect(screen.getByText("Runbook B", { selector: "[aria-current]" })).toBeTruthy();
   });
 
+  it("keeps what was typed while a version was being saved, to save on its own, after that save or a failed one", async () => {
+    const runbook = (...bodies: string[]) => ({
+      id: "r1",
+      scope: "global",
+      pattern: null,
+      title: "Runbook A",
+      archived: false,
+      createdAt: Date.UTC(2026, 9, 1),
+      publishedVersion: null,
+      versions: bodies.map((body, index) => version(index + 1, body, false)),
+    });
+    const RUNBOOK = apiPath(API_ROUTES.runbook, { runbookId: "r1" });
+    const VERSIONS = apiPath(API_ROUTES.runbookVersions, { runbookId: "r1" });
+    const saved: string[] = [];
+    const answers: Record<string, () => Response | Promise<Response>> = {};
+    const json = (value: unknown, status = 200) =>
+      new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === API_ROUTES.session) return json(session);
+        if (url === RUNBOOK) return json(runbook("As it was."));
+        if (url === VERSIONS && init?.method === "POST") {
+          saved.push((JSON.parse(String(init.body)) as { body: string }).body);
+          return answers.save!();
+        }
+        return json([]);
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(SESSION_QUERY_KEY, session);
+    const router = createMemoryRouter([{ path: PATHS.runbook, element: <RunbookDetailPage /> }], {
+      initialEntries: [apiPath(PATHS.runbook, { runbookId: "r1" })],
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    const editor = async () =>
+      (await screen.findByRole("textbox", { name: TEXT.runbooks.body })) as HTMLTextAreaElement;
+    const saveButton = () => screen.getByRole("button", { name: TEXT.runbooks.newVersion });
+
+    // A save that fails: what was typed meanwhile stays.
+    let failSave!: () => void;
+    answers.save = () => new Promise((resolve) => (failSave = () => resolve(json({ error: "internal" }, 500))));
+    fireEvent.change(await editor(), { target: { value: "A." } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(failSave).toBeDefined());
+    fireEvent.change(await editor(), { target: { value: "B, typed while A was saved." } });
+    failSave();
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect((await editor()).value).toBe("B, typed while A was saved.");
+
+    // A save that goes through: what was typed meanwhile stays, and is saved on its own.
+    let finishSave!: () => void;
+    answers.save = () => new Promise((resolve) => (finishSave = () => resolve(json(runbook("As it was.", "C.")))));
+    fireEvent.change(await editor(), { target: { value: "C." } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(saved).toHaveLength(2));
+    fireEvent.change(await editor(), { target: { value: "D, typed while C was saved." } });
+    finishSave();
+    await waitFor(() => expect(screen.getByText("v2")).toBeTruthy());
+    expect((await editor()).value).toBe("D, typed while C was saved.");
+    answers.save = () => json(runbook("As it was.", "C.", "D, typed while C was saved."));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(saved).toEqual(["A.", "C.", "D, typed while C was saved."]));
+  });
+
   it("says a published version stays as written, and starts a new draft from any version", async () => {
     serve({
       [apiPath(API_ROUTES.runbook, { runbookId: "r1" })]: {

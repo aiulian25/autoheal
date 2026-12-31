@@ -325,6 +325,31 @@ describe("a pasted project's page", () => {
     expect(answer).toMatchObject({ error: COMPOSE_IMPORT.variantGone(chosen), draft: null });
   });
 
+  it("says the Compose file a person chose could not be read, drafting no image guess in its place", async () => {
+    const chosen = "compose.postgres.yaml";
+    const read = (async (url: string) =>
+      url.includes("api.github.com")
+        ? new Response(JSON.stringify({ tree: [{ path: chosen, type: "blob" }] }))
+        : new Response("", { status: 502 })) as unknown as typeof fetch;
+    const made = installs();
+    (
+      made.subject as unknown as { dependencies: { fetchImplementation: typeof fetch } }
+    ).dependencies.fetchImplementation = read;
+    const request = {
+      id: "1",
+      kind: "draft",
+      image: null,
+      recipe: null,
+      project: "https://github.com/someone/flavours",
+    } as const;
+
+    const answer = await made.subject.answer({ ...request, composeFile: chosen });
+
+    expect(answer).toMatchObject({ error: COMPOSE_IMPORT.variantUnreadable(chosen), draft: null });
+    // Asked without a choice, the same project is still looked for by its image.
+    expect((await made.subject.answer(request)).draft).not.toBeNull();
+  });
+
   it("stops at settings files holding more together than a preview reads, and says so", async () => {
     const big = "A=1\n".repeat((COMPOSE_IMPORT.envCharacters * 0.6) / 4);
     const read = (async (url: string) => {

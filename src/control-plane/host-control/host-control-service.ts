@@ -371,26 +371,29 @@ export class HostControlService {
       throw new DomainError(API_ERRORS.controlLocked);
     }
     const changedAt = this.clock();
-    for (const container of chosen) {
-      const values = {
-        hostId,
-        containerName: container.name,
-        restartChoice: change.restart ?? container.byItself.restart,
-        updateChoice: change.update ?? container.byItself.update,
-        changedAt,
-      };
-      this.database
-        .insert(containerControls)
-        .values(values)
-        .onConflictDoUpdate({ target: [containerControls.hostId, containerControls.containerName], set: values })
-        .run();
-    }
-    this.dependencies.auditLog.recordUserAction(
-      actor,
-      AUDIT_ACTIONS.containerControlSaved,
-      { kind: TARGET_HOST, id: hostId },
-      { ...change },
-    );
+    // The whole selection and its record, or none of it: a write that fails part-way leaves every choice as it was.
+    this.dependencies.databaseHandle.atomically(() => {
+      for (const container of chosen) {
+        const values = {
+          hostId,
+          containerName: container.name,
+          restartChoice: change.restart ?? container.byItself.restart,
+          updateChoice: change.update ?? container.byItself.update,
+          changedAt,
+        };
+        this.database
+          .insert(containerControls)
+          .values(values)
+          .onConflictDoUpdate({ target: [containerControls.hostId, containerControls.containerName], set: values })
+          .run();
+      }
+      this.dependencies.auditLog.recordUserAction(
+        actor,
+        AUDIT_ACTIONS.containerControlSaved,
+        { kind: TARGET_HOST, id: hostId },
+        { ...change },
+      );
+    });
   }
 
   /**
@@ -407,25 +410,28 @@ export class HostControlService {
       throw new DomainError(API_ERRORS.containerNotFound);
     }
     const ignoredAt = this.clock();
-    for (const { container, version } of changes) {
-      const row = and(eq(ignoredVersions.hostId, hostId), eq(ignoredVersions.containerName, container));
-      if (version === null) {
-        this.database.delete(ignoredVersions).where(row).run();
-        continue;
+    // All of them and their record, or none: a write that fails part-way leaves every container's as it was.
+    this.dependencies.databaseHandle.atomically(() => {
+      for (const { container, version } of changes) {
+        const row = and(eq(ignoredVersions.hostId, hostId), eq(ignoredVersions.containerName, container));
+        if (version === null) {
+          this.database.delete(ignoredVersions).where(row).run();
+          continue;
+        }
+        const values = { hostId, containerName: container, version, ignoredBy: actor.username, ignoredAt };
+        this.database
+          .insert(ignoredVersions)
+          .values(values)
+          .onConflictDoUpdate({ target: [ignoredVersions.hostId, ignoredVersions.containerName], set: values })
+          .run();
       }
-      const values = { hostId, containerName: container, version, ignoredBy: actor.username, ignoredAt };
-      this.database
-        .insert(ignoredVersions)
-        .values(values)
-        .onConflictDoUpdate({ target: [ignoredVersions.hostId, ignoredVersions.containerName], set: values })
-        .run();
-    }
-    this.dependencies.auditLog.recordUserAction(
-      actor,
-      AUDIT_ACTIONS.versionsIgnored,
-      { kind: TARGET_HOST, id: hostId },
-      { changes: changes.map((change) => ({ ...change })) },
-    );
+      this.dependencies.auditLog.recordUserAction(
+        actor,
+        AUDIT_ACTIONS.versionsIgnored,
+        { kind: TARGET_HOST, id: hostId },
+        { changes: changes.map((change) => ({ ...change })) },
+      );
+    });
   }
 
   /**

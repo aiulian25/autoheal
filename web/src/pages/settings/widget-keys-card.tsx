@@ -26,7 +26,11 @@ export function WidgetKeysCard({ publicBaseUrl }: { publicBaseUrl: string }) {
   });
   const revoke = useMutation({
     mutationFn: (keyId: string) => api("DELETE", apiPath(API_ROUTES.widgetKey, { keyId })),
-    onSuccess: refresh,
+    // A key that is gone opens nothing: what was shown to set it up goes with it. Another key's stays.
+    onSuccess: (_gone, keyId) => {
+      if (create.data?.key.id === keyId) create.reset();
+      return refresh();
+    },
   });
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

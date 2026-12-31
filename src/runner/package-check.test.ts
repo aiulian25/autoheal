@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseCheck, problemIn } from "./package-check.js";
+import { HOST_PACKAGE_OUTCOMES } from "../shared/constants.js";
+import { incompleteCheck, parseCheck, problemIn } from "./package-check.js";
 
 // A check on the test host (test/fixtures/host-packages), as its log came out.
 const CHECK_LOG = `== dpkg-audit
@@ -277,6 +278,55 @@ Error: Failed to download metadata for repo 'updates': Cannot download repomd.xm
     expect(parseCheck("dnf", log).refreshProblem).toBe(
       "Error: Failed to download metadata for repo 'updates': Cannot download repomd.xml",
     );
+  });
+});
+
+describe("whether a check can stand for the host's packages", () => {
+  const cut = (list: string) => HOST_PACKAGE_OUTCOMES.checkIncomplete(list, HOST_PACKAGE_OUTCOMES.checkCutShort);
+
+  it("can when every list it needs answered, though its refresh, summaries or reboot question did not", () => {
+    expect(incompleteCheck("apt", CHECK_LOG)).toBeNull();
+    expect(incompleteCheck("dnf", DNF_CHECK_LOG)).toBeNull();
+    const nothingToDo = `== dpkg-audit
+== exit 0
+== refresh
+E: Could not resolve 'deb.debian.org'
+== exit 100
+== upgrade
+0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+== exit 0
+== summaries
+== exit 123
+`;
+    expect(incompleteCheck("apt", nothingToDo)).toBeNull();
+    expect(parseCheck("apt", nothingToDo).upgradable).toEqual([]);
+  });
+
+  it("cannot when apt's upgrade simulation failed, though its unit ended well", () => {
+    const failed = "== dpkg-audit\n== exit 0\n== upgrade\nE: The package lists are damaged\n== exit 100\n";
+    expect(incompleteCheck("apt", failed)).toBe(
+      HOST_PACKAGE_OUTCOMES.checkIncomplete("upgrade", "E: The package lists are damaged"),
+    );
+  });
+
+  it("cannot from a missing log, one that lost its start, or one that stops part way", () => {
+    expect(incompleteCheck("apt", "")).toBe(cut("upgrade"));
+    const lostItsStart = CHECK_LOG.slice(CHECK_LOG.indexOf("Inst autoheal-config"));
+    expect(incompleteCheck("apt", lostItsStart)).toBe(cut("upgrade"));
+    const stopped = CHECK_LOG.slice(0, CHECK_LOG.indexOf("Conf autoheal-config"));
+    expect(incompleteCheck("apt", stopped)).toBe(cut("upgrade"));
+  });
+
+  it("cannot when dnf could not say what is installed, or what upgrades it", () => {
+    const noDatabase = DNF_CHECK_LOG.replace(
+      /== installed\n[\s\S]*?== exit 0/,
+      "== installed\nerror: rpmdb open failed\n== exit 1",
+    );
+    expect(incompleteCheck("dnf", noDatabase)).toBe(
+      HOST_PACKAGE_OUTCOMES.checkIncomplete("installed", "error: rpmdb open failed"),
+    );
+    const stopped = DNF_CHECK_LOG.slice(0, DNF_CHECK_LOG.indexOf("not-installed"));
+    expect(incompleteCheck("dnf", stopped)).toBe(cut("upgrades"));
   });
 });
 

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { runRecover } from "./recover.js";
+import { recoveryJournal, runRecover } from "./recover.js";
 import { EXIT_FAILURE, EXIT_SUCCESS } from "../shared/constants.js";
 import { ShutdownJournal, type ShutdownRecord } from "../runner/shutdown-journal.js";
 import type { DockerVolume } from "../runner/docker-client.js";
-import { HOST_RUN_FOLLOW_WINDOW_MILLISECONDS } from "../shared/constants.js";
+import { DEFAULT_DOCKER_SOCKET_PATH, HOST_RUN_FOLLOW_WINDOW_MILLISECONDS } from "../shared/constants.js";
 
 const record = (change: Partial<ShutdownRecord> = {}): ShutdownRecord => ({
   version: 1,
@@ -37,6 +37,61 @@ const said = () => {
   const lines: string[] = [];
   return { lines, output: { log: (line: string) => lines.push(line), error: (line: string) => lines.push(line) } };
 };
+
+describe("which engine's records it reads and clears", () => {
+  const OTHER_SOCKET = "/run/user/1000/docker.sock";
+  // Two engines, each with an interrupted operation of its own; connecting names which, and never a real one.
+  const engines = () => {
+    const stores = new Map<string, Map<string, DockerVolume>>();
+    const connect = (socketPath: string) => {
+      const volumes = stores.get(socketPath);
+      if (volumes === undefined) throw new Error(`no engine at ${socketPath} in this test`);
+      return {
+        volumes: async () => [...volumes.values()],
+        createVolume: async (Name: string, Labels: Record<string, string>) => void volumes.set(Name, { Name, Labels }),
+        removeVolume: async (name: string) => void volumes.delete(name),
+      };
+    };
+    return { stores, connect };
+  };
+  const interrupted = async (journal: ShutdownJournal, target: string) => {
+    let begun!: () => void;
+    const running = new Promise<void>((resolve) => (begun = resolve));
+    void journal.run(`job:${target}:remove`, target, async () => {
+      begun();
+      await new Promise(() => undefined);
+    });
+    await running;
+  };
+
+  it("uses the engine DOCKER_SOCKET_PATH names, and leaves the usual one's records alone", async () => {
+    const { stores, connect } = engines();
+    stores.set(DEFAULT_DOCKER_SOCKET_PATH, new Map());
+    stores.set(OTHER_SOCKET, new Map());
+    await interrupted(new ShutdownJournal(connect(DEFAULT_DOCKER_SOCKET_PATH)), "on-the-usual-engine");
+    await interrupted(new ShutdownJournal(connect(OTHER_SOCKET)), "on-the-runners-engine");
+    const usualBefore = [...stores.get(DEFAULT_DOCKER_SOCKET_PATH)!.keys()];
+    const { lines, output } = said();
+
+    const code = await runRecover(["--clear"], output, recoveryJournal({ DOCKER_SOCKET_PATH: OTHER_SOCKET }, connect));
+
+    expect(code).toBe(EXIT_SUCCESS);
+    expect(lines.join("\n")).toContain("on-the-runners-engine");
+    expect(lines.join("\n")).not.toContain("on-the-usual-engine");
+    expect([...stores.get(OTHER_SOCKET)!.keys()]).toEqual([]);
+    expect([...stores.get(DEFAULT_DOCKER_SOCKET_PATH)!.keys()]).toEqual(usualBefore);
+  });
+
+  it("uses Docker's usual socket where the runner names none", async () => {
+    const { stores, connect } = engines();
+    stores.set(DEFAULT_DOCKER_SOCKET_PATH, new Map());
+    await interrupted(new ShutdownJournal(connect(DEFAULT_DOCKER_SOCKET_PATH)), "on-the-usual-engine");
+    const { lines, output } = said();
+
+    expect(await runRecover([], output, recoveryJournal({}, connect))).toBe(EXIT_SUCCESS);
+    expect(lines.join("\n")).toContain("on-the-usual-engine");
+  });
+});
 
 describe("the way past a runner that will not start", () => {
   it("lists and clears a package run handed to systemd long enough ago that it can no longer be followed", async () => {

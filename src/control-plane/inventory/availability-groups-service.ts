@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { API_ERRORS } from "../../shared/api.js";
 import {
   availabilityProblem,
@@ -103,7 +103,9 @@ export class AvailabilityGroupsService {
    */
   problemFor(asking: AffectedReplicas, asker?: string): string | null {
     for (const group of this.views(asking, asker)) {
-      const touched = group.standings.some(({ goingDown }) => goingDown);
+      // A group this operation takes nothing of is not its to keep up, however short what is already under way has
+      // left it: unrelated groups go their own way. One it does touch counts that work too.
+      const touched = group.members.some((member) => affects(asking, member));
       if (!touched) continue;
       const problem = availabilityProblem(group);
       if (problem !== null) return problem;
@@ -114,6 +116,20 @@ export class AvailabilityGroupsService {
   /** What a review saw, so a changed membership invalidates it rather than quietly widening what was approved. */
   revisions(): Record<string, string> {
     return Object.fromEntries(this.rows().map((group) => [group.id, revisionOf(this.membersOf(group.id))]));
+  }
+
+  /**
+   * The groups an operation touches, each by its membership's revision: what its review saw. Held against what it is
+   * when the operation is approved and before each of its steps, a member added, moved or taken out, a group set up
+   * that now touches it, or one taken away, shows as a change. Groups it does not touch never do.
+   */
+  membershipOf(affected: AffectedReplicas): MembershipSeen {
+    return Object.fromEntries(
+      this.rows().flatMap((group) => {
+        const members = this.membersOf(group.id);
+        return members.some((member) => affects(affected, member)) ? [[group.id, revisionOf(members)]] : [];
+      }),
+    );
   }
 
   add(actor: Actor, body: AvailabilityGroupBody): { id: string } {
@@ -191,15 +207,16 @@ export class AvailabilityGroupsService {
     if (facts.reportedAt === null || facts.reportedAt < since) {
       return standing(MEMBER_EVIDENCE.unknown, AVAILABILITY_TEXT.hostQuiet(facts.hostLabel));
     }
-    if (member.probeId !== null) {
-      const problem = this.dependencies.probeProblem(member.probeId, since);
-      return problem === null ? standing(MEMBER_EVIDENCE.available, null) : standing(MEMBER_EVIDENCE.unknown, problem);
-    }
+    // What its host says of the container comes first: one that is not there or is stopped never counts, whatever a
+    // check says. A check that still answers is then answered by something else, and is no word on this replica.
     if (facts.running === null)
       return standing(MEMBER_EVIDENCE.unknown, AVAILABILITY_TEXT.notThere(member.containerName));
-    return facts.running
-      ? standing(MEMBER_EVIDENCE.available, null)
-      : standing(MEMBER_EVIDENCE.unavailable, AVAILABILITY_TEXT.notRunning(member.containerName));
+    if (!facts.running)
+      return standing(MEMBER_EVIDENCE.unavailable, AVAILABILITY_TEXT.notRunning(member.containerName));
+    if (member.probeId === null) return standing(MEMBER_EVIDENCE.available, null);
+    // Running, with a check of its own: the check says whether it serves.
+    const problem = this.dependencies.probeProblem(member.probeId, since);
+    return problem === null ? standing(MEMBER_EVIDENCE.available, null) : standing(MEMBER_EVIDENCE.unknown, problem);
   }
 
   private rows() {
@@ -259,16 +276,21 @@ export class AvailabilityGroupsService {
 
 const targetOf = (id: string) => ({ kind: TARGET_HOST, id }) as const;
 
+// The groups a review saw, by id, each with its membership's revision.
+export type MembershipSeen = Readonly<Record<string, string>>;
+
+/**
+ * Whether the groups an operation touches are not those its review saw. A review that kept no record of them, as one
+ * from before they were kept, cannot say which it saw: where a group touches the operation now, that counts as a
+ * change, and it is reviewed again. Where none does, no group can have been put in or changed under it, and only one
+ * an admin has taken away since could have gone unseen.
+ */
+export function membershipChanged(seen: MembershipSeen | undefined, now: MembershipSeen): boolean {
+  if (seen === undefined) return Object.keys(now).length > 0;
+  const seenIds = Object.keys(seen);
+  return seenIds.length !== Object.keys(now).length || seenIds.some((id) => seen[id] !== now[id]);
+}
+
 /** What the membership is, as one value: a changed one makes a review of it stale. */
 const revisionOf = (members: readonly GroupMember[]) =>
   createHash("sha256").update(JSON.stringify(members)).digest("base64url").slice(0, 16);
-
-export const availabilityGroupIdsOn = (database: DatabaseHandle["database"], hostIds: readonly string[]) =>
-  hostIds.length === 0
-    ? []
-    : database
-        .select({ groupId: availabilityGroupMembers.groupId })
-        .from(availabilityGroupMembers)
-        .where(inArray(availabilityGroupMembers.hostId, [...hostIds]))
-        .all()
-        .map(({ groupId }) => groupId);

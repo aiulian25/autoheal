@@ -14,6 +14,7 @@ import {
   ACTION_RESTART,
   ACTION_RESTART_DEPENDENCY,
   INCIDENT_STATUS,
+  MAX_RESTARTS_PER_WINDOW,
   OUTCOMES,
   RESTART_CHOICE,
   isParkedContainer,
@@ -62,23 +63,47 @@ function WhyItWaits({ incident, container }: { incident: IncidentDetailView; con
   return incident.outcome === null ? null : <p className="small muted">{incident.outcome}</p>;
 }
 
+// A check as it stands: passed, against it, or not on record.
+type GuardCheck = { said: string; stands: "passed" | "against" | "unknown" };
+const CHECK_ICONS = { passed: "check", against: "alert", unknown: "alert" } as const;
+
+/**
+ * What the guard looks at, for the container a restart would reach (the dependency, where one is chosen), and only as
+ * far as it is on record: what its report said, and its host's restart budget now. What is not known is said so.
+ */
+function protectionOf(incident: IncidentDetailView, target: string): GuardCheck {
+  const protectedList = incident.report?.protectedContainers;
+  if (protectedList === undefined) return { said: text.checks.protectionUnknown, stands: "unknown" };
+  if (protectedList.includes(target)) return { said: text.checks.protected, stands: "against" };
+  return { said: text.checks.notProtected, stands: "passed" };
+}
+
+function budgetOf(incident: IncidentDetailView, host: HostView | undefined, target: string): GuardCheck {
+  if (host === undefined) return { said: text.checks.restartsUnknown, stands: "unknown" };
+  const used = host.restartBudget[target] ?? 0;
+  const stands = used < MAX_RESTARTS_PER_WINDOW ? "passed" : "against";
+  if (target === incident.containerName) return { said: text.checks.restartsUsed(used), stands };
+  return { said: text.checks.restartsUsedBy(target, used), stands };
+}
+
 function GuardChecks({ incident, host }: { incident: IncidentDetailView; host: HostView | undefined }) {
-  const isProtected = incident.report?.protectedContainers.includes(incident.containerName) ?? false;
-  const used = host?.restartBudget[incident.containerName] ?? 0;
-  const checks = [
-    isProtected ? text.checks.protected : text.checks.notProtected,
-    text.checks.notStoppedOnPurpose,
-    text.checks.noRecentRestart,
-    text.checks.restartsUsed(used),
+  const target = incident.target ?? incident.containerName;
+  const protection = protectionOf(incident, target);
+  const budget = budgetOf(incident, host, target);
+  // The runner raises an incident only past these two: they hold for every one.
+  const raised: GuardCheck[] = [
+    { said: text.checks.notStoppedOnPurpose, stands: "passed" },
+    { said: text.checks.noRecentRestart, stands: "passed" },
   ];
+  const checks = [protection, ...raised, budget];
   return (
     <div className="guard">
       <p className="label">{text.guardChecks}</p>
       <ul className="checks">
         {checks.map((check) => (
-          <li key={check}>
-            <Icon name="check" />
-            {check}
+          <li key={check.said} className={check.stands === "passed" ? undefined : "text-warning"}>
+            <Icon name={CHECK_ICONS[check.stands]} />
+            {check.said}
           </li>
         ))}
       </ul>

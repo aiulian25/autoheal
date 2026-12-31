@@ -77,9 +77,14 @@ describe("a drill that fails part-way", () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  const ran = (drill: Drill, failing: string, engine: Record<string, string> = {}) => {
+  const ran = (
+    drill: Pick<Drill, "script" | "others">,
+    failing: string,
+    engine: Record<string, string> = {},
+    words: string[] = [],
+  ) => {
     writeFileSync(world, [...drill.others, ANOTHER_RUN].map((line) => `${line}\n`).join(""));
-    const { status, stderr } = spawnSync("bash", [drill.script], {
+    const { status, stderr } = spawnSync("bash", [drill.script, ...words], {
       encoding: "utf8",
       timeout: 30_000,
       env: {
@@ -112,6 +117,60 @@ describe("a drill that fails part-way", () => {
     );
     expect(engine).toBeDefined();
     expect(stderr).toContain(`LEFT BEHIND: ${engine}`);
+  });
+
+  describe("the SSH sandbox, whose engine variables are pointed into the sandbox part-way", () => {
+    const SANDBOX = { script: "test/ssh-sandbox/run.sh", others: ["container someone-elses-app"] };
+    const OUTER = "unix:///run/fake-outer/docker.sock";
+    const INNER = "tcp://127.0.0.1:23760";
+    const ITS_OWN = [
+      "container autoheal-ssh-sandbox",
+      "volume autoheal-ssh-sandbox_store",
+      "network autoheal-ssh-sandbox_default",
+    ];
+    const ranSandbox = (failing: string) => {
+      // The machine's resolver is not asked: the stand-in knows of none.
+      writeFileSync(join(root, "bin", "resolvectl"), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+      return ran(SANDBOX, failing, { DOCKER_HOST: OUTER, SANDBOX_START_SECONDS: "1" }, ["autoheal:made-up"]);
+    };
+    const calls = () => readFileSync(join(root, "calls"), "utf8").trim().split("\n");
+    const others = [...SANDBOX.others, ANOTHER_RUN].toSorted();
+
+    it("takes itself down on the engine it was started on, once its variables name the engine inside it", () => {
+      const { status, stderr, left } = ranSandbox("load");
+
+      expect(status).not.toBe(0);
+      expect(calls().some((call) => call.startsWith(`${INNER} load `))).toBe(true);
+      expect(calls().filter((call) => / down /.test(call))).toEqual([
+        expect.stringMatching(new RegExp(`^${OUTER} compose .* down -v --remove-orphans$`)),
+      ]);
+      // Each of its own is then looked for there by name, and nothing else is asked about or removed.
+      expect(calls().filter((call) => / inspect /.test(call))).toEqual(
+        ITS_OWN.map((own) => `${OUTER} ${own.replace(" ", " inspect ")}`),
+      );
+      expect(left.toSorted()).toEqual(others);
+      expect(stderr).not.toContain("LEFT BEHIND");
+    });
+
+    it("says what is left there when its removal is refused, beside why it failed in the first place", () => {
+      const { status, stderr, left } = ranSandbox("exec compose-down");
+
+      expect(status).not.toBe(0);
+      expect(stderr).toContain("SANDBOX FAILED: the sandbox engine started");
+      expect(stderr).toContain("LEFT BEHIND: docker compose down did not finish");
+      for (const own of ITS_OWN) expect(stderr).toContain(`LEFT BEHIND: ${own}`);
+      expect(left.toSorted()).toEqual([...others, ...ITS_OWN].toSorted());
+      expect(calls().every((call) => call.startsWith(`${OUTER} `))).toBe(true);
+    });
+
+    it("leaves nothing and reports nothing when its engine never starts", () => {
+      const { status, stderr, left } = ranSandbox("exec");
+
+      expect(status).not.toBe(0);
+      expect(stderr).toContain("SANDBOX FAILED: the sandbox engine started");
+      expect(stderr).not.toContain("LEFT BEHIND");
+      expect(left.toSorted()).toEqual(others);
+    });
   });
 
   describe.each(DRILLS)("$script", (drill) => {

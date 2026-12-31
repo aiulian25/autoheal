@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { heartbeatWith } from "../../../test/support/inventory.js";
 import {
+  PUBLIC_ORIGIN,
   runnerTokenOf,
   startTestControlPlane,
   type TestClient,
@@ -23,12 +24,15 @@ import {
 import {
   DEFAULT_AUTOHEAL_IMAGE,
   HOST_LABEL_MAXIMUM_LENGTH,
+  HOST_STATUS_ACTIVE,
   HOST_STATUS_REVOKED,
+  JOIN_FILE_PARTIAL_SUFFIX,
   JOIN_MESSAGES,
   RUNNER_COMPOSE,
   SECRET_FILE_MODE,
   SETTING_KEYS,
 } from "../../shared/constants.js";
+import { sha256Hex } from "../../shared/hash.js";
 import { decodeEnrolment, decodeJoinCode, encodeJoinCode, newToken } from "../../shared/join-code.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { auditEvents, hosts as hostRows } from "../database/schema.js";
@@ -74,7 +78,7 @@ describe("joining runners", () => {
   });
 
   it("gives a new host one paste: its compose file and a join code with the address and key, and no token", async () => {
-    expect((await admin.get(API_ROUTES.settings)).json<SettingsView>().runnerAddress).toBe("https://localhost:9443");
+    expect((await admin.get(API_ROUTES.settings)).json<SettingsView>().runnerAddress).toBe(`${PUBLIC_ORIGIN}:9443`);
     const enrolled = (
       await admin.post(API_ROUTES.hosts, { label: "Alder", address: "https://192.168.10.83:9443" })
     ).json<EnrolledHostView>();
@@ -355,6 +359,85 @@ describe("joining runners", () => {
       .all()
       .find((event) => event.action === "host.reenrolled");
     expect(audited).toMatchObject({ actorLabel: "admin", targetKind: "host", targetId: host!.id });
+  });
+
+  describe("this machine's runner when its code and the database disagree", () => {
+    const file = () => join(directory, "runner.join");
+    const code = () => decodeJoinCode(readFileSync(file(), "utf8"))!;
+    const rows = () =>
+      controlPlane.services.databaseHandle.database
+        .select({ id: hostRows.id, status: hostRows.status })
+        .from(hostRows)
+        .all();
+    // Joined and reporting as Rowan; revoked when asked.
+    const joined = async (revoked: boolean) => {
+      controlPlane.services.hostsService.ensureLocalRunner(directory);
+      expect((await heartbeat(code().token, "Rowan")).statusCode).toBe(200);
+      const [host] = (await admin.get(API_ROUTES.hosts)).json<HostView[]>();
+      if (revoked) await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: host!.id }));
+      return host!.id;
+    };
+    const asAdmin = async () => {
+      const adminId = (await admin.get(API_ROUTES.assignees)).json<AssignableView>().users[0]!.id;
+      return { userId: adminId, username: "admin", ip: "127.0.0.1", requestId: "test" };
+    };
+
+    it("stays one revoked host when its new code cannot be written, and comes back as it once it can", async () => {
+      const hosts = controlPlane.services.hostsService;
+      const actor = await asAdmin();
+      const hostId = await joined(true);
+      const before = code();
+
+      // Where its new code is written first, something is in the way: the file cannot be replaced.
+      const inTheWay = `${file()}${JOIN_FILE_PARTIAL_SUFFIX}`;
+      mkdirSync(join(inTheWay, "held"), { recursive: true });
+      expect(() => hosts.reenrollLocalRunner(actor, directory)).toThrow();
+      expect(code()).toEqual(before);
+      expect(hosts.localHost(directory)).toEqual({ hostId, revoked: true });
+      hosts.ensureLocalRunner(directory);
+      expect(rows()).toEqual([{ id: hostId, status: HOST_STATUS_REVOKED }]);
+
+      rmSync(inTheWay, { recursive: true });
+      expect(hosts.reenrollLocalRunner(actor, directory)).toMatchObject({ id: hostId });
+      hosts.ensureLocalRunner(directory);
+      expect((await heartbeat(code().token)).statusCode).toBe(200);
+      expect(rows()).toEqual([{ id: hostId, status: HOST_STATUS_ACTIVE }]);
+    });
+
+    it("gives the same host a new code where its token changed and its code never did", async () => {
+      const hostId = await joined(false);
+      const before = code();
+      // As an earlier version left a new token whose file was never written.
+      controlPlane.services.databaseHandle.database
+        .update(hostRows)
+        .set({ tokenHash: sha256Hex(newToken()) })
+        .where(eq(hostRows.id, hostId))
+        .run();
+      expect(controlPlane.services.hostsService.localHost(directory)).toEqual({ hostId, revoked: false });
+      const logged = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+      controlPlane.services.hostsService.ensureLocalRunner(directory);
+      expect(logged.mock.calls.flat().join("\n")).toContain(JOIN_MESSAGES.localRunnerRejoined);
+      expect(code().token).not.toBe(before.token);
+      expect(code()).toEqual({ ...before, token: code().token });
+      expect((await heartbeat(code().token)).statusCode).toBe(200);
+      expect(rows()).toEqual([{ id: hostId, status: HOST_STATUS_ACTIVE }]);
+    });
+
+    it("comes back as the same host where its code changed and the database did not", async () => {
+      const hosts = controlPlane.services.hostsService;
+      const actor = await asAdmin();
+      const hostId = await joined(true);
+      // As a code written whose database change was not kept.
+      writeFileSync(file(), encodeJoinCode({ ...code(), token: newToken() }));
+      expect(hosts.localHost(directory)).toEqual({ hostId, revoked: true });
+      hosts.ensureLocalRunner(directory);
+      expect(rows()).toEqual([{ id: hostId, status: HOST_STATUS_REVOKED }]);
+
+      expect(hosts.reenrollLocalRunner(actor, directory)).toMatchObject({ id: hostId });
+      expect((await heartbeat(code().token)).statusCode).toBe(200);
+      expect(rows()).toEqual([{ id: hostId, status: HOST_STATUS_ACTIVE }]);
+    });
   });
 
   it("says there is no runner of this machine to add again where none joined through the volume", async () => {

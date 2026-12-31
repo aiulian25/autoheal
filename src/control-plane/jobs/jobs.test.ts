@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   startTestControlPlane,
@@ -17,12 +18,15 @@ import {
   type TaskSummaryView,
 } from "../../shared/api.js";
 import {
+  JOB_IDS_PER_ASK,
+  JOB_LIST_LIMIT,
   BYTES_PER_GIBIBYTE,
   AUTOHEAL_ASSESSMENT,
   AUTOHEAL_TEXT,
   HEARTBEAT_INTERVAL_MILLISECONDS,
   JOB_ANSWER_MILLISECONDS,
   JOB_EXPIRY_MILLISECONDS,
+  JOB_ACTION,
   JOB_OUTCOMES,
   JOB_OUTPUT_EVENT_MILLISECONDS,
 } from "../../shared/constants.js";
@@ -150,6 +154,30 @@ describe("container actions", () => {
     expect((await answer(job.id, restarted)).statusCode).toBe(204);
     expect((await answer(job.id, { ...restarted, succeeded: false })).statusCode).toBe(409);
     expect(heard).toEqual([true]);
+  });
+
+  it("gives the jobs asked for by id, past the latest the list shows, and only this host's", async () => {
+    expect((await ask("whoami", { action: "restart" })).statusCode).toBe(200);
+    const first = (await admin.get(`${API_ROUTES.jobs}?hostId=${hostId}`)).json<JobView[]>()[0]!;
+    const sqlite = controlPlane.services.databaseHandle.sqlite;
+    const later = sqlite.prepare(
+      "INSERT INTO jobs (id, host_id, container_name, action, status, created_at, expires_at) VALUES (?, ?, 'whoami', 'restart', 'succeeded', ?, ?)",
+    );
+    for (let newer = 1; newer <= JOB_LIST_LIMIT; newer += 1) {
+      const at = controlPlane.clock.now + newer;
+      later.run(randomUUID(), hostId, at, at);
+    }
+    const listed = (await admin.get(`${API_ROUTES.jobs}?hostId=${hostId}`)).json<JobView[]>();
+    expect(listed.map(({ id }) => id)).not.toContain(first.id);
+
+    const byIds = (ids: string[], host = hostId) =>
+      admin.get(
+        `${API_ROUTES.jobs}?${new URLSearchParams({ [JOB_QUERY.hostId]: host, [JOB_QUERY.ids]: ids.join(",") })}`,
+      );
+    expect((await byIds([first.id])).json<JobView[]>().map(({ id }) => id)).toEqual([first.id]);
+    expect((await byIds([first.id], randomUUID())).json<JobView[]>()).toEqual([]);
+    const tooMany = Array.from({ length: JOB_IDS_PER_ASK + 1 }, () => randomUUID());
+    expect((await byIds(tooMany)).statusCode).toBe(400);
   });
 
   describe("what waited for a person about a container", () => {
@@ -307,6 +335,54 @@ describe("container actions", () => {
       outcome: JOB_OUTCOMES.unreadable,
     });
     expect((await takeWork()).jobs).toEqual([]);
+  });
+
+  describe("a job whose stored details do not read", () => {
+    const prepare = (sql: string) => controlPlane.services.databaseHandle.sqlite.prepare(sql);
+    const idOf = (containerName: string) =>
+      (prepare("SELECT id FROM jobs WHERE container_name = ?").get(containerName) as { id: string }).id;
+    const statusOf = (id: string) => prepare("SELECT status, outcome FROM jobs WHERE id = ?").get(id);
+    const failedUnread = { status: "failed", outcome: JOB_OUTCOMES.unreadable };
+
+    it("fails alone, delivers the one beside it once, and leaves the history readable with the stored text kept", async () => {
+      for (const name of ["paperless", "whoami", "postgres"])
+        expect((await ask(name, { action: "restart" })).statusCode).toBe(200);
+      const [packages, stack] = [idOf("paperless"), idOf("postgres")];
+      // As damaged rows would read: text that is not JSON where the packages and the stack are kept.
+      const damagedPackages = '["openssl",';
+      prepare("UPDATE jobs SET action = ?, packages_json = ? WHERE id = ?").run(
+        JOB_ACTION.upgradePackages,
+        damagedPackages,
+        packages,
+      );
+      prepare("UPDATE jobs SET action = ?, stack_json = ? WHERE id = ?").run(JOB_ACTION.stackUp, '{"project":', stack);
+
+      const work = await takeWork();
+      expect(work.jobs.map((job) => job.containerName)).toEqual(["whoami"]);
+      expect(statusOf(packages)).toEqual(failedUnread);
+      expect(statusOf(stack)).toEqual(failedUnread);
+      expect((await takeWork()).jobs).toEqual([]);
+
+      const history = await admin.get(`${API_ROUTES.jobs}?hostId=${hostId}`);
+      expect(history.statusCode, history.body).toBe(200);
+      expect(history.json<JobView[]>()).toHaveLength(3);
+      expect(prepare("SELECT packages_json AS kept FROM jobs WHERE id = ?").get(packages)).toEqual({
+        kept: damagedPackages,
+      });
+    });
+
+    it("is never sent asking for no packages in place of a list that does not fit", async () => {
+      expect((await ask("whoami", { action: "restart" })).statusCode).toBe(200);
+      const job = idOf("whoami");
+      prepare("UPDATE jobs SET action = ?, packages_json = ? WHERE id = ?").run(
+        JOB_ACTION.upgradePackages,
+        JSON.stringify({ openssl: true }),
+        job,
+      );
+
+      expect((await takeWork()).jobs).toEqual([]);
+      expect(statusOf(job)).toEqual(failedUnread);
+    });
   });
 
   it("keeps partial-stop recovery details in failed job history", async () => {
@@ -847,6 +923,205 @@ describe("container actions", () => {
       await workerWith({ decision: "hold", reason: "Still a database." }).run();
       expect((await takeWork()).jobs.map((job) => job.action)).toEqual(["update"]);
       expect((await detail(task.id)).comments.at(-1)?.body).toContain("Updating as asked");
+    });
+
+    describe("a task that comes back for another image after Autoheal held the one before", () => {
+      const NEXT_IMAGE = { ...update, remoteDigest: `sha256:${"7".repeat(64)}` };
+      const giveToAutoheal = (taskId: string) =>
+        admin.request({
+          method: "PATCH",
+          url: apiPath(API_ROUTES.task, { taskId }),
+          payload: { assignee: { kind: "agent", id: "autoheal" } },
+        });
+      const reported = (whoami: Partial<ContainerSnapshot>) =>
+        report([
+          containerSnapshot({ name: "paperless" }),
+          containerSnapshot({ name: "whoami", updatePolicy: "auto", ...whoami }),
+          containerSnapshot({ name: "postgres", update, updatePolicy: "off" }),
+        ]);
+      // Held, then nothing left to update, so the task is cleared; then another image for the same container.
+      const heldThenBack = async () => {
+        const task = await whoamiTask();
+        await workerWith({ decision: "hold", reason: "A database on a moving tag." }).run();
+        await reported({});
+        await controlPlane.services.detectorService.run();
+        expect((await detail(task.id)).status).toBe("done");
+        await reported({ update: NEXT_IMAGE });
+        const back = await whoamiTask();
+        expect(back.id).toBe(task.id);
+        return back;
+      };
+
+      it("asks about the new image, and holds it, instead of taking the earlier hold for a person's yes", async () => {
+        const task = await heldThenBack();
+
+        await workerWith({ decision: "hold", reason: "Still a database." }).run();
+
+        expect((await takeWork()).jobs).toEqual([]);
+        const held = await detail(task.id);
+        expect(held.comments.at(-1)?.body).toBe("Holding this update for you: Still a database.");
+        expect(held.assignee).toMatchObject({ kind: "user", name: "admin" });
+      });
+
+      it("shows no advice from the image before until the new one is assessed", async () => {
+        const task = await heldThenBack();
+
+        expect((await openTasks()).find(({ id }) => id === task.id)?.advice ?? null).toBeNull();
+      });
+
+      it("still updates when a person gives it back after this hold", async () => {
+        const task = await heldThenBack();
+        await workerWith({ decision: "hold", reason: "Still a database." }).run();
+
+        await giveToAutoheal(task.id);
+        await workerWith({ decision: "hold", reason: "Still a database." }).run();
+
+        expect((await takeWork()).jobs.map((job) => job.action)).toEqual(["update"]);
+        expect((await detail(task.id)).comments.at(-1)?.body).toContain("Updating as asked");
+      });
+    });
+
+    describe("when something changes while Ollama is still being asked", () => {
+      // An assessor that answers only once let go, as a slow model does.
+      const slowWorker = () => {
+        let answer = (_assessment: Assessment) => {};
+        const asked = new Promise<Assessment>((resolve) => {
+          answer = resolve;
+        });
+        let reached = () => {};
+        const asking = new Promise<void>((resolve) => {
+          reached = resolve;
+        });
+        const worker = new AutohealWorker({
+          tasks: controlPlane.services.tasksService,
+          jobs: controlPlane.services.jobsService,
+          inventory: controlPlane.services.inventoryService,
+          assessor: {
+            assess: async () => {
+              reached();
+              return asked;
+            },
+          },
+          notifier: controlPlane.services.notifier,
+        });
+        return { run: worker.run(), asking, answer };
+      };
+      const GO: Assessment = { decision: "update", reason: "A stateless service." };
+
+      it("starts nothing once the container was set to ask first, and gives the task to a person", async () => {
+        const task = await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+        const chosen = await admin.put(apiPath(API_ROUTES.containerControls, { hostId }), {
+          names: ["whoami"],
+          update: "ask",
+        });
+        expect(chosen.statusCode).toBe(204);
+
+        slow.answer(GO);
+        await slow.run;
+
+        expect((await takeWork()).jobs).toEqual([]);
+        const after = await detail(task.id);
+        expect(after.assignee).toMatchObject({ kind: "user", name: "admin" });
+        expect(after.checkedOut).toBe(false);
+        expect(after.comments.at(-1)?.body).toContain("changed while this was being decided");
+      });
+
+      it("starts nothing once a person took the task, and leaves it as they set it", async () => {
+        const task = await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+        await admin.request({
+          method: "PATCH",
+          url: apiPath(API_ROUTES.task, { taskId: task.id }),
+          payload: {
+            assignee: {
+              kind: "user",
+              id: (await admin.get(API_ROUTES.session)).json<{ user: { id: string } }>().user.id,
+            },
+          },
+        });
+
+        slow.answer(GO);
+        await slow.run;
+
+        expect((await takeWork()).jobs).toEqual([]);
+        const after = await detail(task.id);
+        expect(after.assignee).toMatchObject({ kind: "user", name: "admin" });
+        expect(after.comments.map((comment) => comment.body).join(" ")).not.toContain("changed while");
+      });
+
+      it("starts nothing on an image that is no longer the one it asked about, and asks about the new one next", async () => {
+        const task = await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+        await report([
+          containerSnapshot({ name: "paperless" }),
+          containerSnapshot({
+            name: "whoami",
+            update: { ...update, remoteDigest: `sha256:${"7".repeat(64)}` },
+            updatePolicy: "auto",
+          }),
+          containerSnapshot({ name: "postgres", update, updatePolicy: "off" }),
+        ]);
+
+        slow.answer(GO);
+        await slow.run;
+
+        expect((await takeWork()).jobs).toEqual([]);
+        expect((await detail(task.id)).assignee).toMatchObject({ kind: "agent" });
+        await workerWith({ decision: "hold", reason: "The new one is a database." }).run();
+        expect((await takeWork()).jobs).toEqual([]);
+        expect((await detail(task.id)).comments.at(-1)?.body).toBe(
+          "Holding this update for you: The new one is a database.",
+        );
+      });
+
+      it("still updates when nothing changed meanwhile", async () => {
+        await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+
+        slow.answer(GO);
+        await slow.run;
+
+        expect((await takeWork()).jobs.map((job) => job.action)).toEqual(["update"]);
+      });
+    });
+
+    it("does not take its own reassignment after a hold for a person giving the task back", async () => {
+      const task = await whoamiTask();
+      await workerWith({ decision: "hold", reason: "A database on a moving tag." }).run();
+      // Back in Autoheal's queue by its own hand, as when a container's update choice changes: nobody said yes.
+      controlPlane.services.tasksService.setByAutoheal(task.id, { assignee: { kind: "agent", id: "autoheal" } });
+
+      await workerWith({ decision: "hold", reason: "Still a database." }).run();
+
+      expect((await takeWork()).jobs).toEqual([]);
+      expect((await detail(task.id)).comments.at(-1)?.body).toBe("Holding this update for you: Still a database.");
+    });
+
+    it("asks again when a person hands over a task whose last assessment said to update, which held nothing", async () => {
+      const task = await whoamiTask();
+      controlPlane.services.tasksService.addActivity(
+        task.id,
+        "assessed",
+        { kind: "agent", agent: "autoheal" },
+        { decision: "update", reason: "A stateless service." },
+      );
+      await admin.request({
+        method: "PATCH",
+        url: apiPath(API_ROUTES.task, { taskId: task.id }),
+        payload: { assignee: { kind: "agent", id: "autoheal" } },
+      });
+
+      await workerWith({ decision: "hold", reason: "A database on a moving tag." }).run();
+
+      expect((await takeWork()).jobs).toEqual([]);
+      expect((await detail(task.id)).comments.at(-1)?.body).toBe(
+        "Holding this update for you: A database on a moving tag.",
+      );
     });
 
     it("applies each new image of a container that always takes them, without asking Ollama", async () => {

@@ -7,6 +7,8 @@ import {
   apiPath,
   hasUpdate,
   isStoppable,
+  JOB_IDS_SEPARATOR,
+  JOB_QUERY,
   type ContainerView,
   type HostVolumesView,
   type JobView,
@@ -16,13 +18,13 @@ import {
   CONTAINER_STATE_RUNNING,
   HANDS_OFF,
   JOB_ACTION,
+  JOB_IDS_PER_ASK,
   JOB_STATUS,
   KEPT_ASIDE_ACTIONS,
 } from "../../src/shared/constants.js";
 import { api } from "./api-client.js";
 import { isWaiting } from "./components/container-actions.js";
 import { BULK_REFRESH_MILLISECONDS } from "./constants.js";
-import { hostJobsQuery } from "./queries.js";
 
 /** What the ticked containers can be asked at once, in the order the bar offers it. */
 export const BULK_ACTIONS = [
@@ -68,11 +70,35 @@ export const targetsOf = (action: BulkAction, ticked: readonly ContainerView[]) 
     (container) => changeable(action, container) && container.recovery === undefined && FITS[action](container),
   );
 
-/** How the jobs one bulk action asked for are going, from the host's latest jobs. */
-export function progressOf(jobIds: readonly string[], jobs: readonly JobView[]) {
-  const ended = jobs.filter((job) => jobIds.includes(job.id) && !isWaiting(job));
+/**
+ * How the jobs one bulk action asked for are going, from those jobs as the dashboard last said; all waiting until it
+ * has. One it no longer lists (`unknown`) waits no more: nothing can be said of it.
+ */
+export function progressOf(jobIds: readonly string[], jobs: readonly JobView[] | undefined) {
+  if (jobs === undefined) return { waiting: jobIds.length, succeeded: 0, failed: [], unknown: 0 };
+  const listed = jobs.filter((job) => jobIds.includes(job.id));
+  const ended = listed.filter((job) => !isWaiting(job));
   const failed = ended.filter((job) => job.status !== JOB_STATUS.succeeded);
-  return { waiting: jobIds.length - ended.length, succeeded: ended.length - failed.length, failed };
+  return {
+    waiting: listed.length - ended.length,
+    succeeded: ended.length - failed.length,
+    failed,
+    unknown: jobIds.length - listed.length,
+  };
+}
+
+/** Those jobs, by their ids, a turn of ids at a time: none is lost past the host's latest jobs. */
+export async function jobsOf(hostId: string, jobIds: readonly string[]): Promise<JobView[]> {
+  const turns = Array.from({ length: Math.ceil(jobIds.length / JOB_IDS_PER_ASK) }, (_, turn) =>
+    jobIds.slice(turn * JOB_IDS_PER_ASK, (turn + 1) * JOB_IDS_PER_ASK),
+  );
+  const answers = await Promise.all(
+    turns.map((ids) => {
+      const query = new URLSearchParams({ [JOB_QUERY.hostId]: hostId, [JOB_QUERY.ids]: ids.join(JOB_IDS_SEPARATOR) });
+      return api<JobView[]>("GET", `${API_ROUTES.jobs}?${query}`);
+    }),
+  );
+  return answers.flat();
 }
 
 /** One bulk action asked: the jobs it made, how many containers it was for, and why any could not be asked. */
@@ -131,12 +157,12 @@ export function useBulkAction(hostId: string, onAsked: () => void = () => undefi
   } | null>(null);
   const jobIds = asked?.jobIds ?? [];
   const jobs = useQuery({
-    ...hostJobsQuery(hostId),
+    queryKey: ["bulk-jobs", hostId, jobIds],
+    queryFn: () => jobsOf(hostId, jobIds),
     enabled: jobIds.length > 0,
-    refetchInterval: (query) =>
-      progressOf(jobIds, query.state.data ?? []).waiting > 0 ? BULK_REFRESH_MILLISECONDS : false,
+    refetchInterval: (query) => (progressOf(jobIds, query.state.data).waiting > 0 ? BULK_REFRESH_MILLISECONDS : false),
   });
-  const progress = progressOf(jobIds, jobs.data ?? []);
+  const progress = progressOf(jobIds, jobs.data);
   const ended = jobIds.length > 0 && progress.waiting === 0;
   useEffect(() => {
     if (ended) {
@@ -159,7 +185,9 @@ export function useBulkAction(hostId: string, onAsked: () => void = () => undefi
       const volumes = (queryClient.getQueryData<HostVolumesView>(["host-volumes", hostId])?.volumes ?? [])
         .filter(({ members }) => members.some(({ name }) => removing.has(name)))
         .map(({ name }) => name);
-      setAsked({ action, total: targets.length, projects, volumes, ...answer });
+      // A host's check of every image is one job, whichever rows were ticked: it is counted as one.
+      const total = action === JOB_ACTION.checkUpdates ? answer.jobIds.length : targets.length;
+      setAsked({ action, total, projects, volumes, ...answer });
       onAsked();
       void queryClient.invalidateQueries({ queryKey: ["jobs", hostId] });
     },

@@ -139,7 +139,7 @@ const ollama: OllamaStatusView = {
   loaded: [],
 };
 
-function serve() {
+function serve(more: Record<string, unknown> = {}) {
   const answers: Record<string, unknown> = {
     [API_ROUTES.session]: session,
     [API_ROUTES.board]: board,
@@ -157,6 +157,7 @@ function serve() {
       },
     ],
     [apiPath(API_ROUTES.incident, { incidentId: escalated.id })]: escalated,
+    ...more,
   };
   vi.stubGlobal(
     "fetch",
@@ -177,8 +178,8 @@ function serve() {
 let preferences: ViewPreferences = { views: [], board: null, hostCards: {}, installDomain: null };
 let boardWrites: string[] = [];
 
-function renderBoard() {
-  serve();
+function renderBoard(more: Record<string, unknown> = {}) {
+  serve(more);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(SESSION_QUERY_KEY, session);
   const router = createMemoryRouter([{ path: PATHS.board, element: <BoardPage /> }], {
@@ -218,6 +219,28 @@ describe("the board", () => {
     fireEvent.click(card);
     await waitFor(() => expect(screen.queryByText("tika on Alder")).toBeNull());
     expect(router.state.location.search).toBe("");
+  });
+
+  it("says how many each column holds, and shows the rest of one a page at a time", async () => {
+    const look = (index: number) => ({
+      kind: "task" as const,
+      task: { ...update, id: `n${index}`, number: 100 + index, title: `Look at ${index}`, assignee: null },
+    });
+    renderBoard({
+      [API_ROUTES.board]: {
+        ...board,
+        noticed: Array.from({ length: 30 }, (_, index) => look(index)),
+        totals: { needsYou: 1, autoheal: 1, noticed: 31, done: 0 },
+      },
+      [apiPath(API_ROUTES.boardColumn, { column: "noticed" })]: { cards: [look(30)], total: 31 },
+    });
+    const column = await screen.findByRole("region", { name: TEXT.board.columns.noticed.title });
+    expect(within(column).getByRole("heading").textContent).toContain("31");
+    expect(within(column).queryByText("Look at 30")).toBeNull();
+
+    fireEvent.click(within(column).getByRole("button", { name: TEXT.board.more(1) }));
+    expect(await within(column).findByText("Look at 30")).toBeTruthy();
+    expect(within(column).queryByRole("button", { name: TEXT.board.more(1) })).toBeNull();
   });
 
   it("shows the hosts, Home Assistant and Ollama in one strip above the columns", async () => {

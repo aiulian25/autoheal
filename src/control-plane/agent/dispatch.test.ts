@@ -394,6 +394,34 @@ describe("newer versions handed to the Ollama agent", () => {
     expect(after.status).toBe("done");
   });
 
+  it("opens again a task a person closed about that version when they hand it over, and its runner changes the tag", async () => {
+    await report();
+    await controlPlane.services.detectorService.run();
+    const detected = await taskOf("app", "2.1");
+    const closeByHand = await admin.request({
+      method: "PATCH",
+      url: apiPath(API_ROUTES.task, { taskId: detected!.id }),
+      payload: { status: "done" },
+    });
+    expect(closeByHand.statusCode, closeByHand.body).toBe(200);
+    // Detection leaves it closed while the same version waits: a person's "I know".
+    await controlPlane.services.detectorService.run();
+    const statusOf = async () =>
+      (await admin.get(apiPath(API_ROUTES.task, { taskId: detected!.id }))).json<TaskDetailView>().status;
+    expect(await statusOf()).toBe("done");
+
+    const response = await dispatch("app", "2.1");
+    expect(response.json()).toEqual({ updates: 0, packages: 0, incidents: 0, tags: 1 });
+
+    expect(await statusOf()).not.toBe("done");
+    expect((await taskOf("app", "2.1"))?.assignee).toMatchObject({ kind: "agent" });
+    await vi.waitFor(async () =>
+      expect((await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs).toEqual([
+        expect.objectContaining({ containerName: "app", action: "change_tag", tag: "2.1" }),
+      ]),
+    );
+  });
+
   it.each([
     ["its runner says which", { tagEnding: "recovered" }, "recovered"],
     ["its runner is older and does not say", {}, null],

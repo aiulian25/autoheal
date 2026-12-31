@@ -14,7 +14,7 @@ import {
 import { api } from "../api-client.js";
 import { ErrorNotice, Loading } from "../components/common.js";
 import { ConfirmBand, FACT_TONE, type BandFact } from "../components/confirm-band.js";
-import { isWaiting } from "../components/container-actions.js";
+import { JobProblem, isWaiting, useFollowedJob } from "../components/container-actions.js";
 import { Icon } from "../components/icons.js";
 import { INVENTORY_REFRESH_MILLISECONDS, JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { NewNetworkDialog } from "./new-network.js";
@@ -130,6 +130,12 @@ export function HostNetworks({
   const queryClient = useQueryClient();
   const view = useQuery(networksQuery(host.id));
   const removal = useNetworkRemoval(host.id);
+  // The removal that was accepted, by its own id: a creation or another removal since does not take its place.
+  const removed = useFollowedJob(removal.data);
+  const answered = removed.job !== null && !isWaiting(removed.job);
+  useEffect(() => {
+    if (answered) void queryClient.invalidateQueries({ queryKey: networksKey(host.id) });
+  }, [answered]);
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [opened, setOpened] = useState<string | null>(null);
@@ -189,9 +195,7 @@ export function HostNetworks({
   // Under the bar when the bar asked; else under its row, or by the list's own buttons when that row is not shown.
   const underBar = askedRow === null && asking?.from === ASKED_FROM.bar && band;
   const byButtons = askedRow === null && asking?.from !== ASKED_FROM.bar && band;
-  const lastJob = data.lastJob;
-  const answered = lastJob !== null && removal.data?.id === lastJob.id && !isWaiting(lastJob);
-  const failed = answered && lastJob.status === JOB_STATUS.failed;
+  const succeeded = answered && removed.job?.status === JOB_STATUS.succeeded;
   const removedNames = removal.variables?.names ?? [];
   const stuck = networks.find(
     (network) => removedNames.includes(network.name) && network.members.some((member) => member.running),
@@ -250,14 +254,17 @@ export function HostNetworks({
         </div>
       )}
       {underBar}
-      {answered && (
-        <p className={failed ? "text-danger small" : "small"} role="status">
-          {lastJob.outcome}{" "}
-          {failed && stuck !== undefined && (
-            <button type="button" className="link" onClick={() => setOpened(stuck.name)}>
-              {text.openNetwork}
-            </button>
-          )}
+      {succeeded && (
+        <p className="small" role="status">
+          {removed.job?.outcome}
+        </p>
+      )}
+      <JobProblem job={removed.job} lost={removed.lost} />
+      {answered && !succeeded && stuck !== undefined && (
+        <p className="small">
+          <button type="button" className="link" onClick={() => setOpened(stuck.name)}>
+            {text.openNetwork}
+          </button>
         </p>
       )}
       <div className="table-wrap">
@@ -347,7 +354,6 @@ export function HostNetworks({
         <NewNetworkDialog
           host={host}
           networks={networks}
-          lastJob={lastJob}
           onChanged={() => queryClient.invalidateQueries({ queryKey: networksKey(host.id) })}
           onClose={() => setCreating(false)}
         />

@@ -26,6 +26,7 @@ const run = (overrides: Partial<ReplayRunView> = {}): ReplayRunView => ({
   finishedAt: Date.now(),
   modelName: "qwen3:30b-a3b",
   modelDigest: null,
+  answeredModels: ["qwen3:30b-a3b"],
   draftVersionIds: [],
   incidentCount: 5,
   changedCount: 1,
@@ -156,8 +157,45 @@ describe("trying a model before switching to it", () => {
     expect(model.querySelector("optgroup")?.label).toBe("Other models on Default");
   });
 
+  it("names the model that answered where the default answered in place of the planned one, on the run and each result", async () => {
+    const answered = {
+      incidentId: "i1",
+      containerName: "paperless",
+      originalAction: "restart",
+      originalTarget: "paperless",
+      replayAction: "restart",
+      replayTarget: "paperless",
+      replayDiagnosis: "it stopped",
+      changed: false,
+      error: null,
+      answeredModel: "qwen3:4b-instruct",
+    };
+    serve({
+      [apiPath(API_ROUTES.replay, { replayId: "r1" })]: run({
+        answeredModels: ["qwen3:4b-instruct"],
+        results: [answered],
+      }),
+    });
+    show(apiPath(PATHS.replay, { replayId: "r1" }));
+    expect(await screen.findByText("qwen3:4b-instruct", { selector: "td" })).toBeTruthy();
+    expect(screen.queryByText(/qwen3:30b-a3b/)).toBeNull();
+  });
+
+  it("says a run from before the answering model was kept is known only by the one it was to ask", async () => {
+    serve({ [API_ROUTES.replays]: [run({ answeredModels: null })] });
+    show(PATHS.replays);
+    expect(
+      await screen.findByText("qwen3:30b-a3b, as planned: which model answered was not kept then", { selector: "td" }),
+    ).toBeTruthy();
+  });
+
   it("offers no switch for a run that several servers' models answered", async () => {
-    serve({ [apiPath(API_ROUTES.replay, { replayId: "r1" })]: run({ modelName: "qwen3:4b-instruct, qwen3:30b-a3b" }) });
+    serve({
+      [apiPath(API_ROUTES.replay, { replayId: "r1" })]: run({
+        modelName: "qwen3:4b-instruct, qwen3:30b-a3b",
+        answeredModels: ["qwen3:4b-instruct", "qwen3:30b-a3b"],
+      }),
+    });
     show(apiPath(PATHS.replay, { replayId: "r1" }));
     expect(await screen.findByText(/qwen3:4b-instruct, qwen3:30b-a3b/)).toBeTruthy();
     await expect(

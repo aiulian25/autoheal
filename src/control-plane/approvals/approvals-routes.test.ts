@@ -158,6 +158,83 @@ describe("approvals", () => {
     expect(await work()).toEqual([]);
   });
 
+  describe("a result that arrives after its approval expired", () => {
+    const RESTARTED = { outcome: "Restarted paperless.", verdict: "restarted", executed: true };
+    const ESCALATED = { outcome: "Needs you, nothing was changed.", verdict: "needs you", executed: false };
+    const settledFields = ({ status, verdict, outcome }: IncidentDetailView) => ({ status, verdict, outcome });
+    // Approved, taken by its host, then expired as the host never answered in time.
+    const deliveredThenExpired = async () => {
+      await approve(admin, { choice: "restart" });
+      const [item] = await work();
+      controlPlane.clock.now += APPROVAL_EXPIRY_MILLISECONDS;
+      expect(await work()).toEqual([]);
+      expect((await incident()).status).toBe("awaiting_approval");
+      return item!.id;
+    };
+    const lateResult = async (workItemId: string, result: object) =>
+      expect((await runner("HP", "POST", apiPath(RUNNER_ROUTES.workResult, { workItemId }), result)).statusCode).toBe(
+        204,
+      );
+
+    it.each([
+      ["a success", RESTARTED],
+      ["an escalation", ESCALATED],
+    ])("leaves a dismissal made since as it is on %s, and keeps the result in the trace", async (_case, result) => {
+      const workItemId = await deliveredThenExpired();
+      expect((await approve(admin, { choice: "dismiss", note: "known issue" })).statusCode).toBe(200);
+      const dismissed = settledFields(await incident());
+
+      await lateResult(workItemId, result);
+
+      const current = await incident();
+      expect(settledFields(current)).toEqual(dismissed);
+      expect(current.trace.at(-1)).toMatchObject({ kind: "work_completed" });
+    });
+
+    it("leaves a newer approval to go ahead", async () => {
+      const workItemId = await deliveredThenExpired();
+      expect((await approve(admin, { choice: "restart" })).statusCode).toBe(200);
+
+      await lateResult(workItemId, ESCALATED);
+
+      expect((await incident()).status).toBe("approved");
+      expect(await work()).toHaveLength(1);
+    });
+
+    it("leaves the incident to the newer approval's own result once that one expired too", async () => {
+      const older = await deliveredThenExpired();
+      const newer = await deliveredThenExpired();
+
+      await lateResult(older, RESTARTED);
+      expect((await incident()).status).toBe("awaiting_approval");
+
+      await lateResult(newer, RESTARTED);
+      expect((await incident()).status).toBe("resolved");
+    });
+
+    it("leaves an incident settled since as it is", async () => {
+      const workItemId = await deliveredThenExpired();
+      controlPlane.services.incidentsService.settleUnneeded(incidentId, "paperless is running again.");
+      const settled = settledFields(await incident());
+
+      await lateResult(workItemId, ESCALATED);
+
+      expect(settledFields(await incident())).toEqual(settled);
+    });
+
+    it("decides the incident when nothing came after it", async () => {
+      const workItemId = await deliveredThenExpired();
+
+      await lateResult(workItemId, RESTARTED);
+
+      expect(await incident()).toMatchObject({
+        status: "resolved",
+        verdict: "restarted",
+        outcome: "Restarted paperless.",
+      });
+    });
+  });
+
   it("drops an approval the host did not collect in time and lets a person decide again", async () => {
     await approve(admin, { choice: "restart" });
     controlPlane.clock.now += APPROVAL_EXPIRY_MILLISECONDS;

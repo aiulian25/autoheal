@@ -68,6 +68,8 @@ export const stackRemovalFactsSchema = z.object({
     .default([]),
   // Folders it uses elsewhere, which never go.
   outside: z.array(reportedText()).max(REPORT_LIMITS.containers),
+  // The volumes Compose made for it, which go when its data does where its files still name them.
+  volumes: z.array(reportedText()).max(STACK_LIMITS.volumes).default([]),
 });
 export type StackRemovalFacts = z.infer<typeof stackRemovalFactsSchema>;
 
@@ -179,6 +181,14 @@ export interface StackDriftView extends StackDrift {
 export const stackJobSchema = z.object({
   project: projectName,
   removeData: z.boolean(),
+  // What the person was shown would go with its data. Whatever else would go by the time it runs is not theirs to
+  // have agreed to: the removal is refused. Absent from a request of before this was sent, which agreed to nothing.
+  reviewed: z
+    .object({
+      data: z.array(z.string().max(STACK_LIMITS.pathCharacters)).max(STACK_LIMITS.files),
+      volumes: z.array(z.string().max(STACK_LIMITS.volumeNameCharacters)).max(STACK_LIMITS.volumes),
+    })
+    .optional(),
   reconcile: z.object({ revision: z.string().regex(STACK_DRIFT.revision) }).optional(),
 });
 export type StackJobDetails = z.infer<typeof stackJobSchema>;

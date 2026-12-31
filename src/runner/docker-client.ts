@@ -142,6 +142,8 @@ export interface DockerVolume {
 }
 
 export interface DockerInfo {
+  // The engine's own id: the same from every client that reaches it.
+  ID?: string;
   DockerRootDir?: string;
   DriverStatus?: [string, string][] | null;
   // Since Docker 27: the containerd it uses, the host's own or one it started itself.

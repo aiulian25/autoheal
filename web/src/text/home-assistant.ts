@@ -160,6 +160,14 @@ export const HOME_ASSISTANT_TEXT = {
     logNone: "Home Assistant's log has no errors or warnings now.",
     deadTitle: "Entities your files name that this home does not have",
     deadNone: "Every entity your files name exists.",
+    // Only what was read: a look cut short, or files left unread, says nothing of the rest.
+    deadNoneRead:
+      "Every entity the files it read name exists. Not all of your files were read, so the rest were not checked.",
+    deadPartial: "Not all of your files were read, so there may be more.",
+    deadUnchecked: {
+      no_files: "Not checked: your configuration could not be read this time. Check again.",
+      no_inventory: "Not checked: Home Assistant has not said which entities it has. It needs to be connected.",
+    },
     deadAt: (file: string, line: number) => `${file}, line ${line}`,
     meant: (entity: string) => `did you mean ${entity}?`,
     times: (count: number) => `${count} times`,
@@ -181,6 +189,7 @@ export const HOME_ASSISTANT_TEXT = {
       not_plain: "It is not a plain file",
       too_big: "It is too big to read",
       over_budget: "There was more to read than one look keeps",
+      unreadable: "It could not be read",
     },
     scanIncomplete: {
       time: "The folder was too slow to read all of it in time, so this covers only part of your configuration.",

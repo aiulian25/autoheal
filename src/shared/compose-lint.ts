@@ -9,6 +9,11 @@ const VARIABLE = /(?<!\$)\$(?:\{([A-Za-z_]\w*)(:?[-+?][^}]*)?\}|([A-Za-z_]\w*))/
 const COMPOSE_OWN_VARIABLE = /^(COMPOSE_|DOCKER_)/;
 const MAP_OR_LIST_PAIR = /^(\s*)(- )?(["']?)([A-Za-z_]\w*)\3\s*(:\s|=)\s*(.+?)\s*$/;
 const PASS_THROUGH = /^\s*-\s+["']?([A-Za-z_]\w*)["']?\s*$/;
+// A key whose value is block text on the lines under it, deeper in: `command: |`.
+const OPENS_BLOCK_TEXT = /:\s*[|>][+-]?\s*(#.*)?$/;
+// Where a quote opens a quoted value, by what comes before it: nothing, a list's dash, or a key's colon, a bracket or
+// a comma. Anywhere else, as in `don't`, it is a character of the value.
+const OPENS_QUOTED = /^\s*$|^\s*-\s+$|[:[{,]\s*$/;
 const NEAR_NAME_DISTANCE = 2;
 const INDENT_STEP = 2;
 
@@ -51,16 +56,57 @@ interface Used {
   optional: boolean;
 }
 
+/**
+ * A line as YAML reads it, without its comment: a `#` at the start or after a space, outside a quoted value. Inside
+ * quotes it is the value's own, and Compose reads a variable there as anywhere else.
+ */
+function withoutComment(line: string): string {
+  let quote: string | null = null;
+  for (let at = 0; at < line.length; at += 1) {
+    const character = line[at]!;
+    if (quote === "'") {
+      // Two single quotes are one quote, inside single quotes.
+      if (character === "'" && line[at + 1] === "'") at += 1;
+      else if (character === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (character === "\\") at += 1;
+      else if (character === '"') quote = null;
+      continue;
+    }
+    if ((character === "'" || character === '"') && OPENS_QUOTED.test(line.slice(0, at))) {
+      quote = character;
+      continue;
+    }
+    if (character === "#" && (at === 0 || /\s/.test(line[at - 1]!))) return line.slice(0, at);
+  }
+  return line;
+}
+
+/**
+ * The variables Compose substitutes, each where it is used. A comment substitutes nothing. Block text has no
+ * comments: a `#` there is the text's own, and its variables are substituted like any others.
+ */
 function variablesIn(lines: readonly string[]): Used[] {
-  return lines.flatMap((line, index) =>
-    isBlank(line)
-      ? []
-      : [...line.matchAll(VARIABLE)].map((match) => ({
-          name: match[1] ?? match[3]!,
-          line: index + 1,
-          optional: match[2] !== undefined && !match[2].includes("?"),
-        })),
-  );
+  const used: Used[] = [];
+  let blockTextUnder: number | null = null;
+  for (const [index, line] of lines.entries()) {
+    if (line.trim() === "") continue;
+    const indent = indentOf(line);
+    const inBlockText = blockTextUnder !== null && indent > blockTextUnder;
+    if (!inBlockText) blockTextUnder = null;
+    const read = inBlockText ? line : withoutComment(line);
+    for (const match of read.matchAll(VARIABLE)) {
+      used.push({
+        name: match[1] ?? match[3]!,
+        line: index + 1,
+        optional: match[2] !== undefined && !match[2].includes("?"),
+      });
+    }
+    if (!inBlockText && OPENS_BLOCK_TEXT.test(line)) blockTextUnder = indent;
+  }
+  return used;
 }
 
 // The key a line sits under, for a list item at its parent's own indent as much as a deeper one.
@@ -228,7 +274,7 @@ export function misplacedLine(file: string): OwnIssue | null {
     }
     if (top === undefined || top.indent < indent) levels.push({ indent, key: keyOf(trimmed) });
     else top.key = keyOf(trimmed);
-    if (/:\s*[|>][+-]?\s*(#.*)?$/.test(line)) scalarAt = indent;
+    if (OPENS_BLOCK_TEXT.test(line)) scalarAt = indent;
     previous = { line, index };
   }
   return null;

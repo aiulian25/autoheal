@@ -306,10 +306,12 @@ export function ContainerSettingsEditor({
     refetchOnWindowFocus: false,
   });
   const [draft, setDraft] = useState<ContainerSettings | null>(null);
-  const [jobId, setJobId] = useState<string | null>(null);
+  // The job that was accepted, with the settings it was sent: what is typed after that is no part of it.
+  const [accepted, setAccepted] = useState<{ jobId: string; sent: string } | null>(null);
+  const jobId = accepted?.jobId ?? null;
   const apply = useMutation({
     mutationFn: (settings: ContainerSettings) => api<JobView>("PUT", path, settings),
-    onSuccess: (job) => setJobId(job.id),
+    onSuccess: (job, sent) => setAccepted({ jobId: job.id, sent: JSON.stringify(sent) }),
   });
   const job = useQuery({
     queryKey: ["job", jobId],
@@ -318,13 +320,13 @@ export function ContainerSettingsEditor({
     refetchInterval: (query) =>
       query.state.data !== undefined && !isWaiting(query.state.data) ? false : JOB_REFRESH_MILLISECONDS,
   });
-  // Once the container runs with its new settings, they are read again from it.
+  // Once the container runs with its new settings, they are read again from it. The draft goes only if it is still
+  // what was sent: what was typed since stays, to be applied in its turn.
   const finished = job.data?.status === JOB_STATUS.succeeded;
   useEffect(() => {
-    if (finished) {
-      setDraft(null);
-      void read.refetch();
-    }
+    if (!finished) return;
+    setDraft((latest) => (JSON.stringify(latest) === accepted?.sent ? null : latest));
+    void read.refetch();
   }, [finished]);
   if (read.data === undefined) {
     return read.error ? <ErrorNotice error={read.error} /> : <Loading />;
@@ -362,7 +364,7 @@ export function ContainerSettingsEditor({
         {!changed && <span className="muted small">{text.unchanged}</span>}
       </div>
       {asking.question}
-      <ErrorNotice error={apply.error} />
+      <ErrorNotice error={apply.error ?? job.error} />
       {job.data !== undefined && <LatestJob job={job.data} />}
     </section>
   );

@@ -111,6 +111,40 @@ it("leaves a directory out only on a yes that says what goes, who else's data it
   ).toBeTruthy();
 });
 
+it("takes no review of the mount once another source is mounted at its place, and asks again", async () => {
+  // Reviewed when /srv/docker was mounted there; another directory is mounted at the same place now.
+  const moved: MountCoverage = { ...SHARED, source: "/srv/other" };
+  const sent = serve([REVIEWED]);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const at = (coverage: MountCoverage[]) => (
+    <QueryClientProvider client={client}>
+      <CopyCoverage container={container} coverage={coverage} />
+    </QueryClientProvider>
+  );
+  const view = render(at([OWN, moved]));
+  expect(await within(rowOf("/srv/docker")).findByRole("button", { name: "Review" })).toBeTruthy();
+  expect(within(rowOf("/srv/docker")).queryByText(/^Reviewed/)).toBeNull();
+
+  // Asked about while /srv/other is there, and the source moves again before the yes: that yes is asked anew.
+  fireEvent.click(within(rowOf("/srv/docker")).getByRole("button", { name: "Review" }));
+  expect(screen.getByRole("group", { name: "Leave /srv/docker out of copies?" })).toBeTruthy();
+  view.rerender(at([OWN, { ...SHARED, source: "/srv/third" }]));
+  expect(await within(rowOf("/srv/docker")).findByRole("button", { name: "Review" })).toBeTruthy();
+  expect(screen.queryByRole("group", { name: "Leave /srv/docker out of copies?" })).toBeNull();
+
+  fireEvent.click(within(rowOf("/srv/docker")).getByRole("button", { name: "Review" }));
+  fireEvent.click(
+    within(screen.getByRole("group", { name: "Leave /srv/docker out of copies?" })).getByRole("button", {
+      name: "Leave it out of copies",
+    }),
+  );
+  await waitFor(() =>
+    expect(sent).toEqual([
+      { method: "PUT", url: PATH, body: { target: "/srv/docker", source: "/srv/third", kind: "shared_directory" } },
+    ]),
+  );
+});
+
 it("says who reviewed one that is left out, that its own data inside is still copied, and covers it again", async () => {
   const sent = serve([REVIEWED]);
   show([OWN, { ...SHARED, leftOut: true }]);

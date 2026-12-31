@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type ContainerView, type JobView, type SessionView } from "../../../src/shared/api.js";
 import type { StackAnswer, StackCheck, StackDriftView } from "../../../src/shared/stacks.js";
-import { SESSION_QUERY_KEY } from "../constants.js";
+import { SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { ComposePanel } from "./compose-panel.js";
 import { StackHead } from "./stack-head.js";
 
@@ -35,6 +35,9 @@ const files = (hasPrevious = false): StackAnswer => ({
   },
 });
 const CALM: StackCheck = { problem: null, recreate: [], unchanged: ["Wiki"], added: [], removed: [], warnings: [] };
+
+// Long enough for an answer that was let through to have been drawn, had it been taken.
+const LATE_ANSWER_WOULD_SHOW_MILLISECONDS = 50;
 
 let check: StackCheck;
 let saveAnswer: StackAnswer;
@@ -87,6 +90,7 @@ function show(element = <ComposePanel hostId="h1" project="wiki" readOnly={false
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(SESSION_QUERY_KEY, session);
   render(<QueryClientProvider client={client}>{element}</QueryClientProvider>);
+  return client;
 }
 const editor = () => screen.findByRole("textbox", { name: "docker-compose.yml" });
 const edit = async (next: string) => fireEvent.change(await editor(), { target: { value: next } });
@@ -136,6 +140,95 @@ describe("a stack's Compose file", () => {
     expect(jobs).toEqual([]);
   });
 
+  describe("with the file changed on the host while a draft is open", () => {
+    const COMPOSE_PATH = `${FOLDER}/docker-compose.yml`;
+    const ELSEWHERE = COMPOSE.replace("wiki:2", "wiki:4");
+    // The files as a background refresh brings them after someone else saved: another text, another hash.
+    const changedElsewhere = (): StackAnswer => {
+      const now = files();
+      const [compose, ...rest] = now.files!.files;
+      return { ...now, files: { ...now.files!, files: [{ ...compose!, text: ELSEWHERE, hash: "h9" }, ...rest] } };
+    };
+
+    it("saves the draft against the file it was begun from, so the host can refuse it", async () => {
+      const client = show();
+      await edit(NEW_TAG);
+      read = changedElsewhere();
+      client.setQueryData(["stack-files", "h1", "wiki"], read);
+
+      expect(await screen.findByText(TEXT.stacks.compose.overtaken)).toBeTruthy();
+      expect(((await editor()) as HTMLTextAreaElement).value).toBe(NEW_TAG);
+      await waitFor(() => expect(button("Save").disabled).toBe(false));
+      fireEvent.click(button("Save"));
+
+      await waitFor(() => expect(asks.some(({ kind }) => kind === "save")).toBe(true));
+      expect(asks.find(({ kind }) => kind === "save")).toEqual({
+        kind: "save",
+        files: [{ path: COMPOSE_PATH, text: NEW_TAG, hash: "h1" }],
+      });
+    });
+
+    it("shows the host's refusal and keeps the draft", async () => {
+      saveAnswer = { error: "docker-compose.yml changed on the host since it was opened." };
+      const client = show();
+      await edit(NEW_TAG);
+      client.setQueryData(["stack-files", "h1", "wiki"], changedElsewhere());
+      await waitFor(() => expect(button("Save").disabled).toBe(false));
+      fireEvent.click(button("Save"));
+
+      expect(await screen.findByText(/changed on the host since it was opened/)).toBeTruthy();
+      expect(((await editor()) as HTMLTextAreaElement).value).toBe(NEW_TAG);
+    });
+
+    it("says nothing of it for a file with no draft, which simply shows what the host holds", async () => {
+      const client = show();
+      await editor();
+      client.setQueryData(["stack-files", "h1", "wiki"], changedElsewhere());
+
+      await waitFor(async () => expect(((await editor()) as HTMLTextAreaElement).value).toBe(ELSEWHERE));
+      expect(screen.queryByText(TEXT.stacks.compose.overtaken)).toBeNull();
+    });
+  });
+
+  it("keeps what was typed while a save was on its way, begun from the file that save wrote", async () => {
+    const LATER = COMPOSE.replace("wiki:2", "wiki:5");
+    const path = `${FOLDER}/docker-compose.yml`;
+    const written = files(true);
+    const [compose, ...rest] = written.files!.files;
+    saveAnswer = {
+      ...written,
+      files: { ...written.files!, files: [{ ...compose!, text: NEW_TAG, hash: "h7" }, ...rest] },
+    };
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    const saving: { finish?: () => void } = {};
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const body = init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { kind?: string });
+      if (body.kind === "save" && saving.finish === undefined) {
+        await new Promise<void>((resolve) => {
+          saving.finish = () => resolve();
+        });
+      }
+      return answering(url, init);
+    });
+    show();
+    await edit(NEW_TAG);
+    await waitFor(() => expect(button("Save").disabled).toBe(false));
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(saving.finish).toBeDefined());
+
+    await edit(LATER);
+    saving.finish!();
+
+    await waitFor(() => expect(button("Save").disabled).toBe(false));
+    expect(((await editor()) as HTMLTextAreaElement).value).toBe(LATER);
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(asks.filter(({ kind }) => kind === "save")).toHaveLength(2));
+    expect(asks.filter(({ kind }) => kind === "save")[1]).toEqual({
+      kind: "save",
+      files: [{ path, text: LATER, hash: "h7" }],
+    });
+  });
+
   it("offers Discard once a file is edited, and puts the file back", async () => {
     show();
     await editor();
@@ -176,6 +269,69 @@ describe("a stack's Compose file", () => {
     await waitFor(() => expect(jobs).toEqual([{ action: "stack_up", stack: { project: "wiki", removeData: false } }]));
     expect(asks.some(({ kind }) => kind === "save")).toBe(true);
     expect(await screen.findByText("wiki is up")).toBeTruthy();
+  });
+
+  it("asks again once the draft changes under a question, and takes no check that is not of what is on the screen", async () => {
+    // Each check is held until it is answered here, in whatever order.
+    const held: { text: string | undefined; answer: (check: StackCheck | null) => void }[] = [];
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const body = init?.body === undefined ? {} : (JSON.parse(String(init.body)) as Record<string, unknown>);
+      if (url !== ASK || body.kind !== "check") return answering(url, init);
+      asks.push(body);
+      const sent = (body.files as { text: string }[])[0]?.text;
+      const said = await new Promise<StackCheck | null>((answer) => held.push({ text: sent, answer }));
+      return said === null
+        ? new Response(JSON.stringify({ error: "internal" }), { status: 500 })
+        : new Response(JSON.stringify({ error: null, check: said }), { status: 200 });
+    });
+    const checkOf = (text: string | undefined) => waitFor(() => held.find((each) => each.text === text)!.answer);
+    const changing = { ...CALM, recreate: ["Wiki"], unchanged: [] };
+    const nothingWritten = () => {
+      expect(asks.some(({ kind }) => kind === "save")).toBe(false);
+      expect(jobs).toEqual([]);
+    };
+    show();
+
+    // The files as they are change no container, and Recreate asks saying so.
+    (await checkOf(undefined))(CALM);
+    await waitFor(() => expect(button("Recreate").disabled).toBe(false));
+    fireEvent.click(button("Recreate"));
+    expect(within(asked("Recreate wiki?")).getByRole("note").textContent).toBe(TEXT.stacks.ask.nothingChanges);
+
+    // A tag is edited under the question: it goes at once, with what the old check said, before any new check.
+    await edit(NEW_TAG);
+    expect(screen.queryByRole("group", { name: /wiki\?$/ })).toBeNull();
+    expect(screen.queryByText(TEXT.stacks.compose.nothingToDo)).toBeNull();
+    expect(button("Save and recreate").disabled).toBe(true);
+    expect(button("Save").disabled).toBe(true);
+
+    // A second edit follows before the first one's check is answered; its own check then fails.
+    const first = await checkOf(NEW_TAG);
+    const SECOND = COMPOSE.replace("wiki:2", "wiki:4");
+    await edit(SECOND);
+    (await checkOf(SECOND))(null);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    // The first one's answer comes late, saying nothing changes: it is of another text, and is not taken.
+    first(CALM);
+    await new Promise((resolve) => setTimeout(resolve, LATE_ANSWER_WOULD_SHOW_MILLISECONDS));
+    expect(screen.queryByText(TEXT.stacks.compose.nothingToDo)).toBeNull();
+    expect(button("Save and recreate").disabled).toBe(true);
+    nothingWritten();
+
+    // Only a check of what is there now opens the way again, and the question says what that check found.
+    const THIRD = COMPOSE.replace("wiki:2", "wiki:5");
+    await edit(THIRD);
+    (await checkOf(THIRD))(changing);
+    await waitFor(() => expect(button("Save and recreate").disabled).toBe(false));
+    nothingWritten();
+    fireEvent.click(button("Save and recreate"));
+    const question = asked("Save and recreate wiki?");
+    expect(within(question).getByText("recreate Wiki")).toBeTruthy();
+    fireEvent.click(within(question).getByRole("button", { name: "Save and recreate" }));
+
+    await waitFor(() => expect(jobs).toHaveLength(1));
+    expect(asks.find(({ kind }) => kind === "save")).toMatchObject({ files: [{ text: THIRD }] });
   });
 
   it("rebuilds one that builds its images only once it is said yes to", async () => {
@@ -306,6 +462,78 @@ describe("a stack's row", () => {
     );
   });
 
+  describe("opened to update, against each image's last check", () => {
+    const checked = (name: string, update: Partial<ContainerView["update"]>, database = false) =>
+      container({
+        name,
+        update: { status: "current", checkedAt: 1, policy: "ask", remote: null, reason: null, ...update },
+        byItself: { updateLock: database ? "database" : null },
+      } as Partial<ContainerView>);
+    const openUpdate = async () => fireEvent.click(await screen.findByRole("button", { name: "Update stack wiki" }));
+    const rowOf = (name: string) => screen.getByText(name, { selector: ".network-panel-row .mono" }).closest("div")!;
+
+    it("does not call the images up to date when none was checked with success, and says each one's state", async () => {
+      show(
+        head([
+          checked("Wiki", { status: null, checkedAt: null }),
+          checked("Wiki-DB", { reason: "The registry did not answer." }),
+          checked("Wiki-Cache", { policy: "off" }),
+        ]),
+      );
+      await openUpdate();
+
+      expect(screen.queryByText(/up to date/)).toBeNull();
+      expect(screen.getByText(TEXT.containerImages.notChecked(1))).toBeTruthy();
+      expect(screen.getByText(TEXT.containerImages.checkFailed(1))).toBeTruthy();
+      expect(within(rowOf("Wiki")).getByText("not checked yet")).toBeTruthy();
+      expect(within(rowOf("Wiki-DB")).getByText("could not be checked")).toBeTruthy();
+      expect(within(rowOf("Wiki-Cache")).getByText("updates off")).toBeTruthy();
+    });
+
+    it("says they are up to date when each was checked and found so", async () => {
+      show(head([checked("Wiki", {}), checked("Wiki-DB", {})]));
+      await openUpdate();
+
+      expect(screen.getByText(new RegExp(`^${TEXT.containerImages.allCurrent}`))).toBeTruthy();
+      expect(within(rowOf("Wiki")).getByText("up to date")).toBeTruthy();
+    });
+
+    it("counts and sends only what waits now, as the rows change under an open panel", async () => {
+      const waits = { status: "available" as const };
+      const shown = render(
+        <QueryClientProvider client={new QueryClient()}>
+          {head([checked("Wiki", waits), checked("Wiki-Cache", waits), checked("Wiki-DB", waits, true)])}
+        </QueryClientProvider>,
+      );
+      await openUpdate();
+      // Databases wait to be ticked; the two others are ticked already.
+      expect(button("Update 2 containers").disabled).toBe(false);
+
+      // A refresh finds the cache updated by someone else, and another container now waits.
+      shown.rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          {head([
+            checked("Wiki", waits),
+            checked("Wiki-Cache", {}),
+            checked("Wiki-DB", waits, true),
+            checked("Wiki-Worker", waits),
+          ])}
+        </QueryClientProvider>,
+      );
+      expect(within(rowOf("Wiki-Cache")).getByText("up to date")).toBeTruthy();
+      expect(button("Update 2 containers")).toBeTruthy();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Update Wiki-Worker" }));
+      expect(button("Update 1 container")).toBeTruthy();
+    });
+
+    it("says nothing against a data copy on a host reached over SSH: what is reviewed says what is copied", async () => {
+      show(head([checked("Wiki", { status: "available" })]));
+      await openUpdate();
+
+      expect(screen.queryByText(/cannot keep a data copy/)).toBeNull();
+    });
+  });
+
   it("stops one whose only life is a member Docker keeps starting again", async () => {
     show(head([container({ state: "restarting" }), container({ name: "Cache", state: "exited" })]));
     fireEvent.click(await screen.findByRole("button", { name: "Stop stack wiki" }));
@@ -340,6 +568,7 @@ describe("a stack's row", () => {
         data: [{ path: `${FOLDER}/db`, sizeBytes: 1_200_000_000 }],
         kept: [],
         outside: ["/mnt/storage"],
+        volumes: [],
       },
     };
     show(head([container({})]));
@@ -367,6 +596,7 @@ describe("a stack's row", () => {
           { path: `${FOLDER}/odd`, why: "unresolved", usedBy: [] },
         ],
         outside: [],
+        volumes: [],
       },
     };
     show(head([container({})]));
@@ -375,17 +605,27 @@ describe("a stack's row", () => {
     expect(screen.getByText(/odd · could not be confirmed as only its own/)).toBeTruthy();
   });
 
-  it("removes data only when picked", async () => {
+  it("removes data only when picked, and sends exactly what it showed would go", async () => {
     read = {
       error: null,
-      removal: { containers: ["Wiki"], networks: [], sharedNetworks: [], data: [], kept: [], outside: [] },
+      removal: {
+        containers: ["Wiki"],
+        networks: [],
+        sharedNetworks: [],
+        data: [{ path: `${FOLDER}/db`, sizeBytes: null }],
+        kept: [{ path: `${FOLDER}/media`, why: "shared", usedBy: ["jellyfin"] }],
+        outside: [],
+        volumes: ["wiki_data"],
+      },
     };
     show(head([container({})]));
     fireEvent.click(await screen.findByRole("button", { name: "Remove stack wiki" }));
     fireEvent.click(await screen.findByRole("button", { name: "Remove its data too" }));
+    expect(screen.getByText("wiki_data")).toBeTruthy();
     fireEvent.click(button("Remove the stack and its data"));
+    const reviewed = { data: [`${FOLDER}/db`], volumes: ["wiki_data"] };
     await waitFor(() =>
-      expect(jobs).toEqual([{ action: "stack_remove", stack: { project: "wiki", removeData: true } }]),
+      expect(jobs).toEqual([{ action: "stack_remove", stack: { project: "wiki", removeData: true, reviewed } }]),
     );
   });
 });

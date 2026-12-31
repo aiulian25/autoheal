@@ -2,6 +2,8 @@ import {
   ANSWER_TOKEN_RESERVE,
   CHARACTERS_PER_TOKEN_ESTIMATE,
   ANSWER_SHARE_AT_MOST,
+  REPORT_LIMITS,
+  REPORT_TEXT,
   RUNBOOK_SECTION,
   RUNBOOKS_HEADING,
   RUNBOOKS_IN_PROMPT_CHARACTER_LIMIT,
@@ -63,8 +65,11 @@ export function charactersLeft(contextTokens: number, ...taken: readonly string[
 }
 
 /**
- * The prompt for one incident, trimmed to the model's context: the oldest log lines go first, so
- * the instructions, the added sections and the newest lines always fit and Ollama never has to cut silently.
+ * The prompt for one incident, within the model's context, so Ollama never has to cut it silently. Where everything
+ * fits, it is all there. Where not, the facts of the failure always stay; the failed container's newest log lines have
+ * half of the room left first; then its health check outputs, the notes the dashboard adds and its neighbours' log
+ * lines take what fits, each cut from its oldest end, a note whole or not at all; what is left goes back to its own
+ * logs; and a line says what was left out.
  */
 export function buildPrompt(
   report: IncidentReport,
@@ -72,12 +77,98 @@ export function buildPrompt(
   systemPrompt = SYSTEM_PROMPT,
   sections: readonly string[] = [],
 ): BuiltPrompt {
-  const withoutLogs = renderReport({ ...report, logs: "" }, sections);
-  const roomForLogs = charactersLeft(contextTokens, systemPrompt, withoutLogs);
-  const logs = report.logs.length > roomForLogs ? report.logs.slice(report.logs.length - roomForLogs) : report.logs;
   return {
     systemPrompt,
-    userPrompt: renderReport({ ...report, logs }, sections),
+    userPrompt: fittedReport(report, sections, charactersLeft(contextTokens, systemPrompt)),
     promptHash: sha256Hex(systemPrompt),
   };
+}
+
+interface Draft {
+  report: IncidentReport;
+  sections: readonly string[];
+}
+
+/** What was left out of a draft, against the whole report it came from, as the model is told it. */
+function leftOutNote({ report, sections }: Draft, whole: IncidentReport, notes: readonly string[]): string[] {
+  const cut = (kept: string | null | undefined, from: string | null) => (from ?? "") !== (kept ?? "");
+  const healthCut = whole.healthOutputs.filter((output, index) => cut(report.healthOutputs[index], output)).length;
+  const neighbours = whole.neighbours ?? [];
+  const neighbourLogsCut = neighbours.filter((each, index) => cut(report.neighbours?.[index]?.logs, each.logs)).length;
+  const parts = [
+    ...(report.logs.length < whole.logs.length ? [REPORT_TEXT.ownLogsCut(whole.logs.length - report.logs.length)] : []),
+    ...(healthCut > 0 ? [REPORT_TEXT.healthCut(healthCut)] : []),
+    ...(sections.length < notes.length ? [REPORT_TEXT.notesLeftOut(notes.length - sections.length)] : []),
+    ...(neighbourLogsCut > 0 ? [REPORT_TEXT.neighbourLogsCut(neighbourLogsCut)] : []),
+  ];
+  return parts.length === 0 ? [] : [REPORT_TEXT.leftOut(parts)];
+}
+
+// The longest the line saying what was left out can be, with the line break before it: room is kept for it before
+// anything else is fitted.
+const LEFT_OUT_NOTE_ROOM = `\n${REPORT_TEXT.leftOut([
+  REPORT_TEXT.ownLogsCut(Number.MAX_SAFE_INTEGER),
+  REPORT_TEXT.healthCut(REPORT_LIMITS.containers),
+  REPORT_TEXT.notesLeftOut(REPORT_LIMITS.containers),
+  REPORT_TEXT.neighbourLogsCut(REPORT_LIMITS.containers),
+])}`.length;
+
+// The longest end of `text` for which `fits` holds, by halving: what fits with fewer characters fits with more.
+function longestEnd(text: string, fits: (end: string) => boolean): string {
+  let shortest = 0;
+  let longest = text.length;
+  while (shortest < longest) {
+    const middle = Math.ceil((shortest + longest) / 2);
+    if (fits(text.slice(text.length - middle))) shortest = middle;
+    else longest = middle - 1;
+  }
+  return text.slice(text.length - shortest);
+}
+
+function fittedReport(whole: IncidentReport, notes: readonly string[], budget: number): string {
+  const everything = renderReport(whole, notes);
+  if (everything.length <= budget) return everything;
+  const room = budget - LEFT_OUT_NOTE_ROOM;
+  const rendered = (draft: Draft) => renderReport(draft.report, draft.sections).length;
+  const fits = (draft: Draft) => rendered(draft) <= room;
+  // The facts of the failure alone: what it is, how it failed, and who its neighbours are.
+  let draft: Draft = {
+    report: {
+      ...whole,
+      healthOutputs: [],
+      neighbours: whole.neighbours?.map((neighbour) => ({ ...neighbour, logs: null })),
+      logs: "",
+    },
+    sections: [],
+  };
+  const withLogs = (logs: string): Draft => ({ ...draft, report: { ...draft.report, logs } });
+  const half = Math.min(whole.logs.length, Math.max(0, Math.floor((room - rendered(draft)) / 2)));
+  draft = withLogs(longestEnd(whole.logs.slice(whole.logs.length - half), (end) => fits(withLogs(end))));
+  for (const output of whole.healthOutputs) {
+    const withOutput = (end: string): Draft => ({
+      ...draft,
+      report: { ...draft.report, healthOutputs: [...draft.report.healthOutputs, end] },
+    });
+    const end = longestEnd(output, (kept) => fits(withOutput(kept)));
+    if (end !== "") draft = withOutput(end);
+  }
+  for (const note of notes) {
+    const withNote: Draft = { ...draft, sections: [...draft.sections, note] };
+    if (fits(withNote)) draft = withNote;
+  }
+  for (const [index, neighbour] of (whole.neighbours ?? []).entries()) {
+    if (neighbour.logs === null) continue;
+    const withNeighbourLogs = (end: string): Draft => ({
+      ...draft,
+      report: {
+        ...draft.report,
+        neighbours: draft.report.neighbours?.map((each, at) => (at === index ? { ...each, logs: end } : each)),
+      },
+    });
+    const end = longestEnd(neighbour.logs, (kept) => fits(withNeighbourLogs(kept)));
+    if (end !== "") draft = withNeighbourLogs(end);
+  }
+  // What the others left goes back to its own newest lines.
+  draft = withLogs(longestEnd(whole.logs, (end) => fits(withLogs(end))));
+  return renderReport(draft.report, [...draft.sections, ...leftOutNote(draft, whole, notes)]);
 }

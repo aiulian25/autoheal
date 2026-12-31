@@ -51,6 +51,9 @@ export function registerApplicationPlansRoutes(app: FastifyInstance, service: Ap
       ),
     ),
   );
+  app.post(API_ROUTES.applicationBackupRelease, async (request) =>
+    service.release(actorOf(request), parseBody(z.object({ artifactId: z.uuid() }), request.params).artifactId),
+  );
   app.post(API_ROUTES.applicationBackupResume, async (request) =>
     service.resume(actorOf(request), parseBody(z.object({ runId: z.uuid() }), request.params).runId),
   );

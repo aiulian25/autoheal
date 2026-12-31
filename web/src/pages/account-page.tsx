@@ -276,12 +276,15 @@ function TwoStep({ account }: { account: OwnAccountView }) {
 // that keeps it, or else this browser.
 function AddPasskey() {
   const refreshPasskeys = useRefreshPasskeys();
+  const refreshAccount = useRefreshAccount();
   const [open, setOpen] = useState(false);
   const add = useMutation({
     mutationFn: async (code: string) => {
+      // A recovery code is used up by this request, whatever the browser's prompt then comes to: the count of those
+      // left is read again as soon as it has been answered.
       const options = await api<PublicKeyCredentialCreationOptionsJSON>("POST", API_ROUTES.accountPasskeyOptions, {
         code,
-      });
+      }).finally(() => void refreshAccount());
       const response = await makePasskey(options);
       const name = browserName(navigator.userAgent).slice(0, PASSKEY_NAME_CHARACTERS);
       return api<PasskeyView>("POST", API_ROUTES.accountPasskeys, { response, name });

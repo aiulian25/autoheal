@@ -315,9 +315,11 @@ const finishInput = z.object({
 const backupsIn = async (folder: string) =>
   (await readdir(folder).catch(() => [] as string[])).filter((name) => /^\d{8}T\d{6}Z$/.test(name)).toSorted();
 
-async function keepNewest(folder: string, kept: number, protect: string | null = null) {
+// `spared` are never let go of, wherever their names sort: the backup just made, whose name is the host clock's and
+// may sort before older ones after that clock went back, and one being restored.
+async function keepNewest(folder: string, kept: number, spared: readonly (string | null)[]) {
   const all = await backupsIn(folder);
-  for (const old of all.slice(0, Math.max(0, all.length - kept)).filter((name) => name !== protect)) {
+  for (const old of all.slice(0, Math.max(0, all.length - kept)).filter((name) => !spared.includes(name))) {
     await rm(join(folder, old), { recursive: true, force: true });
   }
   // One a crash left half-made is no use to anyone. Only one runs on a host at a time, so none of these is in use.
@@ -339,14 +341,17 @@ export async function finish(roots: BackupCopyRoots, raw: unknown) {
   const parent = join(roots.backups, input.parent);
   const final = join(parent, input.manifest.id);
   await rename(unfinished, final);
-  await keepNewest(parent, CONTAINER_BACKUP.kept, input.protect);
+  await keepNewest(parent, CONTAINER_BACKUP.kept, [input.manifest.id, input.protect]);
+  // Whoever asked acts on this answer, a restore by writing over the data this is the copy of: it is seen to be there.
+  await lstat(join(final, CONTAINER_BACKUP.manifestFile));
   if (!input.copy) return { copyError: null };
   const copyParent = join(roots.copy, input.parent);
   try {
     const copying = join(copyParent, `${CONTAINER_BACKUP.unfinishedPrefix}${input.manifest.id}`);
     await cp(final, copying, { recursive: true });
     await rename(copying, join(copyParent, input.manifest.id));
-    await keepNewest(copyParent, CONTAINER_BACKUP.kept);
+    await keepNewest(copyParent, CONTAINER_BACKUP.kept, [input.manifest.id]);
+    await lstat(join(copyParent, input.manifest.id, CONTAINER_BACKUP.manifestFile));
     return { copyError: null };
   } catch (error) {
     return { copyError: describeError(error) };

@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostView, JobView } from "../../../src/shared/api.js";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
-import { draftOf, type InstallAnswer } from "../../../src/shared/install.js";
+import { draftOf, type InstallAnswer, type InstallCheck } from "../../../src/shared/install.js";
 import type { HostProfile } from "../../../src/shared/protocol.js";
 import { AddContainer } from "./add-container.js";
 
@@ -55,9 +55,19 @@ const job = (overrides: Partial<JobView> = {}) =>
     ...overrides,
   }) as JobView;
 
+// Long enough for an answer that was let go to have been drawn, had it been taken.
+const LATE_ANSWER_WOULD_SHOW_MILLISECONDS = 50;
+
 let answers: Record<string, unknown>;
 let sent: { url: string; body: unknown }[];
 let jobs: JobView[];
+// A job by its id, the host's jobs, or what else was asked.
+const answerTo = (url: string) => {
+  const byId = /^\/api\/jobs\/([^/?]+)$/.exec(url);
+  if (byId !== null) return jobs.find((each) => each.id === byId[1]);
+  if (url.startsWith("/api/jobs")) return jobs;
+  return answers[url] ?? [];
+};
 
 beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
@@ -77,8 +87,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST" || init?.method === "PUT") sent.push({ url, body: JSON.parse(String(init.body)) });
-      const body = url.startsWith("/api/jobs") ? jobs : (answers[url] ?? []);
-      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify(answerTo(url)), { headers: { "content-type": "application/json" } });
     }),
   );
 });
@@ -315,6 +324,62 @@ it("checks again after a change, in place, and holds Install back while somethin
   expect((screen.getByRole("button", { name: "Install" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
+describe("the checks that let it install", () => {
+  // Each check the form sends waits until the test answers it, in whatever order the test says.
+  const heldChecks = () => {
+    const waiting: ((response: Response) => void)[] = [];
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      url === CHECK ? new Promise<Response>((resolve) => waiting.push(resolve)) : answering(url, init),
+    );
+    return waiting;
+  };
+  const checked = (checks: InstallCheck[]) =>
+    new Response(JSON.stringify({ error: null, draft: null, checks }), {
+      headers: { "content-type": "application/json" },
+    });
+  const installButton = () => screen.getByRole<HTMLButtonElement>("button", { name: "Install" });
+  const wrong: InstallCheck = {
+    key: "folder",
+    ok: false,
+    detail: "/srv/x already holds a Compose file: choose another folder.",
+  };
+
+  it("takes no check made for an earlier edit, however late it answers", async () => {
+    await toReady();
+    const waiting = heldChecks();
+    fireEvent.click(screen.getByRole("button", { name: /^Always/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Never/ }));
+    await waitFor(() => expect(waiting).toHaveLength(2));
+
+    waiting[1]!(checked([wrong]));
+    expect(await screen.findByText(wrong.detail)).toBeTruthy();
+    waiting[0]!(checked([...okChecks]));
+    // The late answer has its turn to land.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(screen.getByText(wrong.detail)).toBeTruthy();
+    expect(installButton().disabled).toBe(true);
+  });
+
+  it("holds Install back when its check cannot be had, until one passes", async () => {
+    await toReady();
+    expect(installButton().disabled).toBe(false);
+    const waiting = heldChecks();
+    fireEvent.click(screen.getByRole("button", { name: /^Always/ }));
+    await waitFor(() => expect(waiting).toHaveLength(1));
+
+    waiting[0]!(new Response("<html>bad gateway</html>", { status: 502 }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(installButton().disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Never/ }));
+    await waitFor(() => expect(waiting).toHaveLength(2));
+    waiting[1]!(checked([...okChecks]));
+    await waitFor(() => expect(installButton().disabled).toBe(false));
+  });
+});
+
 // An app whose own address goes into a setting: the page asks for the domain it is served under.
 const DOMAIN = "Your domain, such as example.com";
 const PREFERENCES = API_ROUTES.accountViewPreferences;
@@ -391,6 +456,59 @@ it("sends no secret values when it installs, then follows the job to done", asyn
   fireEvent.click(screen.getByRole("button", { name: "Install" }));
   expect(await screen.findByText("✓ new is running")).toBeTruthy();
   expect(screen.getByText(/^In Nginx Proxy Manager/)).toBeTruthy();
+});
+
+describe("an answer that arrives after the dialog was closed", () => {
+  // Holds the answer to one address until it is let go.
+  const hold = (held: string) => {
+    let letGo = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (...request: Parameters<typeof fetch>) => {
+      const answer = await answering(...request);
+      if (request[0] === held) await waiting;
+      return answer;
+    });
+    return letGo;
+  };
+  const close = () => fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  const asksOf = (url: string) => sent.filter((each) => each.url === url);
+
+  it("shows an install the host accepted late on the next opening, with its own draft, asked once", async () => {
+    await toReady();
+    const accept = hold(INSTALL);
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(asksOf(INSTALL)).toHaveLength(1));
+    close();
+    accept();
+
+    await waitFor(() => {
+      open();
+      expect(screen.getByText(/You can close this/)).toBeTruthy();
+    });
+    expect(screen.getByRole("heading", { name: /new/ })).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "An app or an image" })).toBeNull();
+    expect(asksOf(INSTALL)).toHaveLength(1);
+  });
+
+  it("leaves the next opening on its empty box when a draft comes for the one before", async () => {
+    show();
+    open();
+    type("ghcr.io/dev/new:1");
+    const draftArrives = hold(DRAFT);
+    fireEvent.click(screen.getByRole("button", { name: /ghcr\.io\/dev\/new:1/ }));
+    await waitFor(() => expect(asksOf(DRAFT)).toHaveLength(1));
+    close();
+    open();
+    draftArrives();
+
+    await waitFor(() => expect(vi.mocked(fetch).mock.results.length).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, LATE_ANSWER_WOULD_SHOW_MILLISECONDS));
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    expect((screen.getByRole("textbox", { name: "An app or an image" }) as HTMLTextAreaElement).value).toBe("");
+  });
 });
 
 it("says what went wrong in its own words, then offers Undo, which asks about the data", async () => {

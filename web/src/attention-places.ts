@@ -20,7 +20,16 @@ import {
   VERDICT_FIXED,
   type TaskResourceKind,
 } from "../../src/shared/constants.js";
-import { isHostPackageTask, isIncident, isTask, isUpdateTask, stillWaits, whatNeedsYou } from "./board.js";
+import {
+  containerOf,
+  drawnUnderUpdates,
+  isHostPackageTask,
+  isIncident,
+  isTask,
+  isUpdateTask,
+  stillWaits,
+  whatNeedsYou,
+} from "./board.js";
 import { ATTENTION_PLACE, type AttentionPlaceKind } from "./constants.js";
 import { diskUsedPercent, fullestDisk } from "./pages/host-dial-values.js";
 
@@ -65,10 +74,12 @@ export interface LookAtPlace {
 export interface PlacesInput {
   board: BoardView;
   hosts: readonly HostView[];
-  containers: readonly ContainerView[];
+  // Null while they are not known, as when they could not be read.
+  containers: readonly ContainerView[] | null;
   // Each host's package view, where it has been read.
   packages: ReadonlyMap<string, HostPackagesView>;
-  homeAssistantUpdates: readonly HomeAssistantUpdateView[];
+  // Null while Home Assistant's own word is not known: not set up, not connected, or not read.
+  homeAssistantUpdates: readonly HomeAssistantUpdateView[] | null;
 }
 
 const HOME_ASSISTANT_RESOURCES: ReadonlySet<TaskResourceKind> = new Set([
@@ -112,9 +123,9 @@ function updateGroupOf(
       (task) =>
         task.hostId === host.id && task.labels.includes(TASK_LABEL.update) && stillWaits(task, input.containers),
     ),
-    containers: input.containers.filter((container) => container.hostId === host.id),
+    containers: (input.containers ?? []).filter((container) => container.hostId === host.id),
     packages: listed,
-    newer: input.containers.filter((container) => container.hostId === host.id && hasNewerVersion(container)),
+    newer: (input.containers ?? []).filter((container) => container.hostId === host.id && hasNewerVersion(container)),
     // The list stands for its updates task; while nothing is listed, the task itself says so.
     hostTasks: hostTasks.filter(
       (task) => task.hostId === host.id && (task.about !== TASK_ABOUT.osUpdates || listed === undefined),
@@ -135,6 +146,14 @@ function rankOf(place: NeedsYouPlace): number {
 }
 
 const placeName = (place: { hostLabel: string | null; kind: string }) => place.hostLabel ?? place.kind;
+
+// An update task whose update is already in: its container's host says so, or Home Assistant does. What cannot be
+// told (the containers or Home Assistant not known, its host gone) is not known to be done.
+function knownDone(task: TaskSummaryView, input: PlacesInput): boolean {
+  if (task.resource?.kind === TASK_RESOURCE.homeAssistant) return input.homeAssistantUpdates?.length === 0;
+  const hostKnown = input.hosts.some((host) => host.id === task.hostId);
+  return hostKnown && input.containers !== null && containerOf(task) !== null && !stillWaits(task, input.containers);
+}
 
 /** Everything for a person, one card for each place it happens on, the most pressing place first. */
 export function needsYouPlaces(input: PlacesInput): NeedsYouPlace[] {
@@ -177,9 +196,22 @@ export function needsYouPlaces(input: PlacesInput): NeedsYouPlace[] {
     const group = updateGroupOf(host, input, updateTasks, hostTasks);
     if (group !== null) placeFor(host.id, ATTENTION_PLACE.host, host.label).updates = group;
   }
-  if (input.homeAssistantUpdates.length > 0) {
+  if ((input.homeAssistantUpdates?.length ?? 0) > 0) {
     const home = placeFor(ATTENTION_PLACE.homeAssistant, ATTENTION_PLACE.homeAssistant, null);
-    home.homeAssistantUpdates = [...input.homeAssistantUpdates];
+    home.homeAssistantUpdates = [...input.homeAssistantUpdates!];
+  }
+  // An update that needs a person but no place draws is ordinary work, unless it is known to be done already. A host's
+  // package list stands for the task about its updates.
+  const drawn = (task: TaskSummaryView) => {
+    const group = places.get(task.hostId ?? "")?.updates ?? null;
+    if (group === null) return false;
+    const behindList = isHostPackageTask(task) && group.packages !== undefined;
+    return group.tasks.includes(task) || group.hostTasks.includes(task) || behindList;
+  };
+  for (const task of needed.filter(drawnUnderUpdates)) {
+    if (drawn(task) || knownDone(task, input)) continue;
+    const kind = task.hostId === null ? hostlessKind(task) : ATTENTION_PLACE.host;
+    placeFor(placeKeyOf(task), kind, task.hostLabel).problems.push(task);
   }
   for (const place of places.values()) place.problems.sort(mostPressingFirst);
   return [...places.values()].sort(

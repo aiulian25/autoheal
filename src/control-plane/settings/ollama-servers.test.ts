@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeOllama } from "../../../test/fakes/fake-ollama.js";
 import {
   runnerTokenOf,
@@ -147,6 +147,56 @@ describe("several Ollama servers, each watching chosen hosts", () => {
     const taken = await admin.post(API_ROUTES.ollamaServers, body());
     expect(taken.statusCode).toBe(409);
     expect(taken.json()).toEqual({ error: "ollama_server_name_taken" });
+  });
+
+  describe("a change still being checked when another tab acts", () => {
+    // The server's check waits until let go, as a slow one does.
+    const holdingTheCheck = () => {
+      let letGo = () => {};
+      second.readsHeldUntil = new Promise<void>((resolve) => {
+        letGo = resolve;
+      });
+      return () => {
+        second.readsHeldUntil = null;
+        letGo();
+      };
+    };
+    const changedActions = async () =>
+      (await admin.get(API_ROUTES.audit))
+        .json<AuditEventView[]>()
+        .filter((event) => event.action === "ollama.server_changed");
+
+    it("is refused once the server was removed meanwhile, saying it is gone, and records no change", async () => {
+      const id = await added();
+      const letGo = holdingTheCheck();
+      const readsBefore = second.reads;
+      const editing = admin.put(apiPath(API_ROUTES.ollamaServer, { serverId: id }), { ...body(), name: "Rowan" });
+      // The edit's own check has begun, and waits.
+      await vi.waitFor(() => expect(second.reads).toBeGreaterThan(readsBefore));
+      expect((await admin.delete(apiPath(API_ROUTES.ollamaServer, { serverId: id }))).statusCode).toBe(204);
+      letGo();
+
+      const edited = await editing;
+      expect(edited.statusCode).toBe(404);
+      expect(edited.json()).toEqual({ error: "ollama_server_not_found" });
+      expect((await servers()).extras).toEqual([]);
+      expect(await changedActions()).toEqual([]);
+    });
+
+    it("is refused once its new name was taken meanwhile", async () => {
+      const id = await added();
+      const letGo = holdingTheCheck();
+      const readsBefore = second.reads;
+      const editing = admin.put(apiPath(API_ROUTES.ollamaServer, { serverId: id }), { ...body(), name: "Mini" });
+      await vi.waitFor(() => expect(second.reads).toBeGreaterThan(readsBefore));
+      expect((await admin.put(API_ROUTES.ollamaDefaultName, { name: "Mini" })).statusCode).toBe(204);
+      letGo();
+
+      const edited = await editing;
+      expect(edited.json()).toEqual({ error: "ollama_server_name_taken" });
+      expect((await servers()).extras.map(({ name }) => name)).toEqual(["Orion2480"]);
+      expect(await changedActions()).toEqual([]);
+    });
   });
 
   it("keeps the review's choice, and forgets it with its server", async () => {

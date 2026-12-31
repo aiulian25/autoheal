@@ -169,7 +169,8 @@ export class Executor {
    * The restarted container is watched for as long as the guard takes its stops for this restart (and so
    * drops their die events), longer while its health check has not passed. A dependency that held is then
    * followed by the container that failed, which has to come back. A stop someone asked for meanwhile is
-   * theirs, not a restart that failed to hold.
+   * theirs, not a restart that failed to hold. One Docker could not be asked about is no fix that held either: it is
+   * back with the person, saying so.
    */
   private async watched(target: string, failed: string): Promise<Outcome> {
     const restartedAt = this.guard.now();
@@ -178,7 +179,7 @@ export class Executor {
       untilSettled(inspect, target, RESTART_VERIFY, RESTART_PROBLEMS, this.wait, this.clock),
     );
     if (problem === undefined) {
-      return restarted;
+      return { outcome: OUTCOMES.notChecked(target), verdict: VERDICT_ESCALATED, executed: true };
     }
     if (problem !== null) {
       return this.guard.stoppedOnPurposeSince(target, restartedAt)
@@ -194,8 +195,11 @@ export class Executor {
     if (notBack === null) {
       return { outcome: OUTCOMES.backAfterDependency(target, failed), verdict: VERDICT_FIXED, executed: true };
     }
-    // It could not look, or someone stopped or changed it meanwhile: the outcome says what was done, no more.
-    if (notBack === undefined || this.guard.stoppedOnPurposeSince(failed, restartedAt)) {
+    if (notBack === undefined) {
+      return { outcome: OUTCOMES.notCheckedBack(target, failed), verdict: VERDICT_ESCALATED, executed: true };
+    }
+    // Someone stopped or changed it meanwhile: the outcome says what was done, no more.
+    if (this.guard.stoppedOnPurposeSince(failed, restartedAt)) {
       return restarted;
     }
     return { outcome: OUTCOMES.notBack(target, failed, notBack), verdict: VERDICT_ESCALATED, executed: true };
@@ -203,7 +207,7 @@ export class Executor {
 
   /**
    * What watching found: null when all is well, what is wrong otherwise, and undefined when Docker could not be
-   * asked. Then the outcome says only what was done, and the log says why.
+   * asked. Then the outcome says what was done and that it was not checked, and the log says why.
    */
   private watching(
     container: string,

@@ -19,44 +19,70 @@ import { Installing } from "./add-container/installing.js";
 
 const text = TEXT.addContainer;
 
+// A spec, whole: checks are of one spec as it stands, and of no other.
+const keyOf = (spec: InstallSpec) => JSON.stringify(spec);
+
 /** Puts a new app on a host: one box, then one screen with everything already filled in. */
 export function AddContainer({ host }: { host: HostView }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<InstallDraft | null>(null);
   const [checks, setChecks] = useState<InstallCheck[]>([]);
-  const [job, setJob] = useState<JobView | null>(null);
+  // The spec last sent to be checked, or last drafted: an answer for any other came too late and is not taken.
+  const asked = useRef<string | null>(null);
+  const answered = (spec: InstallSpec, answer: InstallCheck[]) => {
+    if (keyOf(spec) === asked.current) setChecks(answer);
+  };
+  // Which opening of the dialog this is. An answer asked for in an earlier one is late: it is not shown in this one.
+  const opening = useRef(0);
+  const drafted = (answer: InstallAnswer, askedIn: number) => {
+    if (answer.draft === null || askedIn !== opening.current) return;
+    asked.current = keyOf(answer.draft.spec);
+    setDraft(answer.draft);
+    answered(answer.draft.spec, answer.checks);
+  };
+  // An install the host has accepted, with the draft it was asked from: kept together, so its progress is never
+  // shown beside another draft, or beside none.
+  const [installing, setInstalling] = useState<{ draft: InstallDraft; job: JobView } | null>(null);
   const [own, setOwn] = useState<OwnStart | null>(null);
   useEffect(() => {
     if (open) dialog.current?.showModal();
     else dialog.current?.close();
   }, [open]);
   const close = () => {
+    opening.current += 1;
     setOpen(false);
     setDraft(null);
     setChecks([]);
-    setJob(null);
+    asked.current = null;
+    setInstalling(null);
     setOwn(null);
   };
   const guided = useMutation({
     mutationFn: (compose: string) =>
       api<InstallAnswer>("POST", apiPath(API_ROUTES.hostInstallDraft, { hostId: host.id }), { compose }),
-    onSuccess: (answer) => {
-      if (answer.draft === null) return;
+    onMutate: () => opening.current,
+    onSuccess: (answer, _compose, askedIn) => {
+      if (answer.draft === null || askedIn !== opening.current) return;
       setOwn(null);
-      setDraft(answer.draft);
-      setChecks(answer.checks);
+      drafted(answer, askedIn);
     },
   });
   const check = useMutation({
     mutationFn: (spec: InstallSpec) =>
       api<InstallAnswer>("POST", apiPath(API_ROUTES.hostInstallCheck, { hostId: host.id }), { spec }),
-    onSuccess: (answer) => setChecks(answer.checks),
+    onSuccess: (answer, spec) => answered(spec, answer.checks),
+    // Not checked is not checked: what was shown before is for an earlier edit.
+    onError: (_error, spec) => answered(spec, []),
   });
+  // An install accepted after the dialog was closed is still running on the host: it is kept, with its own draft,
+  // and the next opening shows its progress. Asking again would install it twice.
   const install = useMutation({
-    mutationFn: (spec: InstallSpec) =>
-      api<JobView>("POST", apiPath(API_ROUTES.hostInstall, { hostId: host.id }), { spec }),
-    onSuccess: setJob,
+    mutationFn: (from: InstallDraft) =>
+      api<JobView>("POST", apiPath(API_ROUTES.hostInstall, { hostId: host.id }), {
+        spec: withAddress(from.spec, from.baseUrlVariable, host.health?.address ?? null),
+      }),
+    onSuccess: (job, from) => setInstalling({ draft: from, job }),
   });
   const version = useMutation({
     mutationFn: (composeFile: string) =>
@@ -64,18 +90,17 @@ export function AddContainer({ host }: { host: HostView }) {
         project: draft?.project?.address,
         composeFile,
       }),
-    onSuccess: (answer) => {
-      if (answer.draft !== null) {
-        setDraft(answer.draft);
-        setChecks(answer.checks);
-      }
-    },
+    onMutate: () => opening.current,
+    onSuccess: (answer, _file, askedIn) => drafted(answer, askedIn),
   });
   const changed = (spec: InstallSpec) => {
     if (draft === null) return;
+    asked.current = keyOf(spec);
     setDraft({ ...draft, spec });
     check.mutate(spec);
   };
+  // Fixed for what this render shows: a search left behind by a closed opening still answers with that opening's.
+  const askedIn = opening.current;
   return (
     <>
       <button type="button" className="add-container" onClick={() => setOpen(true)}>
@@ -83,7 +108,7 @@ export function AddContainer({ host }: { host: HostView }) {
         {text.add}
       </button>
       <dialog ref={dialog} className="connect-host add-container-dialog" onClose={close}>
-        {open && own !== null && (
+        {open && own !== null && installing === null && (
           <OwnComposeEditor
             host={host}
             start={own}
@@ -93,32 +118,23 @@ export function AddContainer({ host }: { host: HostView }) {
             onClose={close}
           />
         )}
-        {open && own === null && job === null && draft === null && (
-          <FindApp
-            host={host}
-            onDraft={(answer) => {
-              setDraft(answer.draft);
-              setChecks(answer.checks);
-            }}
-            onOwn={setOwn}
-          />
+        {open && own === null && installing === null && draft === null && (
+          <FindApp host={host} onDraft={(answer) => drafted(answer, askedIn)} onOwn={setOwn} />
         )}
-        {open && job === null && draft !== null && (
+        {open && installing === null && draft !== null && (
           <ReadyToInstall
             host={host}
             draft={draft}
             checks={checks}
             checking={check.isPending || version.isPending}
             onChange={changed}
-            onInstall={() =>
-              install.mutate(withAddress(draft.spec, draft.baseUrlVariable, host.health?.address ?? null))
-            }
+            onInstall={() => install.mutate(draft)}
             onVersion={(file) => version.mutate(file)}
             installing={install.isPending}
           />
         )}
-        {open && job !== null && draft !== null && (
-          <Installing host={host} draft={draft} started={job} onClose={close} />
+        {open && installing !== null && (
+          <Installing host={host} draft={installing.draft} started={installing.job} onClose={close} />
         )}
         <div className="install-errors">
           <ErrorNotice error={check.error ?? install.error ?? version.error ?? guided.error} />

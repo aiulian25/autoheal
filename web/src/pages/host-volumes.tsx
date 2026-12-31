@@ -6,14 +6,16 @@ import {
   VOLUME_STATE,
   isCleanableVolume,
   isRemovableVolume,
+  volumeRemovalConsent,
   volumeState,
+  type VolumeRemoval,
   type VolumeReport,
   type VolumeState,
 } from "../../../src/shared/volumes.js";
 import { api } from "../api-client.js";
 import { ErrorNotice, Loading } from "../components/common.js";
 import { ConfirmBand, FACT_TONE, type BandFact } from "../components/confirm-band.js";
-import { isWaiting } from "../components/container-actions.js";
+import { JobProblem, isWaiting, useFollowedJob } from "../components/container-actions.js";
 import { Icon } from "../components/icons.js";
 import { INVENTORY_REFRESH_MILLISECONDS, JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { chipClassOf, toggled } from "./resource-chips.js";
@@ -49,10 +51,10 @@ const volumesQuery = (hostId: string) => ({
 function useVolumeRemoval(hostId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ names, evenWithData = false }: { names: readonly string[]; evenWithData?: boolean }) =>
+    mutationFn: (volumeRemoval: VolumeRemoval) =>
       api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId }), {
         action: JOB_ACTION.removeVolumes,
-        volumeRemoval: { names, evenWithData },
+        volumeRemoval,
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: volumesKey(hostId) }),
   });
@@ -154,6 +156,12 @@ export function HostVolumes({
   const queryClient = useQueryClient();
   const view = useQuery(volumesQuery(host.id));
   const removal = useVolumeRemoval(host.id);
+  // The removal that was accepted, by its own id: a creation or another removal since does not take its place.
+  const removed = useFollowedJob(removal.data);
+  const answered = removed.job !== null && !isWaiting(removed.job);
+  useEffect(() => {
+    if (answered) void queryClient.invalidateQueries({ queryKey: volumesKey(host.id) });
+  }, [answered]);
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [opened, setOpened] = useState<{ name: string; looking: boolean } | null>(null);
@@ -167,16 +175,16 @@ export function HostVolumes({
     return view.error ? <ErrorNotice error={view.error} /> : <Loading />;
   }
   const volumes = data.volumes;
-  const remove = (names: readonly string[], evenWithData = false) => {
-    removal.mutate({ names, evenWithData });
+  // A yes covers each volume as it was shown: one shown as empty goes only if the host still finds it empty.
+  const remove = (shown: readonly VolumeReport[]) => {
+    removal.mutate(volumeRemovalConsent(shown));
     setTicked(new Set());
     setAsking(null);
   };
   // Nothing to lose goes at once; anything else is asked about first, with the facts.
   const removeOrAsk = (chosen: readonly VolumeReport[], from: AskedRemoval["from"]) => {
-    const names = chosen.map(({ name }) => name);
-    if (chosen.every(isCleanableVolume)) remove(names);
-    else setAsking({ names, from });
+    if (chosen.every(isCleanableVolume)) remove(chosen);
+    else setAsking({ names: chosen.map(({ name }) => name), from });
   };
   if (volumes === null) {
     return (
@@ -217,17 +225,10 @@ export function HostVolumes({
         : {})}
       busy={removal.isPending}
       onCancel={() => setAsking(null)}
-      onConfirm={() =>
-        remove(
-          asked.map(({ name }) => name),
-          true,
-        )
-      }
+      onConfirm={() => remove(asked)}
     />
   );
-  const lastJob = data.lastJob;
-  const answered = lastJob !== null && removal.data?.id === lastJob.id && !isWaiting(lastJob);
-  const failed = answered && lastJob.status === JOB_STATUS.failed;
+  const succeeded = answered && removed.job?.status === JOB_STATUS.succeeded;
   return (
     <section id={SECTION_ID} className="section host-networks" aria-labelledby={TITLE_ID}>
       <div className="row spread panel-filters">
@@ -247,12 +248,7 @@ export function HostVolumes({
         {canChange && (
           <span className="row">
             {cleanable.length > 0 && (
-              <button
-                type="button"
-                className="primary"
-                disabled={removal.isPending}
-                onClick={() => remove(cleanable.map(({ name }) => name))}
-              >
+              <button type="button" className="primary" disabled={removal.isPending} onClick={() => remove(cleanable)}>
                 {text.cleanUp(cleanable.length)}
               </button>
             )}
@@ -282,11 +278,12 @@ export function HostVolumes({
         </div>
       )}
       {askedRow === null && band}
-      {answered && (
-        <p className={failed ? "text-danger small" : "small"} role="status">
-          {lastJob.outcome}
+      {succeeded && (
+        <p className="small" role="status">
+          {removed.job?.outcome}
         </p>
       )}
+      <JobProblem job={removed.job} lost={removed.lost} />
       <div className="table-wrap">
         <div className="table-scroll">
           <table>
@@ -414,7 +411,6 @@ export function HostVolumes({
         <NewVolumeDialog
           host={host}
           volumes={volumes}
-          lastJob={lastJob}
           onChanged={() => queryClient.invalidateQueries({ queryKey: volumesKey(host.id) })}
           onClose={() => setCreating(false)}
         />
@@ -499,7 +495,7 @@ export function VolumesLeftOffer({
           type="button"
           className="danger"
           disabled={removal.isPending}
-          onClick={() => removal.mutate({ names: empty.map(({ name }) => name) })}
+          onClick={() => removal.mutate(volumeRemovalConsent(empty))}
         >
           {text.removeEmpty(empty.length)}
         </button>

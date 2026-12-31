@@ -65,7 +65,16 @@ export class InstallService {
   ): JobView {
     return this.database.transaction(() => {
       const job = this.jobs.request({ kind: "user", actor }, hostId, name, JOB_ACTION.install, null);
-      // Asked twice while one waits, there is one job: it keeps the details it was asked with.
+      // Asked twice while one waits, there is one job: it keeps the details it was asked with. The very same details
+      // asked again are that job. Other details are another install, and are refused: answered with that job, they
+      // would read as accepted, and its result as theirs, though the host was never given them.
+      const waiting = this.database
+        .select({ payload: jobs.installPayload })
+        .from(jobs)
+        .where(eq(jobs.id, job.id))
+        .get();
+      const kept = waiting?.payload == null ? null : this.secretBox.open(waiting.payload);
+      if (kept !== null && kept !== JSON.stringify(details)) throw new DomainError(API_ERRORS.installUnderWay);
       this.database
         .update(jobs)
         .set({

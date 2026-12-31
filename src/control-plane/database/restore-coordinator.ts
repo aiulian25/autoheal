@@ -18,12 +18,17 @@ export class RestoreCoordinator {
   private reconciled = false;
   private stopping = false;
   private closed = false;
+  private restoresEnded = false;
   private restoring: Promise<unknown> | null = null;
   get shuttingDown() {
     return this.stopping;
   }
   get busy() {
     return this.stopping || this.owner !== null;
+  }
+  /** Which database is in place: it changes each time another takes its place. */
+  get databaseGeneration() {
+    return this.generation;
   }
 
   assertCurrent() {
@@ -102,7 +107,7 @@ export class RestoreCoordinator {
     work: () => Promise<Result>,
     timeoutMilliseconds = RESTORE_DRAIN_MILLISECONDS,
   ): Promise<Result> {
-    if (this.busy) throw new DomainError(API_ERRORS.restoreBusy);
+    if (this.busy || this.restoresEnded) throw new DomainError(API_ERRORS.restoreBusy);
     const owner = Symbol();
     this.owner = owner;
     this.reconciled = false;
@@ -142,6 +147,24 @@ export class RestoreCoordinator {
     return operation;
   }
 
+  /**
+   * The first step of a shutdown, before any service is stopped: no restore begins from here on, and one under way
+   * runs to its end, whichever way it ends. While a restore holds the database every other call is refused, so a
+   * service stopped then would stop the shutdown instead, with the restore cut off under it.
+   */
+  async endRestores() {
+    this.restoresEnded = true;
+    await this.restoreOver();
+  }
+
+  // A restore that failed has still ended, and put back what it could: its failure is its caller's to hear.
+  private async restoreOver() {
+    await this.restoring?.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
   /** Permanently stop admission, quiesce streams/connectors and drain before SQLite is closed. */
   async shutdown() {
     return this.context.run({ generation: this.generation }, async () => {
@@ -149,7 +172,7 @@ export class RestoreCoordinator {
         this.stopping = true;
         for (const pause of this.paused) pause();
       }
-      await this.restoring;
+      await this.restoreOver();
       while (this.active.size > 0) await Promise.allSettled([...this.active]);
       this.closed = true;
       this.generation += 1;

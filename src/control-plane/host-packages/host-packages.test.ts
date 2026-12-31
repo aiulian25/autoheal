@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   startTestControlPlane,
   runnerTokenOf,
@@ -19,6 +19,7 @@ import {
 } from "../../shared/api.js";
 import type { PackageCheck, PackageFacts, WorkResponse } from "../../shared/protocol.js";
 import {
+  HOST_PACKAGE_OUTCOMES,
   HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_PACKAGE_FIRST_CHECK_RETRY_MILLISECONDS,
   HOST_PACKAGE_QUIET_MILLISECONDS,
@@ -270,6 +271,85 @@ describe("a host's own packages", () => {
     expect(await takeWork()).toEqual([expect.objectContaining({ action: "check_packages", requestedBy: "Autoheal" })]);
   });
 
+  describe("an upgrade that ends while a maintenance window holds the host", () => {
+    const WINDOW_MILLISECONDS = 60_000;
+    // A runner that knows maintenance, then a window on the whole host.
+    const maintained = async () => {
+      const supported = await controlPlane.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.heartbeat,
+        payload: {
+          ...heartbeatWith({
+            dryRun: false,
+            host: hostHealth({ bootId: BOOT, uptimeSeconds: 86_400, packages: facts() }),
+          }),
+          maintenanceGeneration: 0,
+        },
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(supported.statusCode).toBe(200);
+      const opened = await admin.post(apiPath(API_ROUTES.hostMaintenance, { hostId }), {
+        containerName: null,
+        reason: "Planned work on the host",
+        expiresAt: controlPlane.clock.now + WINDOW_MILLISECONDS,
+      });
+      expect(opened.statusCode).toBe(200);
+    };
+    const upgradedDuringMaintenance = async () => {
+      await checked();
+      const upgrade = (await ask({ action: "upgrade_packages", packages: ["curl"] })).json<JobView>();
+      await takeWork();
+      await maintained();
+      const result = { succeeded: true, outcome: "Upgraded curl.", output: null };
+      return { upgrade, result, receipt: await answer(upgrade.id, result) };
+    };
+    const hostJobs = async () => (await admin.get(`${API_ROUTES.jobs}?hostId=${hostId}`)).json<JobView[]>();
+    const jobOf = async (jobId: string) => (await hostJobs()).find(({ id }) => id === jobId);
+
+    it("keeps the result, and asks for no check while the window lasts", async () => {
+      const { upgrade, receipt } = await upgradedDuringMaintenance();
+
+      expect(receipt.statusCode).toBe(204);
+      expect(await jobOf(upgrade.id)).toMatchObject({ status: "succeeded", outcome: "Upgraded curl." });
+      expect((await view()).packages.map(({ name }) => name)).not.toContain("curl");
+      controlPlane.services.hostPackages.tick();
+      expect(await takeWork()).toEqual([]);
+    });
+
+    it("takes the same result again without a second job, then checks once when the window is over", async () => {
+      const { upgrade, result } = await upgradedDuringMaintenance();
+
+      expect((await answer(upgrade.id, result)).statusCode).toBe(204);
+      expect(await takeWork()).toEqual([]);
+      controlPlane.clock.now += WINDOW_MILLISECONDS + 1;
+      controlPlane.services.hostPackages.tick();
+      controlPlane.services.hostPackages.tick();
+
+      const work = await takeWork();
+      expect(work.map(({ action }) => action)).toEqual(["check_packages"]);
+      // Answered, it is not asked for again each minute.
+      await answer(work[0]!.id, { succeeded: true, outcome: "Checked.", output: null, packages: CHECK });
+      controlPlane.services.hostPackages.tick();
+      expect(await takeWork()).toEqual([]);
+      expect((await hostJobs()).filter(({ action }) => action === "upgrade_packages")).toHaveLength(1);
+    });
+
+    it("still refuses a result for another reason, rather than taking every refusal for maintenance", async () => {
+      await checked();
+      const upgrade = (await ask({ action: "upgrade_packages", packages: ["curl"] })).json<JobView>();
+      await takeWork();
+      vi.spyOn(controlPlane.services.jobsService, "request").mockImplementation(() => {
+        throw new Error("the database is full");
+      });
+
+      const receipt = await answer(upgrade.id, { succeeded: true, outcome: "Upgraded curl.", output: null });
+      vi.restoreAllMocks();
+
+      expect(receipt.statusCode).toBe(500);
+      expect(await jobOf(upgrade.id)).toMatchObject({ status: "delivered" });
+    });
+  });
+
   it("drops what an upgrade installed as it ends, before the check after it answers", async () => {
     await checked();
     const before = (await view()).packages.map(({ name }) => name);
@@ -291,6 +371,21 @@ describe("a host's own packages", () => {
     await answer(upgrade.id, { succeeded: false, outcome: "Could not upgrade curl.", output: null });
 
     expect((await view()).packages.map(({ name }) => name)).toEqual(before);
+  });
+
+  it("keeps the last check when the next could not list the host's packages, and clears it after a real empty one", async () => {
+    await checked();
+    const before = (await view()).packages.map(({ name }) => name);
+    expect(before.length).toBeGreaterThan(0);
+    expect((await ask({ action: "check_packages" })).statusCode).toBe(200);
+    const [incomplete] = await takeWork();
+
+    const outcome = HOST_PACKAGE_OUTCOMES.checkIncomplete("upgrade", "E: The package lists are damaged");
+    await answer(incomplete!.id, { succeeded: false, outcome, output: "E: The package lists are damaged" });
+
+    expect((await view()).packages.map(({ name }) => name)).toEqual(before);
+    await checked({ ...CHECK, upgradable: [], keptBack: [], removable: [] });
+    expect((await view()).packages).toEqual([]);
   });
 
   it("lists what nothing needs any more, removes it when asked, and checks again", async () => {
@@ -385,6 +480,70 @@ describe("a host's own packages", () => {
     await answer(after!.id, { succeeded: true, outcome: "Checked.", output: null, packages: CHECK });
     controlPlane.services.hostPackages.tick();
     expect(await takeWork()).toEqual([]);
+  });
+
+  describe("tonight's window, known by when it opened", () => {
+    // The host reports, the schedule looks, and what it asked for is taken.
+    const nightlyAt = async (moment: number) => {
+      controlPlane.clock.now = moment;
+      await report();
+      controlPlane.services.hostPackages.tick();
+      return takeWork();
+    };
+    const checkedAs = (jobId: string) =>
+      answer(jobId, { succeeded: true, outcome: "Checked.", output: null, packages: CHECK });
+    const windowFrom = (windowStart: string, windowEnd: string) =>
+      admin.put(API_ROUTES.hostUpdateSettings, { securityInWindow: true, windowStart, windowEnd });
+    // Autoheal's first look at a host without a check: one that finds fixes it could take.
+    const checkedFirstAt = async (moment: number) => {
+      const [first] = await nightlyAt(moment);
+      expect(first).toMatchObject({ action: "check_packages", requestedBy: "Autoheal" });
+      await checkedAs(first!.id);
+    };
+    const expectCheckFirst = async (moment: number) => {
+      const [tonight, ...more] = await nightlyAt(moment);
+      expect(tonight).toMatchObject({ action: "check_packages", requestedBy: "Autoheal" });
+      expect(more).toEqual([]);
+      return tonight!;
+    };
+
+    it("takes no check from before it as tonight's, however recent, and fixes once from its own", async () => {
+      // 02:00 in Lisbon, an hour before the default window.
+      await checkedFirstAt(Date.UTC(2026, 9, 21, 1, 0));
+      const tonight = await expectCheckFirst(Date.UTC(2026, 9, 21, 2, 1));
+      await checkedAs(tonight.id);
+
+      const [fixes] = await nightlyAt(Date.UTC(2026, 9, 21, 2, 2));
+      expect(fixes).toMatchObject({ action: "upgrade_packages", packages: ["openssl", "linux-image-amd64"] });
+      await answer(fixes!.id, { succeeded: true, outcome: "Upgraded openssl, linux-image-amd64.", output: null });
+      const [after] = await takeWork();
+      await checkedAs(after!.id);
+      expect(await nightlyAt(Date.UTC(2026, 9, 21, 2, 30))).toEqual([]);
+    });
+
+    it("knows a window past midnight by the evening it opened", async () => {
+      await windowFrom("23:00", "02:00");
+      // 22:00 in Lisbon on the 21st, an hour before it opens; then half past midnight, inside it.
+      await checkedFirstAt(Date.UTC(2026, 9, 21, 21, 0));
+      const tonight = await expectCheckFirst(Date.UTC(2026, 9, 21, 23, 30));
+      await checkedAs(tonight.id);
+      expect(await nightlyAt(Date.UTC(2026, 9, 21, 23, 31))).toMatchObject([{ action: "upgrade_packages" }]);
+    });
+
+    it("keeps tonight's check as the clocks go back inside the window, and fixes from it", async () => {
+      await windowFrom("00:00", "03:00");
+      // 25 October: open since midnight summer time, 23:00 UTC; a check at 23:10 is tonight's.
+      await checkedFirstAt(Date.UTC(2026, 9, 24, 23, 10));
+      // 02:30 winter time: three and a half hours on, yet the same window.
+      expect(await nightlyAt(Date.UTC(2026, 9, 25, 2, 30))).toMatchObject([{ action: "upgrade_packages" }]);
+    });
+
+    it("takes no check from before it as the clocks go forward inside the window", async () => {
+      await windowFrom("00:00", "03:00");
+      // 28 March 2027: a check at 23:30 on the 27th is before midnight; 02:30 summer time is 01:30 UTC.
+      await checkedFirstAt(Date.UTC(2027, 2, 27, 23, 30));
+      await expectCheckFirst(Date.UTC(2027, 2, 28, 1, 30));
+    });
   });
 
   it("opens the window by UTC for a host that names a time zone this machine does not know", async () => {

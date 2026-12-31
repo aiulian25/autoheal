@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, lt, ne, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, lt, ne, or, type SQL } from "drizzle-orm";
 import {
   API_ERRORS,
   type ApprovalView,
@@ -14,6 +14,7 @@ import {
   DECIDED_BY,
   INCIDENT_CLEARED,
   INCIDENT_LIST_LIMIT,
+  INCIDENT_SCAN_PAGE,
   INCIDENT_MEMORY,
   INCIDENT_OUTCOME_LOST,
   INCIDENT_STATUS,
@@ -42,6 +43,25 @@ export interface IncidentFilters {
   containerName?: string;
   status?: IncidentStatus;
   limit?: number;
+}
+
+// Where a background pass stopped in its turn through the incidents in one status: the last one it was given.
+export interface IncidentPlace {
+  createdAt: number;
+  id: string;
+}
+
+/** A background pass's turns through the incidents in each status: where each stopped, and the page after it. */
+export class IncidentTurns {
+  private readonly stoppedAt = new Map<IncidentStatus, IncidentPlace | null>();
+
+  constructor(private readonly incidents: Pick<IncidentsService, "pageAfter">) {}
+
+  next(status: IncidentStatus): IncidentSummaryView[] {
+    const { page, last } = this.incidents.pageAfter(status, this.stoppedAt.get(status) ?? null);
+    this.stoppedAt.set(status, last);
+    return page;
+  }
 }
 
 const SETTLED_STATUSES: ReadonlySet<string> = new Set([
@@ -465,7 +485,65 @@ export class IncidentsService {
     return row === undefined ? null : (JSON.parse(row.reportJson) as IncidentReport);
   }
 
+  /**
+   * A background pass's next page of the incidents in one status, oldest first and by id among those that began
+   * together: at most INCIDENT_SCAN_PAGE, from just after `after`, or from the oldest again once past the newest.
+   * Taken in turn, the pages reach every one however many newer ones wait, a page at a time, while the API's
+   * newest-first lists keep their limit. `last` is where this page stopped, for the next to start after.
+   */
+  pageAfter(
+    status: IncidentStatus,
+    after: IncidentPlace | null,
+  ): { page: IncidentSummaryView[]; last: IncidentPlace | null } {
+    const rows = this.oldestFirst(status, after);
+    const page = rows.length > 0 || after === null ? rows : this.oldestFirst(status, null);
+    const last = page.at(-1)?.incident;
+    return {
+      page: page.map(({ incident, hostLabel }) => summaryView(incident, hostLabel)),
+      last: last === undefined ? null : { createdAt: last.createdAt, id: last.id },
+    };
+  }
+
+  /** The ids of every incident in one status: for a pass to let go of what it keeps about ones no longer in it. */
+  idsWith(status: IncidentStatus): Set<string> {
+    const rows = this.databaseHandle.database
+      .select({ id: incidents.id })
+      .from(incidents)
+      .where(eq(incidents.status, status))
+      .all();
+    return new Set(rows.map(({ id }) => id));
+  }
+
+  private oldestFirst(status: IncidentStatus, after: IncidentPlace | null) {
+    const later =
+      after === null
+        ? undefined
+        : or(
+            gt(incidents.createdAt, after.createdAt),
+            and(eq(incidents.createdAt, after.createdAt), gt(incidents.id, after.id)),
+          );
+    return this.databaseHandle.database
+      .select({ incident: incidents, hostLabel: hosts.label })
+      .from(incidents)
+      .innerJoin(hosts, eq(hosts.id, incidents.hostId))
+      .where(and(eq(incidents.status, status), later))
+      .orderBy(asc(incidents.createdAt), asc(incidents.id))
+      .limit(INCIDENT_SCAN_PAGE)
+      .all();
+  }
+
   // The API's lists stop at INCIDENT_LIST_LIMIT; a container's timeline asks for more.
+  /** How many incidents are in a status, however many, as the list would show them: none of them is read. */
+  countIn(status: IncidentStatus): number {
+    const [counted] = this.databaseHandle.database
+      .select({ total: count() })
+      .from(incidents)
+      .innerJoin(hosts, eq(hosts.id, incidents.hostId))
+      .where(eq(incidents.status, status))
+      .all();
+    return counted?.total ?? 0;
+  }
+
   list(filters: IncidentFilters = {}, most = INCIDENT_LIST_LIMIT): IncidentSummaryView[] {
     const conditions: SQL[] = [];
     if (filters.hostId !== undefined) {

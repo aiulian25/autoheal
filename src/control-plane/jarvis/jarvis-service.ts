@@ -89,6 +89,7 @@ import {
   NOT_KNOWN_YET,
   planJarvis,
   questionOf,
+  stillHoldsBack,
   type JarvisCandidate,
   type JarvisPlanned,
   type JarvisQuestion,
@@ -578,8 +579,8 @@ export class JarvisService {
     if (url === null || this.connection()?.paused) return;
     this.sending = true;
     try {
-      this.forgetOld();
       const candidates = this.candidates();
+      this.forgetOld(candidates);
       this.followOrDrop(candidates);
       this.retireWhatWasAskedEnough();
       this.tellOverdueOutcomes();
@@ -1361,11 +1362,15 @@ export class JarvisService {
     return { lastHeardAt: heardByAnswerBox ? byLine : byKey, heardByAnswerBox };
   }
 
-  // Only once Jarvis has confirmed something: an automation from before it could confirm would say it all again.
+  /**
+   * Only once Jarvis has shown it confirms: by answering the test question on this connection, or by confirming
+   * something. An automation from before it could confirm would say it all again.
+   */
   private sendAgainWhatWasNotConfirmed() {
     const database = this.databaseHandle.database;
-    const confirms = database.select().from(jarvisItems).where(eq(jarvisItems.status, JARVIS_STATUS.told)).get();
-    if (confirms === undefined) return;
+    const confirmed = () =>
+      database.select().from(jarvisItems).where(eq(jarvisItems.status, JARVIS_STATUS.told)).get() !== undefined;
+    if (!isProven(this.connection()) && !confirmed()) return;
     const before = this.clock() - JARVIS_LIMITS.resendMilliseconds;
     const overdue = database
       .select()
@@ -1509,10 +1514,30 @@ export class JarvisService {
     return plan.packages.filter(({ name, held }) => forPerson.has(name) && !held);
   }
 
-  private forgetOld() {
-    this.databaseHandle.database
-      .delete(jarvisItems)
+  /**
+   * What was said or asked longer ago than messages are kept goes, but for a question that still holds back what it
+   * asked about: a no to an update that still waits unchanged stays a no however long it waits.
+   */
+  private forgetOld(candidates: readonly JarvisCandidate[]) {
+    const database = this.databaseHandle.database;
+    const old = database
+      .select()
+      .from(jarvisItems)
       .where(lt(jarvisItems.createdAt, this.clock() - JARVIS_LIMITS.retentionMilliseconds))
+      .all();
+    const gone = old.filter((item) => {
+      const members = this.membersOf(item);
+      return members === null || !stillHoldsBack({ status: item.status, members }, candidates);
+    });
+    if (gone.length === 0) return;
+    database
+      .delete(jarvisItems)
+      .where(
+        inArray(
+          jarvisItems.id,
+          gone.map(({ id }) => id),
+        ),
+      )
       .run();
   }
 

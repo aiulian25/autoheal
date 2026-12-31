@@ -1,20 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  and,
-  asc,
-  count,
-  countDistinct,
-  desc,
-  eq,
-  inArray,
-  isNull,
-  lt,
-  lte,
-  ne,
-  notInArray,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, not, or, sql } from "drizzle-orm";
 import { API_ERRORS, type NotificationDeliveryView } from "../../shared/api.js";
 import {
   AUDIT_ACTIONS,
@@ -214,6 +199,7 @@ export class DeliveryService {
               ),
             )
             .run();
+          // Waiting, or on its way now: one on its way cannot be called back, but is not sent again whatever it meets.
           this.database
             .update(notificationDeliveries)
             .set({ status: "cancelled", nextAttemptAt: null })
@@ -223,7 +209,7 @@ export class DeliveryService {
                   notificationDeliveries.eventId,
                   older.map(({ id }) => id),
                 ),
-                eq(notificationDeliveries.status, "queued"),
+                inArray(notificationDeliveries.status, ["queued", "sending"]),
               ),
             )
             .run();
@@ -248,14 +234,26 @@ export class DeliveryService {
       .onConflictDoNothing()
       .run();
   }
+  // Alerts with work still to do: a delivery waiting or on its way, or an escalation still to come nobody acknowledged.
+  private outstanding() {
+    const pending = this.database
+      .select({ id: notificationDeliveries.eventId })
+      .from(notificationDeliveries)
+      .where(inArray(notificationDeliveries.status, [...PENDING]));
+    const escalationToCome = and(
+      eq(notificationEvents.escalated, false),
+      isNotNull(notificationEvents.escalateAt),
+      isNull(notificationEvents.acknowledgedAt),
+    );
+    return or(inArray(notificationEvents.id, pending), escalationToCome)!;
+  }
   // How many of one host's alerts still wait to go out; the control plane's own are not counted against a host.
   private waitingFrom(hostId: string | null): number {
     if (hostId === null) return 0;
     return this.database
-      .select({ count: countDistinct(notificationEvents.id) })
+      .select({ count: count() })
       .from(notificationEvents)
-      .innerJoin(notificationDeliveries, eq(notificationDeliveries.eventId, notificationEvents.id))
-      .where(and(eq(notificationEvents.hostId, hostId), inArray(notificationDeliveries.status, [...PENDING])))
+      .where(and(eq(notificationEvents.hostId, hostId), this.outstanding()))
       .get()!.count;
   }
   private prune(now: number) {
@@ -265,14 +263,11 @@ export class DeliveryService {
       .run();
     const total = this.database.select({ count: count() }).from(notificationEvents).get()!.count;
     if (total < DELIVERY_EVENT_LIMIT) return;
-    const pending = this.database
-      .select({ id: notificationDeliveries.eventId })
-      .from(notificationDeliveries)
-      .where(inArray(notificationDeliveries.status, [...PENDING]));
+    // Only alerts with nothing left to do: one whose escalation is still to come is outstanding work, never erased.
     const removable = this.database
       .select({ id: notificationEvents.id })
       .from(notificationEvents)
-      .where(notInArray(notificationEvents.id, pending))
+      .where(not(this.outstanding()))
       .orderBy(asc(notificationEvents.createdAt))
       .limit(total - DELIVERY_EVENT_LIMIT + 1)
       .all();
@@ -435,27 +430,35 @@ export class DeliveryService {
     } catch {
       failure = "unreachable";
     }
-    this.database
+    // Accepted is what happened, even for one cancelled while it was on its way.
+    if (failure === null) {
+      this.database
+        .update(notificationDeliveries)
+        .set({ status: "accepted", acceptedAt: this.clock(), failureCode: null, nextAttemptAt: null })
+        .where(eq(notificationDeliveries.id, delivery.id))
+        .run();
+      return;
+    }
+    const final =
+      attempts >= DELIVERY_ATTEMPT_LIMIT || failure === "not_configured" || failure === "configuration_changed";
+    // Tried again only while still its own: one cancelled while on its way, as a resolution does, stays cancelled.
+    const kept = this.database
       .update(notificationDeliveries)
       .set({
-        status:
-          failure === null
-            ? "accepted"
-            : attempts >= DELIVERY_ATTEMPT_LIMIT || failure === "not_configured" || failure === "configuration_changed"
-              ? "failed"
-              : "queued",
-        acceptedAt: failure === null ? this.clock() : null,
+        status: final ? "failed" : "queued",
+        acceptedAt: null,
         failureCode: failure,
-        nextAttemptAt:
-          failure === null ||
-          attempts >= DELIVERY_ATTEMPT_LIMIT ||
-          failure === "not_configured" ||
-          failure === "configuration_changed"
-            ? null
-            : next,
+        nextAttemptAt: final ? null : next,
       })
-      .where(eq(notificationDeliveries.id, delivery.id))
+      .where(and(eq(notificationDeliveries.id, delivery.id), eq(notificationDeliveries.status, "sending")))
       .run();
+    if (kept.changes === 0) {
+      this.database
+        .update(notificationDeliveries)
+        .set({ failureCode: failure })
+        .where(eq(notificationDeliveries.id, delivery.id))
+        .run();
+    }
   }
   list(filter: { incidentId?: string; limit?: number } = {}): NotificationInbox {
     const routing = this.rules();

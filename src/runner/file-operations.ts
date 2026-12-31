@@ -157,6 +157,7 @@ export class FileOperations {
     [FILE_OPERATION.list]: (request) => this.list(request),
     [FILE_OPERATION.read]: (request) => this.read(request),
     [FILE_OPERATION.write]: (request) => this.write(request),
+    [FILE_OPERATION.create]: (request) => this.write(request, false),
     [FILE_OPERATION.makeFolder]: (request) => this.makeFolder(request),
     [FILE_OPERATION.rename]: (request) => this.rename(request),
     [FILE_OPERATION.remove]: (request) => this.remove(request),
@@ -253,13 +254,18 @@ export class FileOperations {
 
   // A file keeps its owner and mode, and one reached through a link is written where it leads; a new one takes
   // its folder's owner.
-  private async write(request: FileRequest): Promise<FileAnswer> {
+  // Asked not to replace, it writes only where nothing is there: whoever asked did not see what is, as with a file
+  // past the end of a long listing, and has not agreed to lose it.
+  private async write(request: FileRequest, mayReplace = true): Promise<FileAnswer> {
     const { docker } = this.dependencies;
     const content = Buffer.from(request.content ?? "", "base64");
     const path = await this.resolveLinks(request.containerName, request.path);
     const existing = await docker.readEntry(request.containerName, path, 0);
     if (existing !== null && existing.header.type === TAR.types.folder) {
       return failed(FILE_ERRORS.folder(request.path));
+    }
+    if (existing !== null && !mayReplace) {
+      return failed(FILE_ERRORS.exists(request.path));
     }
     const owner = existing ?? (await docker.readEntry(request.containerName, folderOf(path), 0));
     if (owner === null) {

@@ -10,6 +10,7 @@ import {
   HOST_PACKAGE_EXIT_MARK,
   HOST_PACKAGE_LIMIT,
   HOST_PACKAGE_MANAGER,
+  HOST_PACKAGE_OUTCOMES,
   HOST_PACKAGE_SECTION_MARK,
   PACKAGE_ARCHITECTURE_SEPARATOR,
   PACKAGE_ERROR_PREFIXES,
@@ -199,6 +200,32 @@ function parseDnfCheck(sections: Sections): PackageCheck {
       .slice(0, HOST_PACKAGE_LIMIT),
     rebootRequired: rebootRequiredOf(section(HOST_PACKAGE_CHECK_SECTION.reboot)),
   };
+}
+
+// The lists a check cannot do without: what an upgrade would change, and on dnf what is installed. Without one, an
+// empty list would read as a host with nothing to do. The rest may fail as hosts differ, and the check still stands.
+const REQUIRED_SECTIONS: Record<HostPackageManager, readonly string[]> = {
+  [HOST_PACKAGE_MANAGER.apt]: [HOST_PACKAGE_CHECK_SECTION.upgrade],
+  [HOST_PACKAGE_MANAGER.dnf]: [HOST_PACKAGE_CHECK_SECTION.installed, HOST_PACKAGE_CHECK_SECTION.upgrades],
+};
+
+/**
+ * Why the check's log cannot stand for the host's packages: a list it needs that is not there, stopped part way, or
+ * failed, in the package manager's own words. Null when every one answered in full.
+ */
+export function incompleteCheck(manager: HostPackageManager, log: string): string | null {
+  const sections = sectionsOf(log);
+  for (const name of REQUIRED_SECTIONS[manager]) {
+    const section = sections.get(name);
+    if (section === undefined || section.exitCode === null) {
+      return HOST_PACKAGE_OUTCOMES.checkIncomplete(name, HOST_PACKAGE_OUTCOMES.checkCutShort);
+    }
+    if (section.exitCode !== 0) {
+      const problem = problemIn(section.lines.join("\n")) || `exit ${section.exitCode}`;
+      return HOST_PACKAGE_OUTCOMES.checkIncomplete(name, problem);
+    }
+  }
+  return null;
 }
 
 /** What the check's log says, read the way its package manager wrote it. */

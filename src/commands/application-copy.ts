@@ -47,6 +47,8 @@ export interface ApplicationCopyRoots {
   artifact: string;
   program?: string;
   coverage: string;
+  // Files and folders a new backup may hold across all its volumes: the documented limit unless a test gives a smaller one.
+  entries?: number;
 }
 const bounded = (maximum: number) => {
   let bytes = 0;
@@ -92,13 +94,22 @@ async function treeProof(root: string): Promise<string> {
   await visit(root, "");
   return hash.digest("hex");
 }
-async function validateRoots(roots: ApplicationCopyRoots) {
+/**
+ * `entryLimit` counts across all the volumes together, so that a backup spread over many cannot hold, nor keep its
+ * writers stopped for, more than one may; null where no such limit applies.
+ */
+async function validateRoots(roots: ApplicationCopyRoots, entryLimit: number | null) {
   if (!roots.mounts.length || roots.mounts.length > APPLICATION_BACKUPS.mounts)
     throw new Error("Application mount count is unsupported.");
   let bytes = 0;
+  let entries = 0;
+  const countEntry = () => {
+    if (entryLimit !== null && ++entries > entryLimit)
+      throw new Error(`Application data holds more than ${entryLimit.toLocaleString("en")} files and folders.`);
+  };
   for (const root of roots.mounts) {
     if (!(await lstat(root)).isDirectory()) throw new Error("Application backups currently require directory mounts.");
-    bytes += await scanMount(root, APPLICATION_BACKUPS.sourceBytes - bytes);
+    bytes += await scanMount(root, APPLICATION_BACKUPS.sourceBytes - bytes, { onEntry: countEntry });
     if (bytes > APPLICATION_BACKUPS.sourceBytes)
       throw new Error("Application data exceeds the 32 MiB supported limit.");
   }
@@ -122,7 +133,7 @@ async function copyToCheck(path: string, work: string) {
 }
 /** Plaintext batches exist only in the helper's bounded tmpfs; both manifest and payload are age encrypted. */
 export async function captureApplication(roots: ApplicationCopyRoots, recipient: string) {
-  await validateRoots(roots);
+  await validateRoots(roots, roots.entries ?? APPLICATION_BACKUPS.entries);
   const records = [];
   let batchBytes = 0;
   for (const [index, root] of roots.mounts.entries()) {
@@ -183,7 +194,9 @@ export async function restoreApplication(
   sqlite: z.infer<typeof applicationPlanDefinitionSchema>["sqlite"] = null,
   sqliteMountIndex = -1,
 ) {
-  await validateRoots(roots);
+  // The limit across volumes is a new backup's: a backup made when it was each volume's alone still restores, and its
+  // restored tree is still held to each volume's own limit as it is checked.
+  await validateRoots(roots, null);
   const decoder = new Decrypter();
   decoder.addIdentity(identity);
   const decrypted = await decoder.decrypt(

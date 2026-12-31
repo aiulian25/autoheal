@@ -53,6 +53,9 @@ export function RolloutPlan({ hostId }: { hostId: string }) {
     enabled: open,
     queryFn: () => api<ContainerView[]>("GET", API_ROUTES.containers),
   });
+  // Two hosts can run a service of one name on one image: its host tells them apart.
+  const hostLabelOf = (hostId: string) =>
+    containers.data?.find((container) => container.hostId === hostId)?.hostLabel ?? hostId;
   const plans = useQuery({
     queryKey: ["rollouts"],
     enabled: open,
@@ -105,7 +108,7 @@ export function RolloutPlan({ hostId }: { hostId: string }) {
       api(
         "POST",
         apiPath(kind === "hold" ? ROLLOUT_ROUTES.rolloutHold : ROLLOUT_ROUTES.rolloutPromote, { rolloutId: id }),
-        kind === "promote" ? { serviceVerified: verified[id] === cohort } : undefined,
+        kind === "promote" ? { serviceVerified: verified[id] === cohort, cohort } : undefined,
       ),
     onSuccess: () => void cache.invalidateQueries({ queryKey: ["rollouts"] }),
   });
@@ -238,6 +241,8 @@ export function RolloutPlan({ hostId }: { hostId: string }) {
                 {plan.targets.map((target) => (
                   <li key={`${target.hostId}/${target.containerName}`}>
                     {target.containerName}
+                    {TEXT.separator}
+                    {hostLabelOf(target.hostId)}
                     {TEXT.separator}
                     <span className="mono">{target.targetReference}</span>
                     {TEXT.separator}

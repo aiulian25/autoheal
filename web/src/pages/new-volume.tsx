@@ -11,7 +11,7 @@ import {
 } from "../../../src/shared/volumes.js";
 import { api } from "../api-client.js";
 import { CopyButton, ErrorNotice, Loading } from "../components/common.js";
-import { isWaiting } from "../components/container-actions.js";
+import { JobProblem, isWaiting, useFollowedJob } from "../components/container-actions.js";
 import { Icon } from "../components/icons.js";
 import { TEXT } from "../constants.js";
 import { Choices, Row } from "./add-container/choices.js";
@@ -29,13 +29,11 @@ function nameProblem(name: string, volumes: readonly VolumeReport[]): string | n
 export function NewVolumeDialog({
   host,
   volumes,
-  lastJob,
   onChanged,
   onClose,
 }: {
   host: HostView;
   volumes: readonly VolumeReport[];
-  lastJob: JobView | null;
   onChanged: () => void;
   onClose: () => void;
 }) {
@@ -55,7 +53,10 @@ export function NewVolumeDialog({
       }),
     onSuccess: onChanged,
   });
-  const job = create.data !== undefined && lastJob?.id === create.data.id ? lastJob : (create.data ?? null);
+  // The job that was accepted, by its own id, and the volume as it was sent: what is typed in the form since, or
+  // asked of the host since, is no part of either.
+  const { job, lost } = useFollowedJob(create.data);
+  const sent = create.variables;
   const trimmed = name.trim();
   const problem = trimmed === "" ? null : nameProblem(trimmed, volumes);
   const asked: NewVolume = { name: trimmed, share: kind === HERE ? null : { kind, address, path } };
@@ -63,13 +64,18 @@ export function NewVolumeDialog({
   const shareBad = kind !== HERE && shareTyped && !newVolumeSchema.safeParse({ ...asked, name: "x" }).success;
   const ready = trimmed !== "" && problem === null && shareTyped && !shareBad;
   const ended = job !== null && !isWaiting(job);
-  const failed = ended && job.status === JOB_STATUS.failed;
-  const line = text.composeLine(trimmed);
+  const made = ended && job.status === JOB_STATUS.succeeded && sent !== undefined ? sent : null;
+  const onItsWay = job !== null && isWaiting(job);
+  // The list is read again once it is over, however it ended.
+  useEffect(() => {
+    if (ended) onChanged();
+  }, [ended]);
+  const line = text.composeLine(made?.name ?? "");
   return (
     <dialog ref={dialog} className="connect-host add-container-dialog" onClose={onClose}>
-      {ended && !failed ? (
+      {made !== null && job !== null ? (
         <>
-          <h2>{text.doneTitle(trimmed, host.label)}</h2>
+          <h2>{text.doneTitle(made.name, host.label)}</h2>
           <div className="connect-host-body install-body">
             <p>{job.outcome}</p>
             <div className="install-rows">
@@ -158,12 +164,12 @@ export function NewVolumeDialog({
               </p>
             )}
             {shareBad && <p className="small text-danger">{text.shareInvalid}</p>}
-            {failed && <p className="small text-danger">{job.outcome}</p>}
+            <JobProblem job={job} lost={lost} />
             <ErrorNotice error={create.error} />
           </div>
           <div className="connect-host-foot">
-            {job !== null && isWaiting(job) ? (
-              <Loading />
+            {onItsWay ? (
+              lost == null && <Loading />
             ) : (
               <button
                 type="button"

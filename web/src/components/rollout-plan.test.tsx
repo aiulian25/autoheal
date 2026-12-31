@@ -88,7 +88,7 @@ it("requires service verification before explicit promotion and explains pinning
   await waitFor(() =>
     expect(
       request.mock.calls.some(
-        ([path, options]) => path.endsWith("/promote") && options.body === '{"serviceVerified":true}',
+        ([path, options]) => path.endsWith("/promote") && options.body === '{"serviceVerified":true,"cohort":0}',
       ),
     ).toBe(true),
   );

@@ -253,6 +253,72 @@ describe("the settings page", () => {
     expect(within(keys).getByText(/services\.yaml/)).toBeTruthy();
   });
 
+  describe("a key just made, then revoked", () => {
+    const key = (id: string, name: string) => ({
+      id,
+      name,
+      scope: "widget",
+      hint: "efgh",
+      createdBy: "admin",
+      createdAt: 1,
+      lastUsedAt: null,
+    });
+    const made = async () => {
+      const fetch = serve({
+        [API_ROUTES.widgetKeys]: [key("k1", "homepage"), key("k2", "phone")],
+        [`POST ${API_ROUTES.widgetKeys}`]: { key: key("k2", "phone"), secret: "the-secret" },
+      });
+      renderSettings("#keys");
+      const keys = await fold("Widget and metrics keys");
+      fireEvent.change(within(keys).getByLabelText(/^New key name/), { target: { value: "phone" } });
+      fireEvent.click(within(keys).getByRole("button", { name: "Create key" }));
+      await within(keys).findByText("the-secret");
+      return { fetch, keys };
+    };
+    const revoke = (keys: HTMLElement, name: string) => {
+      const row = within(keys).getByText(name, { selector: ".key-name" }).closest(".key-row") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: "Revoke" }));
+      fireEvent.click(within(keys).getByRole("button", { name: `Revoke ${name}` }));
+    };
+    const revoked = (fetch: ReturnType<typeof serve>, id: string) =>
+      waitFor(() => expect(sent(fetch, "DELETE", apiPath(API_ROUTES.widgetKey, { keyId: id }))).toHaveLength(1));
+
+    it("no longer shows the secret or how to set it up", async () => {
+      const { fetch, keys } = await made();
+
+      revoke(keys, "phone");
+
+      await revoked(fetch, "k2");
+      await waitFor(() => expect(within(keys).queryByText("the-secret")).toBeNull());
+      expect(within(keys).queryByText(/services\.yaml/)).toBeNull();
+    });
+
+    it("keeps them when it was another key that was revoked", async () => {
+      const { fetch, keys } = await made();
+
+      revoke(keys, "homepage");
+
+      await revoked(fetch, "k1");
+      await waitFor(() => expect(within(keys).queryByRole("button", { name: "Revoke homepage" })).toBeNull());
+      expect(within(keys).getByText("the-secret")).toBeTruthy();
+    });
+
+    it("keeps them when the revoke was refused, as the key still works", async () => {
+      const { fetch, keys } = await made();
+      const answer = fetch.getMockImplementation()!;
+      fetch.mockImplementation(async (url, init) =>
+        init?.method === "DELETE"
+          ? new Response(JSON.stringify({ error: "internal" }), { status: 500 })
+          : answer(url, init),
+      );
+
+      revoke(keys, "phone");
+
+      expect(await within(keys).findByRole("alert")).toBeTruthy();
+      expect(within(keys).getByText("the-secret")).toBeTruthy();
+    });
+  });
+
   it("creates a metrics key, and shows how Prometheus scrapes with it", async () => {
     const fetch = serve({
       [`POST ${API_ROUTES.widgetKeys}`]: {

@@ -97,23 +97,22 @@ export function StackHead({
   stack,
   members,
   canRestart,
-  overSsh = false,
   tick,
 }: {
   hostId: string;
   stack: string;
   members: readonly ContainerView[];
   canRestart: boolean;
-  // Stop, start, update, remove and the Compose file: read only where the host keeps one to itself.
-  overSsh?: boolean;
   tick?: { ticked: boolean; onChange: () => void };
 }) {
   const queryClient = useQueryClient();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [asking, setAsking] = useState<Asked | null>(null);
   const bar = useRef<HTMLDivElement>(null);
+  const opened = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (panel !== null && bar.current !== null) bringUnderListHeader(bar.current);
+    if (panel === null || bar.current === null || opened.current === null) return;
+    bringUnderListHeader(bar.current, opened.current);
   }, [panel]);
   const [backingUp, setBackingUp] = useState<BackupDialogMode | null>(null);
   const stackJob = useStackJob(hostId);
@@ -268,7 +267,7 @@ export function StackHead({
         />
       )}
       {panel !== null && (
-        <div className="stack-panel">
+        <div className="stack-panel" ref={opened}>
           {panel === PANEL.compose && (
             <ComposePanel
               hostId={hostId}
@@ -279,13 +278,7 @@ export function StackHead({
             />
           )}
           {panel === PANEL.update && (
-            <StackUpdatePanel
-              hostId={hostId}
-              stack={stack}
-              members={members}
-              overSsh={overSsh}
-              onClose={() => setPanel(null)}
-            />
+            <StackUpdatePanel hostId={hostId} stack={stack} members={members} onClose={() => setPanel(null)} />
           )}
           {panel === PANEL.logs && <StackLogsPanel hostId={hostId} stack={stack} />}
           {panel === PANEL.drift && drift !== undefined && (

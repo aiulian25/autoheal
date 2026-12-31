@@ -68,10 +68,6 @@ function RehearsalForm({ initialHostId }: { initialHostId: string }) {
     queryFn: () => api<PolicyRehearsalContext>("GET", apiPath(API_ROUTES.policyRehearsalContext, { hostId })),
     enabled: hostId !== "",
   });
-  const rehearsal = useMutation({
-    mutationFn: (request: PolicyRehearsalRequest) =>
-      api<PolicyRehearsalResult>("POST", API_ROUTES.policyRehearsal, request),
-  });
   const apply = useMutation({
     mutationFn: async (result: PolicyRehearsalResult) => {
       const path = apiPath(API_ROUTES.hostControl, { hostId: result.hostId });
@@ -85,6 +81,16 @@ function RehearsalForm({ initialHostId }: { initialHostId: string }) {
         predicate: (query) => containerQueryMatchesHosts(query.queryKey, new Set([hostId])),
       });
       void client.invalidateQueries({ queryKey: contextQueryKey });
+    },
+  });
+  // Each run's result is reviewed on its own: the live settings it read may have changed since the last, whatever the
+  // form says.
+  const rehearsal = useMutation({
+    mutationFn: (request: PolicyRehearsalRequest) =>
+      api<PolicyRehearsalResult>("POST", API_ROUTES.policyRehearsal, request),
+    onMutate: () => {
+      setReviewed(false);
+      apply.reset();
     },
   });
   const resetPlan = () => {

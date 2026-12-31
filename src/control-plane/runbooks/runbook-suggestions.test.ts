@@ -17,6 +17,8 @@ import {
 import {
   APPROVAL_EXPIRY_MILLISECONDS,
   MILLISECONDS_PER_DAY,
+  OUTCOMES,
+  VERDICT_ESCALATED,
   VERDICT_FIXED,
   VERDICT_SKIPPED,
 } from "../../shared/constants.js";
@@ -154,6 +156,94 @@ describe("runbook drafts from recurring escalations", () => {
     expect(await suggested()).toEqual([]);
   });
 
+  describe("its score", () => {
+    const restartTika = { choice: "restart_dependency", target: "tika" };
+    const answersAsTheFix = () => answer({ action: "restart_dependency", target: "tika", diagnosis: "it is down" });
+    const answersUnsure = () => answer({ action: "escalate", diagnosis: "unsure" });
+    const drafted = async (key: string) => {
+      const view = (await admin.post(draftPath(key))).json<RunbookSuggestionView>();
+      await controlPlane.services.replayService.whenFinished(view.replay!.id);
+      return view;
+    };
+    const replayed = async (draftVersionIds: string[], incidentIds: string[]) => {
+      const started = await admin.post(API_ROUTES.replays, {
+        draftVersionIds,
+        incidentCount: incidentIds.length,
+        incidentIds,
+      });
+      expect(started.statusCode, started.body).toBe(200);
+      await controlPlane.services.replayService.whenFinished(started.json<{ id: string }>().id);
+    };
+
+    it("stays the case's own when its draft is replayed on other incidents, or beside another draft", async () => {
+      for (const days of [6, 4, 1]) await settle("paperless", days, restartTika);
+      const [suggestion] = await suggested();
+      ollama.handler = answersAsTheFix;
+      const view = await drafted(suggestion!.key);
+      const own = { id: view.replay!.id, status: "finished", matched: 3, incidents: 3 };
+      expect((await suggested())[0]!.replay).toEqual(own);
+
+      ollama.handler = answersUnsure;
+      const versionId = (
+        await admin.get(apiPath(API_ROUTES.runbook, { runbookId: view.runbookId! }))
+      ).json<RunbookView>().versions[0]!.id;
+      const elsewhere = [await escalate("redis", 3), await escalate("redis", 2), await escalate("redis", 1)];
+      await replayed([versionId], elsewhere);
+      const other = (
+        await admin.post(API_ROUTES.runbooks, {
+          scope: "container",
+          pattern: "redis",
+          title: "redis",
+          body: "Escalate.",
+        })
+      ).json<RunbookView>().versions[0]!.id;
+      await replayed(
+        [versionId, other],
+        suggestion!.incidents.map(({ id }) => id),
+      );
+
+      expect((await suggested())[0]!.replay).toEqual(own);
+    });
+
+    it("is each host's own for a container of the same name, though both share one draft", async () => {
+      for (const days of [6, 4, 1]) await settle("paperless", days, restartTika);
+      const first = token;
+      token = runnerTokenOf((await admin.post(API_ROUTES.hosts, { label: "Birch" })).json<EnrolledHostView>());
+      for (const days of [5, 3, 2]) await settle("paperless", days, restartTika);
+      token = first;
+      const cases = await suggested();
+      const keyOf = (host: string) => cases.find(({ hostLabel }) => hostLabel === host)!.key;
+
+      ollama.handler = answersAsTheFix;
+      const onHp = await drafted(keyOf("HP"));
+      ollama.handler = answersUnsure;
+      const onBirch = await drafted(keyOf("Birch"));
+
+      expect(onBirch.runbookId).toBe(onHp.runbookId);
+      const scores = Object.fromEntries(
+        (await suggested()).map(({ hostLabel, replay }) => [hostLabel, replay?.matched]),
+      );
+      expect(scores).toEqual({ HP: 3, Birch: 0 });
+
+      // Published, the one runbook is every host's for a container of that name: it answers both cases, and it is
+      // among the instructions for an incident of that container on either host.
+      const { runbooksService } = controlPlane.services;
+      const runbook = runbooksService.get(onHp.runbookId!);
+      const version = runbook.versions.at(-1)!.id;
+      expect(
+        (await admin.post(apiPath(API_ROUTES.runbookPublish, { runbookId: runbook.id, versionId: version })))
+          .statusCode,
+      ).toBe(200);
+      expect(await suggested()).toEqual([]);
+      const applies = (host: string) =>
+        runbooksService
+          .instructionsFor({ hostLabel: host, containerName: "paperless", image: "paperless:1" } as never)
+          .map(({ title }) => title);
+      expect(applies("HP")).toEqual(applies("Birch"));
+      expect(applies("Birch")).toContain(runbook.title);
+    });
+  });
+
   it("counts only the matches with the fix that held, sets a case aside when its draft is archived", async () => {
     for (const days of [6, 4, 1]) await settle("paperless", days, { choice: "restart" });
     const [suggestion] = await suggested();
@@ -167,6 +257,21 @@ describe("runbook drafts from recurring escalations", () => {
 
     await admin.post(apiPath(API_ROUTES.runbookArchive, { runbookId: view.runbookId! }));
     expect(await suggested()).toEqual([]);
+  });
+
+  it("takes no restart Docker could not check afterwards for a fix that held, until a person's next one holds", async () => {
+    for (const days of [6, 4]) await settle("paperless", days, { choice: "restart" });
+    const incidentId = await escalate("paperless", 1);
+    const item = await approve(incidentId, { choice: "restart" });
+    const unchecked = { outcome: OUTCOMES.notChecked("paperless"), verdict: VERDICT_ESCALATED, executed: true };
+    const sent = await runner("POST", apiPath(RUNNER_ROUTES.workResult, { workItemId: item.id }), unchecked);
+    expect(sent.statusCode).toBe(204);
+    expect(await suggested()).toEqual([]);
+
+    // Back with the person, and nothing restarted again meanwhile: their next restart, once it holds, counts.
+    expect((await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().items).toEqual([]);
+    await report((await approve(incidentId, { choice: "restart" })).id);
+    expect(await suggested()).toHaveLength(1);
   });
 
   it("counts an escalation once when a late result settles it a second time", async () => {

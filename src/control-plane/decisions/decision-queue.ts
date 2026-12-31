@@ -11,6 +11,8 @@ interface Job {
   run: (signal: AbortSignal) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
+  // Whoever asked: aborted once they no longer wait.
+  signal?: AbortSignal;
 }
 
 export interface QueuedFor {
@@ -38,7 +40,7 @@ export class DecisionQueue {
     if (this.paused) return Promise.reject(new DomainError(API_ERRORS.restoreMaintenance));
     if (signal?.aborted) return Promise.reject(signal.reason);
     return new Promise<Result>((resolve, reject) => {
-      const job: Job = { priority, owner, run, resolve: resolve as (value: unknown) => void, reject };
+      const job: Job = { priority, owner, run, resolve: resolve as (value: unknown) => void, reject, signal };
       const waiting = this.waiting[priority];
       waiting.push(job);
       // Still waiting: it leaves the queue. Already running or done: the signal is its run's to hear, as before. Never
@@ -87,11 +89,15 @@ export class DecisionQueue {
       .run(controller.signal)
       .then(job.resolve, (error: unknown) => {
         const preempted = controller.signal.aborted && controller.signal.reason === PREEMPTED;
-        if (preempted) {
+        // Stopped for live work, and still this queue's run: one a cancellation took since then is over.
+        const stoppedForLive = preempted && this.running?.controller === controller;
+        // Whoever asked stopped waiting while it ran: it ends with their reason, and never runs again.
+        const withdrawn = job.signal?.aborted === true;
+        if (stoppedForLive && !withdrawn) {
           this.waiting[PRIORITY_REPLAY].unshift(job);
           return;
         }
-        job.reject(error);
+        job.reject(stoppedForLive ? job.signal?.reason : error);
       })
       .finally(() => {
         // A cancelled old-generation callback must not clear or restart the new generation's queue.

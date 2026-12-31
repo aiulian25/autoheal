@@ -140,9 +140,21 @@ function zigbeeProblemsOf(device: ZigbeeSignals): ZigbeeProblem[] {
 
 type SafetySignals = Pick<SafetyDeviceView, "alarm" | "available" | "online" | "batteryLow" | "fault">;
 
+/**
+ * Whether a device's alarm sounds, by its alarm sensors alone. One that is on always wins. It is only "no" when every
+ * one of them says off: a sensor that is unavailable, or not yet known, says nothing, and its neighbours being fine
+ * (the battery, the connection) does not answer for it.
+ */
+function alarmOf(alarms: readonly StateEntry[]): boolean | null {
+  if (alarms.some((alarm) => alarm.state === ENTITY_STATES.on)) return true;
+  return alarms.every((alarm) => alarm.state === ENTITY_STATES.off) ? false : null;
+}
+
 function safetyProblemsOf(device: SafetySignals): SafetyProblem[] {
   const checks: [boolean, SafetyProblem][] = [
-    [device.alarm, SAFETY_PROBLEMS.alarm],
+    [device.alarm === true, SAFETY_PROBLEMS.alarm],
+    // With the whole device unavailable, that already says so.
+    [device.alarm === null && device.available !== false, SAFETY_PROBLEMS.alarmUnread],
     [device.available === false, SAFETY_PROBLEMS.unavailable],
     [device.online === false, SAFETY_PROBLEMS.offline],
     [device.batteryLow === true, SAFETY_PROBLEMS.batteryLow],
@@ -196,7 +208,7 @@ export function safetyDevices(snapshot: HomeAssistantSnapshot): SafetyDeviceView
     .map(({ device, states, alarms }) => {
       const signals = {
         available: availabilityOf(states),
-        alarm: alarms.some((alarm) => alarm.state === ENTITY_STATES.on),
+        alarm: alarmOf(alarms),
         online: anyOn(states.filter((state) => isBinarySensor(state, DEVICE_CLASSES.connectivity))),
         batteryLow: anyOn(states.filter((state) => isBinarySensor(state, DEVICE_CLASSES.battery))),
         fault: anyOn(states.filter((state) => isBinarySensor(state, DEVICE_CLASSES.problem))),

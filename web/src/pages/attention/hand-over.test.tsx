@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES } from "../../../../src/shared/api.js";
 import { AGENT_DRAG_TYPE, TEXT } from "../../constants.js";
@@ -214,6 +214,74 @@ describe("handing work to the Ollama agent", () => {
     stranger.setData("text/plain", "hello");
     fireEvent.drop(agent, { dataTransfer: stranger });
     expect(fetch.mock.calls.filter(([url]) => url === API_ROUTES.agentDispatch)).toHaveLength(2);
+  });
+
+  it("hands over only rows still shown, whatever was ticked before a refresh took one away", async () => {
+    const fetch = serve(board, { homeAssistant: null }, heldPackages);
+    const client = renderAttention();
+    const agent = (await screen.findByText("Drop Target")).closest("a")!;
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.attention.reviewCount(2) }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Update quantum" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Update radicale" }));
+    // A drag started now carries both: it is dropped only once radicale is gone.
+    const early = dragged();
+    fireEvent.dragStart(screen.getByRole("checkbox", { name: "Update quantum" }).closest("li")!, {
+      dataTransfer: early,
+    });
+    expect(JSON.parse(early.getData(AGENT_DRAG_TYPE))).toEqual(["update:task-quantum", "update:task-radicale"]);
+
+    // radicale was updated by hand meanwhile: the containers, read again, show nothing waiting for it.
+    const answering = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    const current = {
+      status: "current" as const,
+      checkedAt: Date.now(),
+      policy: "ask" as const,
+      remote: null,
+      reason: null,
+    };
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) =>
+      String(url).split("?")[0] === API_ROUTES.containers
+        ? new Response(JSON.stringify([QUANTUM, waitingImage("radicale", { update: current }), TIKA]), {
+            headers: { "content-type": "application/json" },
+          })
+        : answering(url, init),
+    );
+    await client.invalidateQueries({ queryKey: ["containers"] });
+    await waitFor(() => expect(screen.queryByRole("checkbox", { name: "Update radicale" })).toBeNull());
+    fireEvent.drop(agent, { dataTransfer: early });
+    await sentHandOver(fetch, { updates: ["task-quantum"], packages: [], incidents: [] });
+
+    const quantum = screen.getByRole("checkbox", { name: "Update quantum" }).closest("li")!;
+    const both = dragged();
+    fireEvent.dragStart(quantum, { dataTransfer: both });
+    expect(JSON.parse(both.getData(AGENT_DRAG_TYPE))).toEqual(["update:task-quantum"]);
+    fireEvent.drop(agent, { dataTransfer: both });
+    await sentHandOver(fetch, { updates: ["task-quantum"], packages: [], incidents: [] });
+  });
+
+  it("unticks only what was handed over: what is ticked while the agent takes it stays ticked", async () => {
+    serve(board, { homeAssistant: null }, heldPackages);
+    renderAttention();
+    let taken!: (response: Response) => void;
+    const answering = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) =>
+      url === API_ROUTES.agentDispatch ? new Promise<Response>((resolve) => (taken = resolve)) : answering(url, init),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.attention.reviewCount(2) }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Update quantum" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hand 1 to Ollama" }));
+    await waitFor(() => expect(taken).toBeDefined());
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Update radicale" }));
+    taken(
+      new Response(JSON.stringify({ updates: 1, packages: 0, incidents: 0, tags: 0 }), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    expect(await screen.findByText("Handed 1 item to Ollama.")).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Update quantum" }).checked).toBe(false);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Update radicale" }).checked).toBe(true);
   });
 
   it("keeps a host's package list open while one of its packages is ticked, so nothing ticked is out of sight", async () => {

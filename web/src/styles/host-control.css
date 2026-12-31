@@ -1,20 +1,4 @@
-/* --- what Autoheal may do on a host: its settings side by side, and each container's ticks ---------- */
-
-.control-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
-  gap: var(--space-3);
-}
-
-.control-item {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-4);
-  border: var(--border-width) solid var(--border);
-  border-radius: var(--radius-large);
-  min-width: 0;
-}
+/* --- what Autoheal may do on a host, and each container's ticks ---------- */
 
 .saved-note {
   color: var(--good);

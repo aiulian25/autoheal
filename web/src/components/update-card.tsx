@@ -1,5 +1,8 @@
 import type { ReactNode } from "react";
+import type { ContainerView } from "../../../src/shared/api.js";
 import { TEXT } from "../constants.js";
+import { imageChecks } from "../image-checks.js";
+import { TimeAgo } from "./common.js";
 import { Icon, type IconName } from "./icons.js";
 
 const text = TEXT.updateCard;
@@ -107,3 +110,24 @@ export function SelectedCount({ ticked, total }: { ticked: number; total: number
 /** Every name ticked becomes none, and anything less becomes every one: what a card's one tick for all does. */
 export const toggledAll = (names: readonly string[], unticked: ReadonlySet<string>): ReadonlySet<string> =>
   names.some((name) => unticked.has(name)) ? new Set() : new Set(names);
+
+/** What the last checks know, and no more: up to date only where every image was checked and found so. */
+export function CheckSummary({ containers }: { containers: readonly ContainerView[] }) {
+  const text = TEXT.containerImages;
+  const checks = imageChecks(containers);
+  if (containers.length === 0) return <p className="muted">{text.noContainers}</p>;
+  if (checks.watched === 0) return <p className="muted">{text.allOff}</p>;
+  if (checks.allCurrent) {
+    return (
+      <p className="muted">
+        {text.allCurrent} <TimeAgo timestamp={checks.oldestCheckAt} />.
+      </p>
+    );
+  }
+  return (
+    <>
+      {checks.notChecked > 0 && <p className="muted">{text.notChecked(checks.notChecked)}</p>}
+      {checks.failed > 0 && <p className="muted">{text.checkFailed(checks.failed)}</p>}
+    </>
+  );
+}

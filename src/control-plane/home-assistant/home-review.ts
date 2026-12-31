@@ -5,9 +5,11 @@ import { z } from "zod";
 import { HOME_REVIEW_LIMITS, HOME_REVIEW_TEXT } from "../../shared/constants.js";
 import { describeError } from "../../shared/errors.js";
 import {
+  HOME_REFERENCE_CHECK,
   HOME_REVIEW_RUN,
   HOME_SUGGESTION_KIND,
   type HomeDeadReference,
+  type HomeReferenceCheck,
   type HomeReviewRun,
   type HomeReviewView,
   type HomeSuggestion,
@@ -67,6 +69,14 @@ interface ScannedFolder {
   files: { path: string; text: string }[];
   skipped: HomeReviewView["skippedFiles"];
   leftovers: HomeReviewView["leftovers"];
+}
+
+/** How far a look for what the files name and the home lacks went: what it says of each file it read is true either way. */
+function referenceCheckOf(scan: Scan | null, facts: HomeFacts | null): HomeReferenceCheck {
+  if (scan === null) return HOME_REFERENCE_CHECK.noFiles;
+  if (facts === null || facts.entities.length === 0) return HOME_REFERENCE_CHECK.noInventory;
+  const everything = scan.incomplete === null && scan.skipped.length === 0;
+  return everything ? HOME_REFERENCE_CHECK.complete : HOME_REFERENCE_CHECK.partial;
 }
 
 const scanFolderOf = async (root: string, budget: ScanBudget): Promise<ScannedFolder> => {
@@ -211,10 +221,9 @@ export class HomeReview {
     const records = await systemLog().catch(() => null);
     const rooms = facts === null ? new Map<string, HomeFacts["entities"][number][]>() : this.entitiesByRoom(facts);
     const automations = scan === null ? [] : this.automationsOf(scan);
-    const dead: HomeDeadReference[] =
-      scan !== null && facts !== null && facts.entities.length > 0
-        ? deadReferences(scan.files, this.knownEntities(facts))
-        : [];
+    const referenceCheck = referenceCheckOf(scan, facts);
+    const compared = scan !== null && facts !== null && referenceCheck !== HOME_REFERENCE_CHECK.noInventory;
+    const dead: HomeDeadReference[] = compared ? deadReferences(scan.files, this.knownEntities(facts)) : [];
     return {
       mounted,
       connected: connected(),
@@ -236,6 +245,7 @@ export class HomeReview {
               };
             }),
       deadReferences: dead,
+      referenceCheck,
       rooms: [...(facts?.areas ?? new Map<string, string>())]
         .map(([id, name]) => {
           const entities = rooms.get(id) ?? [];

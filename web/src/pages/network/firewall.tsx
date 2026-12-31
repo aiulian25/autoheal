@@ -23,9 +23,10 @@ export function Firewall() {
     queryFn: () => api<NetworkFirewallView>("GET", API_ROUTES.networkFirewall),
     refetchInterval: REFRESH_MILLISECONDS,
   });
+  // What was shown is what is confirmed: a newer look is not, and the page shows it to be looked at again.
   const confirm = useMutation({
-    mutationFn: () => api("POST", API_ROUTES.networkFirewallConfirm),
-    onSuccess: () => void queryClient.invalidateQueries(),
+    mutationFn: (snapshotAt: number | null) => api("POST", API_ROUTES.networkFirewallConfirm, { snapshotAt }),
+    onSettled: () => void queryClient.invalidateQueries(),
   });
   const data = view.data;
   if (data === undefined) return view.error ? <ErrorNotice error={view.error} /> : <Loading />;
@@ -71,7 +72,12 @@ export function Firewall() {
           ))}
           {data.rules.length > 0 && <p className="small muted">{text.firewall.rules(data.rules.length)}</p>}
           {waiting && (
-            <button type="button" className="primary" disabled={confirm.isPending} onClick={() => confirm.mutate()}>
+            <button
+              type="button"
+              className="primary"
+              disabled={confirm.isPending}
+              onClick={() => confirm.mutate(data.snapshotAt)}
+            >
               {text.firewall.iMadeThis}
             </button>
           )}

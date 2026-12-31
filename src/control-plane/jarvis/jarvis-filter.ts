@@ -109,6 +109,20 @@ export function memberOf(key: string) {
 const keyOf = ({ taskId, ask }: JarvisCandidate) => (ask === undefined ? null : memberKey(taskId, ask.brings));
 
 /**
+ * Whether a question still holds back what it asked about: asked before, and one of its updates still waits as it was,
+ * the same task and the very image, version, updates or boot. Kept for that past the time messages are kept, it goes
+ * with the rest once that changed or its task closed.
+ */
+export function stillHoldsBack(
+  question: Pick<JarvisQuestion, "status" | "members">,
+  candidates: readonly JarvisCandidate[],
+): boolean {
+  if (!ASKED_BEFORE.includes(question.status)) return false;
+  const waiting = new Set(candidates.flatMap((candidate) => keyOf(candidate) ?? []));
+  return question.members.some((member) => waiting.has(member));
+}
+
+/**
  * What a yes would bring while its host has not checked again since its runner started, or has not said lately whether
  * it still needs its restart: it is neither asked nor told until known, and a question open about it stands. No image
  * digest, tag, boot or updates key is ever empty.

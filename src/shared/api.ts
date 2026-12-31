@@ -106,6 +106,7 @@ export const API_ROUTES = {
   applicationBackupPrepare: "/api/application-backups/plans/:planId/prepare-restore",
   applicationBackupRestore: "/api/application-backups/plans/:planId/restore",
   applicationBackupResume: "/api/application-backups/runs/:runId/resume",
+  applicationBackupRelease: "/api/application-backups/artifacts/:artifactId/release",
   ...NOTIFICATION_DELIVERY_ROUTES,
   ...DIAGNOSTIC_ROUTES,
   login: "/api/auth/login",
@@ -246,6 +247,8 @@ export const API_ROUTES = {
   overview: "/api/overview",
   // Every open problem in the column of who has it now: noticed, Autoheal, needs you, done.
   board: "/api/board",
+  // One column's cards past the first the board gives, a page at a time: ?offset= how many are shown already.
+  boardColumn: "/api/board/columns/:column",
   incidents: "/api/incidents",
   incident: "/api/incidents/:incidentId",
   incidentApproval: "/api/incidents/:incidentId/approval",
@@ -357,7 +360,9 @@ export const TASK_QUERY = {
 } as const;
 // Shortcuts the task list understands besides a single status or a user's id.
 export const TASK_FILTERS = { open: "open", closed: "closed", me: "me", unassigned: "unassigned" } as const;
-export const JOB_QUERY = { hostId: "hostId", containerName: "containerName" } as const;
+// `ids`: given jobs of the host, comma-separated, whatever their age: what a bulk action follows to its end.
+export const JOB_QUERY = { hostId: "hostId", containerName: "containerName", ids: "ids" } as const;
+export const JOB_IDS_SEPARATOR = ",";
 
 /** Fill a route template's :parameters, for the dashboard. */
 export const apiPath = (template: string, parameters: Record<string, string>) =>
@@ -386,6 +391,7 @@ export const API_ERRORS = {
   applicationBackupBusy: "application_backup_busy",
   applicationBackupNotFound: "application_backup_not_found",
   applicationBackupInvalid: "application_backup_invalid",
+  applicationBackupNotDrilled: "application_backup_not_drilled",
   applicationBackupRecoveryRequired: "application_backup_recovery_required",
   topologyUnavailable: "topology_unavailable",
   topologyBusy: "topology_busy",
@@ -498,6 +504,8 @@ export const API_ERRORS = {
   availabilityGroupsFull: "availability_groups_full",
   // The operation would leave a group with less serving than it asks for.
   availabilityGate: "availability_gate",
+  // A group the operation touches is not as its review saw it, or its review kept no record of them.
+  availabilityChanged: "availability_changed",
   // A trusted publisher's key, and where a signed image is required.
   publisherKeyInvalid: "publisher_key_invalid",
   publisherNameTaken: "publisher_name_taken",
@@ -523,6 +531,7 @@ export const API_ERRORS = {
   containerAccessOff: "container_access_off",
   hostTerminalOff: "host_terminal_off",
   hostDeployOff: "host_deploy_off",
+  installUnderWay: "install_under_way",
   // A shell needs the container running.
   containerNotRunning: "container_not_running",
   terminalNotFound: "terminal_not_found",
@@ -541,6 +550,8 @@ export const API_ERRORS = {
   routerCertificateChanged: "router_certificate_changed",
   routerCertificateUnconfirmed: "router_certificate_unconfirmed",
   networkDeviceNotFound: "network_device_not_found",
+  // A firewall confirmed by a page that showed another snapshot than the latest, or did not say which it showed.
+  networkSnapshotChanged: "network_snapshot_changed",
   ollamaServerNameTaken: "ollama_server_name_taken",
   ollamaServerNotFound: "ollama_server_not_found",
   modelCannotAnswer: "model_cannot_answer",
@@ -587,6 +598,8 @@ export const API_ERRORS = {
   restoreBusy: "restore_busy",
   restoreMaintenance: "restore_maintenance",
   restoreNotFound: "restore_not_found",
+  // A review asked for before another one of the same person, done after it: only the newest stands.
+  restoreSuperseded: "restore_superseded",
   payloadTooLarge: "payload_too_large",
   wrongCredentials: "wrong_credentials",
   tooManyAttempts: "too_many_attempts",
@@ -1203,7 +1216,8 @@ export interface SafetyDeviceView {
   area: string | null;
   model: string | null;
   available: boolean | null;
-  alarm: boolean;
+  // Null when an alarm sensor of it gives no reading and none says it is sounding: not known, which is not "no".
+  alarm: boolean | null;
   online: boolean | null;
   batteryLow: boolean | null;
   fault: boolean | null;
@@ -1527,6 +1541,9 @@ export interface ReplayResultView {
   replayDiagnosis: string | null;
   changed: boolean;
   error: string | null;
+  // The model that gave this answer: the host's own server's, or the default's it fell back to. Null when no answer
+  // came, or for a result replayed before this was kept.
+  answeredModel: string | null;
 }
 
 export interface ReplayRunView {
@@ -1535,8 +1552,12 @@ export interface ReplayRunView {
   createdBy: string;
   createdAt: number;
   finishedAt: number | null;
+  // The model or models it was to ask, as it started.
   modelName: string;
   modelDigest: string | null;
+  // The models that did answer, in the order they first did. Null where a result answered without saying which, as
+  // one replayed before this was kept: its run is known only by the model it was to ask.
+  answeredModels: string[] | null;
   draftVersionIds: string[];
   incidentCount: number;
   changedCount: number;
@@ -1567,6 +1588,7 @@ export const DATA_KIND = {
   applicationBackupArtifacts: "applicationBackupArtifacts",
   applicationBackupRuns: "applicationBackupRuns",
   rebootPlans: "rebootPlans",
+  hostChanges: "hostChanges",
   auditEvents: "auditEvents",
 } as const;
 export type DataKind = (typeof DATA_KIND)[keyof typeof DATA_KIND];
@@ -1618,7 +1640,7 @@ export interface TrustedProxiesView {
 /** A shell just opened: what to follow and type into. */
 export interface TerminalView {
   id: string;
-  // A shell on the host: whom it runs as there.
+  // A shell on the host: whom it runs as there. Absent where that is not known, as from a runner from before it says.
   user?: string;
 }
 
@@ -1667,6 +1689,9 @@ export interface BackupView {
   sizeBytes: number;
   integrityCheck: string;
   offboxCopied: boolean;
+  // Its backup file is there beside its manifest. A manifest whose file is gone is still listed, to be looked into, but
+  // is no copy to count on: not restored, downloaded, kept towards the copies kept, nor taken as the latest backup.
+  available: boolean;
 }
 
 /** What a restore would bring back, shown before anything changes. */
@@ -1942,11 +1967,21 @@ export type BoardCardView =
 
 /** Every open problem in the column of who has it now, and what was settled in the last day. */
 export interface BoardView {
+  // The first of each column's cards; `totals` says how many each holds in all. Absent from a dashboard from before
+  // it, whose columns are all they hold.
   needsYou: BoardCardView[];
   autoheal: BoardCardView[];
   noticed: BoardCardView[];
   done: BoardCardView[];
+  totals?: { needsYou: number; autoheal: number; noticed: number; done: number };
 }
+
+/** One page of a board column's cards, from an offset, and how many the column holds in all. */
+export interface BoardColumnPageView {
+  cards: BoardCardView[];
+  total: number;
+}
+export const BOARD_COLUMN_QUERY = { offset: "offset" } as const;
 
 /** One package an upgrade would change, sorted by the rules. */
 export interface AssessedPackageView {

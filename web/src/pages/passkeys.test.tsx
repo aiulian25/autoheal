@@ -144,6 +144,47 @@ describe("passkeys", () => {
     expect(await screen.findByText("This device already has a passkey for this dashboard.")).toBeTruthy();
   });
 
+  describe("the count of recovery codes left, once a code was given to add a passkey", () => {
+    // The account as the server has it: a recovery code given for the options is used up there and then.
+    const givenFor = async (code: string, usesOne: boolean) => {
+      browser.startRegistration.mockRejectedValue(new DOMException("The operation was cancelled.", "NotAllowedError"));
+      const fetch = serve({ usable: true }, []);
+      const answer = fetch.getMockImplementation()!;
+      let left = account.recoveryCodesLeft;
+      fetch.mockImplementation(async (url, init) => {
+        const method = init?.method ?? "GET";
+        if (url === API_ROUTES.accountPasskeyOptions && usesOne) left -= 1;
+        if (url === API_ROUTES.account && method === "GET")
+          return new Response(JSON.stringify({ ...account, recoveryCodesLeft: left }), {
+            headers: { "content-type": "application/json" },
+          });
+        return answer(url, init);
+      });
+      renderAt(PATHS.account, true);
+      expect(await screen.findByText("Recovery codes: 10 of 10 left.")).toBeTruthy();
+      fireEvent.click(await screen.findByRole("button", { name: "Add a passkey" }));
+      fireEvent.change(screen.getByLabelText(/current code/i), { target: { value: code } });
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText(/The browser stopped without a passkey/);
+      return fetch;
+    };
+    const accountReads = (fetch: ReturnType<typeof serve>) =>
+      fetch.mock.calls.filter(([url, init]) => url === API_ROUTES.account && (init?.method ?? "GET") === "GET").length;
+
+    it("is one fewer after a recovery code, though the browser's prompt was cancelled", async () => {
+      await givenFor("abcd-efgh-ijkl", true);
+
+      expect(await screen.findByText("Recovery codes: 9 of 10 left.")).toBeTruthy();
+    });
+
+    it("is read again and unchanged after an authenticator's code", async () => {
+      const fetch = await givenFor("123456", false);
+
+      await waitFor(() => expect(accountReads(fetch)).toBe(2));
+      expect(screen.getByText("Recovery codes: 10 of 10 left.")).toBeTruthy();
+    });
+  });
+
   it("lists each with its manager's name, and renames or removes it in place", async () => {
     const fetch = serve({ usable: true }, [PHONE]);
     renderAt(PATHS.account, true);
@@ -151,7 +192,8 @@ describe("passkeys", () => {
 
     expect(await screen.findByText("Google Password Manager")).toBeTruthy();
     const section = within(screen.getByRole("region", { name: "Passkeys" }));
-    expect(section.getByText("synced")).toBeTruthy();
+    expect(section.getByText("Backed up at registration")).toBeTruthy();
+    expect(section.getByText(/Check your password manager to see where your passkey is available now/)).toBeTruthy();
     expect(section.getByText(/not used yet/)).toBeTruthy();
     fireEvent.click(section.getByRole("button", { name: "Rename" }));
     fireEvent.change(screen.getByLabelText("New name for Google Password Manager"), {
@@ -164,6 +206,21 @@ describe("passkeys", () => {
     expect(sentTo(fetch, "DELETE", passkey)).toEqual([]);
     sayYesToBand();
     await waitFor(() => expect(sentTo(fetch, "DELETE", passkey)).toEqual([null]));
+  });
+
+  it.each([true, false])("keeps recent use separate from backup at registration (synced=%s)", async (synced) => {
+    serve({ usable: true }, [{ ...PHONE, synced, lastUsedAt: Date.now() }]);
+    renderAt(PATHS.account, true);
+
+    const section = within(await screen.findByRole("region", { name: "Passkeys" }));
+    expect(await section.findByText(/last used/)).toBeTruthy();
+    const row = within(section.getByRole("listitem"));
+    expect(row.queryByText(/sync/i)).toBeNull();
+    if (synced) {
+      expect(row.getByText("Backed up at registration")).toBeTruthy();
+    } else {
+      expect(row.queryByText(/backed up|backup/i)).toBeNull();
+    }
   });
 
   it("explains that an IP address can have none, and offers no way to add one there", async () => {

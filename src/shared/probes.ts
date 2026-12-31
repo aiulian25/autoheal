@@ -20,6 +20,8 @@ export const PROBE_LIMITS = {
   total: 256,
   atOnce: 8,
   nameCharacters: 80,
+  // A certificate's SHA-256 fingerprint as it is written, 32 pairs with 31 colons between, is 95 characters.
+  fingerprintCharacters: 128,
   targetCharacters: 512,
   problemCharacters: 300,
   intervalSeconds: { minimum: 30, maximum: 3600, usual: 60 },

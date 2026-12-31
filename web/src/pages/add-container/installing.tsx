@@ -24,7 +24,7 @@ export function Installing({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const job = useInstallJob(host.id, started)!;
+  const job = useInstallJob(started)!;
   const { spec } = draft;
   const waiting = isWaiting(job);
   useEffect(() => {

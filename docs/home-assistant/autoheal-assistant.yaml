@@ -264,36 +264,48 @@ actions:
                       preannounce: false
                     continue_on_error: true
               - stop: Answered aloud
-        else:
+          # Asked aloud and not answered: heard, and a phone gets the buttons.
+          - *heard
+          - if:
+              - condition: template
+                value_template: "{{ phone != '' }}"
+            then:
+              # A send that fails ends the run: nothing after it depends on it.
+              - &ask_on_phone
+                action: "{{ notify }}"
+                data:
+                  title: Autoheal
+                  message: "{{ trigger.json.text }}"
+                  data:
+                    tag: "autoheal-{{ trigger.json.id }}"
+                    actions:
+                      - action: "AUTOHEAL_YES_{{ trigger.json.code }}"
+                        title: "{{ restart_button if trigger.json.kind == 'reboot' else yes_button }}"
+                      - action: "AUTOHEAL_NO_{{ trigger.json.code }}"
+                        title: !input no_button
+          - stop: Asked aloud
+      # Said aloud, then heard, whatever the phone does next. An announcement that fails ends this part alone: the run
+      # goes on below as for a message not said aloud now, to the phone, or to what waits without one. Nothing is
+      # heard until one of them takes it.
+      - sequence:
           - action: assist_satellite.announce
             target:
               entity_id: "{{ satellite }}"
             data:
               message: "{{ trigger.json.say }}"
-            continue_on_error: true
-      # Said aloud, so heard, whatever the phone does next.
-      - *heard
-      - if:
-          - condition: template
-            value_template: "{{ asking and phone != '' }}"
-        then:
-          # A send that fails ends the run: nothing after it depends on it.
-          - &ask_on_phone
-            action: "{{ notify }}"
-            data:
-              title: Autoheal
-              message: "{{ trigger.json.text }}"
-              data:
-                tag: "autoheal-{{ trigger.json.id }}"
-                actions:
-                  - action: "AUTOHEAL_YES_{{ trigger.json.code }}"
-                    title: "{{ restart_button if trigger.json.kind == 'reboot' else yes_button }}"
-                  - action: "AUTOHEAL_NO_{{ trigger.json.code }}"
-                    title: !input no_button
-      - stop: Said aloud
+          - *heard
+          - if:
+              - condition: template
+                value_template: "{{ asking and phone != '' }}"
+            then:
+              - <<: *ask_on_phone
+                # Heard already: a send that fails takes nothing back, and nothing below runs.
+                continue_on_error: true
+          - stop: Said aloud
+        continue_on_error: true
 
-  # Not aloud now: a phone gets it. Heard only once the phone took it: a send that fails ends the run without it, and
-  # Autoheal sends the message again later.
+  # Not aloud now, or the satellite could not say it: a phone gets it. Heard only once the phone took it: a send that
+  # fails ends the run without it, and Autoheal sends the message again later.
   - if:
       - condition: template
         value_template: "{{ phone != '' }}"

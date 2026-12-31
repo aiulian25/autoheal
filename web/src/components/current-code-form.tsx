@@ -2,7 +2,10 @@ import type { FormEvent } from "react";
 import { TEXT } from "../constants.js";
 import { ErrorNotice } from "./common.js";
 
-/** A current code first, as signing in asks: a session left open is not enough on its own. */
+/**
+ * A current code first, as signing in asks: a session left open is not enough on its own. Once sent, it stays until the
+ * dashboard answers: what it gives back (new recovery codes, say) is shown once, and a form closed meanwhile could not.
+ */
 export function CurrentCodeForm({
   action,
   pending,
@@ -31,7 +34,7 @@ export function CurrentCodeForm({
         <button className="primary" type="submit" disabled={pending}>
           {action}
         </button>
-        <button type="button" onClick={onCancel}>
+        <button type="button" onClick={onCancel} disabled={pending}>
           {TEXT.account.cancel}
         </button>
       </div>

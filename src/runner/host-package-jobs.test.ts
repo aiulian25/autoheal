@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { HostPackagesSetting } from "../shared/constants.js";
+import { HOST_PACKAGE_OUTCOMES, type HostPackagesSetting } from "../shared/constants.js";
 import type { HostJob } from "../shared/protocol.js";
 import type { ContainerSummary } from "./docker-client.js";
 import { LOCAL_HOST_FILES, type HostFiles } from "./host-files.js";
@@ -74,6 +74,10 @@ interface Scenario {
   // Each container's restart policy, as Docker keeps it: on-failure where not named.
   restartPolicies?: Record<string, string>;
   journal?: ConstructorParameters<typeof HostPackageJobs>[0]["journal"];
+  // The container each name is now, where that is not the one of the same name: one made again since.
+  ids?: Record<string, string>;
+  // The engine refuses to keep anything written down.
+  cannotWriteDown?: boolean;
   // How the host's files are read; its folder under the test's root unless given.
   files?: HostFiles;
 }
@@ -88,6 +92,8 @@ describe("package jobs on the runner's host", () => {
   let progress: [string, string][];
   // Containers started, the run's own helper aside.
   let started: string[];
+  // What the engine keeps for a run, which a runner started again still finds.
+  let keptOnEngine: Map<string, Record<string, string>>;
 
   beforeEach(() => {
     hostRoot = mkdtempSync(join(tmpdir(), "autoheal-host-jobs-"));
@@ -98,6 +104,7 @@ describe("package jobs on the runner's host", () => {
     heldWhileRunning = [];
     progress = [];
     started = [];
+    keptOnEngine = new Map();
   });
 
   afterEach(() => rmSync(hostRoot, { recursive: true, force: true }));
@@ -132,6 +139,7 @@ describe("package jobs on the runner's host", () => {
         inspect: async (name: string) =>
           ({
             Name: `/${name}`,
+            Id: scenario.ids?.[name] ?? name,
             Image: OWN_IMAGE,
             State: { Running: false },
             Config: {},
@@ -149,7 +157,16 @@ describe("package jobs on the runner's host", () => {
           removed.push(name);
         },
         containerSummaries: async () => summaries(),
-      },
+        volumes: async (label: string) =>
+          [...keptOnEngine].flatMap(([Name, Labels]) => (label in Labels ? [{ Name, Labels }] : [])),
+        createVolume: async (name: string, labels: Record<string, string>) => {
+          if (scenario.cannotWriteDown) throw new Error("no space left on device");
+          keptOnEngine.set(name, labels);
+        },
+        removeVolume: async (name: string) => {
+          keptOnEngine.delete(name);
+        },
+      } as never,
       guard,
       journal: scenario.journal,
       files: scenario.files,
@@ -283,6 +300,25 @@ describe("package jobs on the runner's host", () => {
     expect(heldWhileRunning).not.toContain(true);
   });
 
+  it("says no packages from a check whose upgrade list failed, though its unit ended well, and keeps apt's words", async () => {
+    supportedHost();
+    const log = "== dpkg-audit\n== exit 0\n== upgrade\nE: The package lists are damaged\n== exit 100\n";
+    const scenario = {
+      helperSays: '{"outcome":"started"}\n',
+      unit: { verb: "check", log, status: "success exited 0" },
+      running: [],
+    };
+
+    const result = await jobsFor(scenario, "check").run(job());
+
+    expect(result).toMatchObject({
+      succeeded: false,
+      outcome: HOST_PACKAGE_OUTCOMES.checkIncomplete("upgrade", "E: The package lists are damaged"),
+    });
+    expect(result).not.toHaveProperty("packages");
+    expect(result.output).toContain("E: The package lists are damaged");
+  });
+
   it("checks a dnf host with dnf, security fixes named by its advisories", async () => {
     supportedHost("dnf");
     const scenario = {
@@ -373,6 +409,109 @@ describe("package jobs on the runner's host", () => {
     expect(started).toEqual(["tika"]);
     expect(heldWhileRunning[0]).toBe(true);
     expect(guard.isHeld("tika")).toBe(false);
+  });
+
+  describe("what ran before the run, kept for a runner that starts again midway", () => {
+    const UPGRADED = { verb: "upgrade", log: "Setting up docker-ce (5:29.1.0-1) ...\n", status: "success exited 0" };
+    const upgrade = job({ action: "upgrade_packages", packages: ["docker-ce"] });
+    const KEPT = `autoheal-package-run-${JOB}`;
+    // As the runner that began the run left it: what ran then written down, the unit done, and this runner new.
+    const afterRestart = (ranBefore: [string, string][] | null) => {
+      if (ranBefore !== null) {
+        keptOnEngine.set(KEPT, { "autoheal.package-run.running": JSON.stringify(ranBefore) });
+      }
+      leaveRun(UPGRADED.verb, UPGRADED.log, UPGRADED.status);
+      utimesSync(join(hostRoot, `var/log/autoheal/${JOB}-upgrade.log`), new Date(NOW), new Date(NOW));
+    };
+    const BOTH: [string, string][] = [
+      ["paperless", "paperless"],
+      ["tika", "tika"],
+    ];
+
+    it("is kept while the run goes on, and let go of once the run is followed to its end", async () => {
+      supportedHost();
+      let keptWhileRunning: string | undefined;
+      const jobs = jobsFor({
+        helperSays: '{"outcome":"started"}',
+        unit: UPGRADED,
+        running: ["paperless", "tika"],
+        onWait: () => {
+          keptWhileRunning ??= keptOnEngine.get(KEPT)?.["autoheal.package-run.running"];
+        },
+      });
+
+      await jobs.run(upgrade);
+
+      expect(JSON.parse(keptWhileRunning!)).toEqual(BOTH);
+      expect(keptOnEngine.has(KEPT)).toBe(false);
+    });
+
+    it("starts again what the run had already stopped when the runner came back, and names it", async () => {
+      supportedHost();
+      afterRestart(BOTH);
+      // By the time this runner looks, tika is down: nothing but what was written down says it ran.
+      const jobs = jobsFor({ helperSays: null, running: ["paperless"] });
+
+      const runs = await jobs.followable();
+      const result = await runs[0]!.result;
+
+      expect(result.outcome).toBe("The upgrade finished. Started again: tika. The runner restarted while it ran.");
+      expect(started).toEqual(["tika"]);
+      expect(keptOnEngine.has(KEPT)).toBe(false);
+    });
+
+    it("starts nothing on a guess where nothing was written down, as for a run from before this", async () => {
+      supportedHost();
+      afterRestart(null);
+      const jobs = jobsFor({ helperSays: null, running: ["paperless"] });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(result.outcome).toBe("The upgrade finished. The runner restarted while it ran.");
+      expect(started).toEqual([]);
+    });
+
+    it("does not start a container made again since under the name of one that ran, and says it is not back", async () => {
+      supportedHost();
+      afterRestart(BOTH);
+      const jobs = jobsFor({ helperSays: null, running: ["paperless"], ids: { tika: "made-again-since" } });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(started).toEqual([]);
+      expect(result.outcome).toContain("Not running again yet: tika.");
+    });
+
+    it("keeps to one set never to restart and a protected one after a restart too", async () => {
+      supportedHost();
+      afterRestart([...BOTH, ["npm", "npm"], ["backup-once", "backup-once"]]);
+      const jobs = jobsFor({
+        helperSays: null,
+        running: ["paperless"],
+        restartPolicies: { "backup-once": "no" },
+      });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(started).toEqual(["tika"]);
+      expect(result.outcome).toContain("Not running again yet: npm, backup-once.");
+    });
+
+    it("does not begin the run where what runs cannot be written down first", async () => {
+      supportedHost();
+      const jobs = jobsFor({
+        helperSays: '{"outcome":"started"}',
+        unit: UPGRADED,
+        running: ["paperless", "tika"],
+        cannotWriteDown: true,
+      });
+
+      const result = await jobs.run(upgrade);
+
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toContain("no space left on device");
+      expect(created).toEqual([]);
+    });
   });
 
   it("leaves where they are one set never to restart, a protected one and the runner, and names them", async () => {

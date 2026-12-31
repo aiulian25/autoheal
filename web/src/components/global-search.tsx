@@ -50,8 +50,9 @@ export function GlobalSearch({ currentHostId }: { currentHostId?: string }) {
     staleTime: SEARCH_LIMITS.cacheMilliseconds,
   });
   const results = debounced === term && result.isSuccess ? result.data.results : [];
-  const active = results[selected];
   const show = open && term.length >= 2;
+  // Only a result that is in sight can be the chosen one: with the list closed, Enter opens nothing.
+  const active = show ? results[selected] : undefined;
   const close = () => {
     setOpen(false);
     setSelected(0);

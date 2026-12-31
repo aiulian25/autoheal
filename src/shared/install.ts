@@ -340,7 +340,29 @@ const USER_VARIABLE = "PUID";
 const GROUP_VARIABLE = "PGID";
 const TIME_ZONE_VARIABLE = "TZ";
 const NUMERIC_USER = /^\d+(:\d+)?$/;
-const lastFolder = (path: string) => path.split("/").filter(Boolean).at(-1) ?? "data";
+const DEFAULT_DATA_FOLDER = "data";
+const FIRST_NUMBERED_COPY = 2;
+
+/**
+ * A folder of the app's own for each of these mount targets, none of them one already in use. Named after the
+ * target's last folder; where that is taken, as `/srv/data` and `/app/data` would both be `./data`, after its last two,
+ * then numbered. Two targets never share one: that would put two sets of data in one folder unasked.
+ */
+function ownFolders(targets: readonly string[], inUse: readonly string[]): { source: string; target: string }[] {
+  const taken = new Set(inUse);
+  return targets.map((target) => {
+    const parts = target.split("/").filter(Boolean);
+    const last = parts.at(-1) ?? DEFAULT_DATA_FOLDER;
+    const candidates = [last, ...(parts.length > 1 ? [parts.slice(-2).join("-")] : [])].map((name) => `./${name}`);
+    let source = candidates.find((candidate) => !taken.has(candidate));
+    for (let copy = FIRST_NUMBERED_COPY; source === undefined; copy += 1) {
+      const numbered = `./${last}-${copy}`;
+      if (!taken.has(numbered)) source = numbered;
+    }
+    taken.add(source);
+    return { source, target };
+  });
+}
 
 const WEB_ADDRESS = /^https?:$/;
 const ADDRESS_PART = /^[\w.-]+$/;
@@ -414,6 +436,8 @@ export type ProjectPage =
   | { kind: "composeTooLarge" }
   // The Compose file a person chose is not in the project now: no other is taken in its place.
   | { kind: "variantGone"; file: string }
+  // The Compose file a person chose is listed, but could not be read this time: nothing is offered in its place.
+  | { kind: "variantUnreadable"; file: string }
   | ({ kind: "compose"; text: string; files: string[]; file: string; folder: string } & ProjectSource)
   | { kind: "severalImages"; images: string[] }
   | { kind: "unknownSite" };
@@ -506,9 +530,10 @@ export function draftOf(
   const usablePlaces = profile.places.filter((place) => place.path.split("/").filter(Boolean).length > 1);
   const taken = new Set(recipe?.mounts.map((mount) => mount.target));
   const mounts = recipe?.mounts ?? [];
-  const volumeMounts = [...new Set([...(hints?.volumes ?? []), ...facts.volumes])]
-    .filter((target) => !taken.has(target))
-    .map((target) => ({ source: `./${lastFolder(target)}`, target }));
+  const volumeMounts = ownFolders(
+    [...new Set([...(hints?.volumes ?? []), ...facts.volumes])].filter((target) => !taken.has(target)),
+    mounts.map(({ source }) => source),
+  );
   const imageSecrets = facts.environment
     .filter((entry) => entry.value === "" && SECRET_NAME.test(entry.name))
     .map((entry) => entry.name);

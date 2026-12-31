@@ -180,13 +180,87 @@ describe("a container's files, in the dashboard", () => {
     });
   });
 
+  describe("an upload over a file the list does not show", () => {
+    const THERE = "/big.bin is already there.";
+    // A host that holds big.bin, which its list, cut short or failed, never showed.
+    const sent = (list: () => FileAnswer) => {
+      const bodies: { operation: string; path?: string }[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as { operation: string; path?: string };
+          bodies.push(body);
+          const given =
+            body.operation === "list" ? list() : body.operation === "create" ? answer({ error: THERE }) : answer({});
+          return new Response(JSON.stringify(given), { headers: { "content-type": "application/json" } });
+        }),
+      );
+      return bodies;
+    };
+    const writes = (bodies: { operation: string }[]) => bodies.filter(({ operation }) => operation === "write");
+    const choose = () =>
+      fireEvent.change(screen.getByLabelText("Upload"), { target: { files: [new File(["new"], "big.bin")] } });
+
+    it.each([
+      ["was cut short", () => answer({ entries: [entry("notes.txt", "file", 3)], truncated: true })],
+      ["could not be read", () => answer({ error: "the container has no ls" })],
+    ])("asks before replacing when the list %s, and a no writes nothing", async (_what, list) => {
+      const bodies = sent(list);
+      show();
+      await waitFor(() => expect(bodies.some(({ operation }) => operation === "list")).toBe(true));
+
+      choose();
+
+      const replacing = await screen.findByRole("group", { name: "Replace big.bin?" });
+      expect(within(replacing).getByText("goes: what /big.bin holds now")).toBeTruthy();
+      expect(screen.queryByText(THERE)).toBeNull();
+      fireEvent.click(within(replacing).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("group", { name: "Replace big.bin?" })).toBeNull();
+      expect(writes(bodies)).toEqual([]);
+    });
+
+    it("replaces it only on a yes", async () => {
+      const bodies = sent(() => answer({ entries: [] }));
+      show();
+      await waitFor(() => expect(bodies.some(({ operation }) => operation === "list")).toBe(true));
+
+      choose();
+      fireEvent.click(
+        within(await screen.findByRole("group", { name: "Replace big.bin?" })).getByRole("button", {
+          name: "Replace file",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(writes(bodies)).toEqual([{ operation: "write", path: "/big.bin", content: base64FromText("new") }]),
+      );
+    });
+
+    it("shows any other refusal as it is, and asks nothing", async () => {
+      const bodies = sent(() => answer({ entries: [] }));
+      vi.mocked(fetch).mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { operation: string };
+        bodies.push(body);
+        const given = body.operation === "create" ? answer({ error: "this runner does not know create" }) : answer({});
+        return new Response(JSON.stringify(given), { headers: { "content-type": "application/json" } });
+      });
+      show();
+
+      choose();
+
+      expect(await screen.findByText("this runner does not know create")).toBeTruthy();
+      expect(screen.queryByRole("group", { name: "Replace big.bin?" })).toBeNull();
+      expect(writes(bodies)).toEqual([]);
+    });
+  });
+
   it("offers Upload as a button the keyboard reaches, opening the chooser, and waiting while a file is written", async () => {
     const writing: { finish?: () => void } = {};
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: string, init?: RequestInit) => {
         const { operation } = JSON.parse(String(init?.body)) as { operation: string };
-        if (operation === "write") {
+        if (operation === "create") {
           await new Promise<void>((resolve) => {
             writing.finish = () => resolve();
           });
@@ -237,9 +311,11 @@ describe("a container's files, in the dashboard", () => {
 
     const upload = screen.getByLabelText("Upload");
     fireEvent.change(upload, { target: { files: [new File(["hello"], "hello.txt")] } });
+    // Not in the list: the host is asked to write it only where nothing is there.
     await waitFor(() =>
-      expect(asked).toContainEqual({ operation: "write", path: "/hello.txt", content: base64FromText("hello") }),
+      expect(asked).toContainEqual({ operation: "create", path: "/hello.txt", content: base64FromText("hello") }),
     );
+    expect(asked).not.toContainEqual({ operation: "write", path: "/hello.txt", content: base64FromText("hello") });
 
     // An upload over a file that is there asks first, and a no writes nothing.
     const over = { operation: "write", path: "/notes.txt", content: base64FromText("new") };

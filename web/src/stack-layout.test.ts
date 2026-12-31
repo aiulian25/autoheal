@@ -90,3 +90,39 @@ describe("where the map puts each dot", () => {
     expect(distance("anchor", "npm")).toBeLessThan(distance("anchor", "gauges"));
   });
 });
+
+describe("where the map puts the dots of a host at the limit of what is reported", () => {
+  const CONTAINERS = 1_000;
+  // Laying it out by every pair took half a minute here: far more room than this leaves, far less than that.
+  const LAID_OUT_WITHIN_MILLISECONDS = 10_000;
+  const full: TopologySnapshot = {
+    capturedAt: 1,
+    nodes: Array.from({ length: CONTAINERS }, (_, index) =>
+      node(`node${index}`, index % 3 === 0 ? `p${index % 40}` : null),
+    ),
+    edges: Array.from({ length: CONTAINERS / 2 }, (_, index) =>
+      shared(`node${index}`, `node${(index * 7 + 1) % CONTAINERS}`),
+    ),
+    truncated: false,
+    notes: [],
+  };
+
+  it("places every one inside the map, the same each time, without holding the page for long", () => {
+    const graph = mapGraph(full, false);
+    const started = performance.now();
+    const places = layoutMap(graph);
+    expect(performance.now() - started).toBeLessThan(LAID_OUT_WITHIN_MILLISECONDS);
+
+    expect(places.size).toBe(CONTAINERS);
+    expect(layoutMap(graph)).toEqual(places);
+    for (const { x, y } of places.values()) {
+      expect(x).toBeGreaterThanOrEqual(MAP_LAYOUT.margin);
+      expect(x).toBeLessThanOrEqual(MAP_LAYOUT.width - MAP_LAYOUT.margin);
+      expect(y).toBeGreaterThanOrEqual(MAP_LAYOUT.margin);
+      expect(y).toBeLessThanOrEqual(MAP_LAYOUT.height - MAP_LAYOUT.margin);
+    }
+    // Still spread over the map, not heaped: nearly every dot has a pixel of its own.
+    const pixels = new Set([...places.values()].map(({ x, y }) => `${Math.round(x)},${Math.round(y)}`));
+    expect(pixels.size).toBeGreaterThan(CONTAINERS * 0.9);
+  });
+});

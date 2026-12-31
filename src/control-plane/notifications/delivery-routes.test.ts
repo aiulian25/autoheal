@@ -112,6 +112,55 @@ describe("notification delivery API", () => {
     expect(plane.stdout.join("\n")).not.toContain(PRIVATE);
     expect(plane.stdout.join("\n")).not.toContain("replacement-private-token");
   });
+  describe("the weekly network report, which goes the way alerts go", () => {
+    const HOUR = 60 * 60_000;
+    const DAY = 24 * HOUR;
+    const quietFromTenToSeven: NotificationRule = {
+      id: randomUUID(),
+      hostId: null,
+      priorities: ["low"],
+      channels: ["gotify"],
+      quietStartMinute: 22 * 60,
+      quietEndMinute: 7 * 60,
+      urgentOverride: false,
+      escalateAfterMinutes: null,
+      escalationChannels: [],
+    };
+    const report = (writtenAt: number) =>
+      plane.services.notifier.networkReport("Your network this week", "All quiet.", writtenAt);
+    // Read from the store: moving the clock to an hour of the day leaves the sign-in behind.
+    const events = () =>
+      plane.services.databaseHandle.sqlite.prepare("SELECT kind, priority FROM notification_events").all();
+    const atHour = (hour: number) => Math.floor(plane.clock.now / DAY) * DAY + hour * HOUR;
+
+    it("waits out quiet hours for its low priority, then is sent once", async () => {
+      expect((await admin.put(API_ROUTES.notificationRouting, { rules: [quietFromTenToSeven] })).statusCode).toBe(200);
+      plane.clock.now = atHour(23);
+
+      await report(plane.clock.now);
+      await plane.services.notificationDeliveries.tick();
+      expect(requests).toHaveLength(0);
+      expect(events()).toEqual([{ kind: "network_report", priority: "low" }]);
+
+      plane.clock.now = atHour(24 + 7);
+      await plane.services.notificationDeliveries.tick();
+      expect(requests).toHaveLength(1);
+    });
+
+    it("is sent at the next round outside quiet hours, and one report handed over twice is one event", async () => {
+      expect((await admin.put(API_ROUTES.notificationRouting, { rules: [quietFromTenToSeven] })).statusCode).toBe(200);
+      plane.clock.now = atHour(12);
+      const writtenAt = plane.clock.now;
+
+      await report(writtenAt);
+      await report(writtenAt);
+      await plane.services.notificationDeliveries.tick();
+
+      expect(requests).toHaveLength(1);
+      expect(events()).toHaveLength(1);
+    });
+  });
+
   it("queues an alert captured without any channels only when asked", async () => {
     await admin.delete(integration());
     await runnerNotice();

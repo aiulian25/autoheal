@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startTestControlPlane, type TestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
@@ -11,7 +12,7 @@ import {
   type RebootPlanBody,
 } from "../../shared/reboot-plans.js";
 import type { Actor } from "../audit/audit-log.js";
-import { hosts, users } from "../database/schema.js";
+import { hosts, rebootPlans, users } from "../database/schema.js";
 import { RebootPlansService } from "./reboot-plans-service.js";
 
 describe("a reboot plan's own window and cancellation", () => {
@@ -21,6 +22,8 @@ describe("a reboot plan's own window and cancellation", () => {
   let asked: string[];
   // What the host shows of its reboot: back from a new boot, or refused it.
   let progress: { cameBack: boolean; heard: boolean; refused: boolean };
+  // The availability groups of the plan's hosts as they are now, by revision; none unless a test sets some.
+  let groupsNow: Record<string, string>;
   let service: RebootPlansService;
 
   beforeEach(async () => {
@@ -36,6 +39,7 @@ describe("a reboot plan's own window and cancellation", () => {
     admin = { userId: id, username: "admin", ip: "127.0.0.1", requestId: "test" };
     asked = [];
     progress = { cameBack: false, heard: true, refused: false };
+    groupsNow = {};
     const jobs = controlPlane.services.jobsService;
     service = new RebootPlansService({
       databaseHandle: controlPlane.services.databaseHandle,
@@ -49,6 +53,7 @@ describe("a reboot plan's own window and cancellation", () => {
       },
       power: { powerOf: () => null, lastSeenOf: () => controlPlane.clock.now, rebootProgress: () => progress },
       probes: { evidence: () => null, nameOf: () => null },
+      availability: { problemFor: () => null, membershipOf: () => groupsNow },
       rebootRequired: () => true,
       clock: () => controlPlane.clock.now,
     });
@@ -71,6 +76,60 @@ describe("a reboot plan's own window and cancellation", () => {
   });
   const planNow = () => service.list()[0]!;
   const stepsNow = () => planNow().steps.map(({ status }) => status);
+
+  describe("held to the availability groups its review saw", () => {
+    const refusedAsChanged = expect.objectContaining({ code: API_ERRORS.availabilityChanged });
+    const pausedAsChanged = { status: REBOOT_PLAN_STATUS.paused, reason: REBOOT_PLAN_TEXT.groupsChanged };
+    // The first host back, then the next one's turn.
+    const nextTurn = () => {
+      progress.cameBack = true;
+      service.tick();
+      service.tick();
+    };
+
+    it("approves only what its review saw: a member changed, a group gone, or no record at all refuses", () => {
+      groupsNow = { app: "one" };
+      const { groups } = service.preview(admin, body());
+      expect(groups).toEqual({ app: "one" });
+
+      expect(() => service.create(admin, body())).toThrow(refusedAsChanged);
+      groupsNow = { app: "two" };
+      expect(() => service.create(admin, { ...body(), groups })).toThrow(refusedAsChanged);
+      groupsNow = {};
+      expect(() => service.create(admin, { ...body(), groups })).toThrow(refusedAsChanged);
+      expect(asked).toEqual([]);
+
+      groupsNow = { app: "one" };
+      service.create(admin, { ...body(), groups });
+      expect(asked).toEqual([hostIds[0]]);
+    });
+
+    it("pauses before the next reboot once a group of its hosts has changed since it was approved", () => {
+      groupsNow = { app: "one" };
+      service.create(admin, { ...body(), groups: { app: "one" } });
+      groupsNow = { app: "one", files: "one" };
+      nextTurn();
+      expect(asked).toEqual([hostIds[0]]);
+      expect(planNow()).toMatchObject(pausedAsChanged);
+    });
+
+    it("pauses a plan approved before groups were kept, where a group touches its hosts now", () => {
+      groupsNow = { app: "one" };
+      const { id } = service.create(admin, { ...body(), groups: { app: "one" } });
+      const database = controlPlane.services.databaseHandle.database;
+      const { stateJson } = database.select().from(rebootPlans).where(eq(rebootPlans.id, id)).get()!;
+      const state = JSON.parse(stateJson) as { body: RebootPlanBody };
+      const older = { ...state, body: { ...state.body, groups: undefined } };
+      database
+        .update(rebootPlans)
+        .set({ stateJson: JSON.stringify(older) })
+        .where(eq(rebootPlans.id, id))
+        .run();
+      nextTurn();
+      expect(asked).toEqual([hostIds[0]]);
+      expect(planNow()).toMatchObject(pausedAsChanged);
+    });
+  });
 
   it("waits for its start to the moment, then asks the first host only", () => {
     const start = controlPlane.clock.now + MILLISECONDS_PER_HOUR;

@@ -20,7 +20,6 @@ import { RunnerRelay } from "./runner-relay.js";
 import type { WaitingRunners } from "./waiting-runners.js";
 
 const OPEN_JOBS = [JOB_STATUS.pending, JOB_STATUS.delivered];
-const OPEN_STATUSES: ReadonlySet<string> = new Set(OPEN_JOBS);
 
 // What the audit log keeps of new settings: names, ports and paths; never a value.
 const shapeOf = (settings: ContainerSettings) => ({
@@ -42,7 +41,7 @@ export class SettingsService {
 
   constructor(
     private readonly access: Pick<ContainerAccessService, "require">,
-    private readonly jobs: Pick<JobsService, "request" | "list" | "onFinished">,
+    private readonly jobs: Pick<JobsService, "request" | "expireStale" | "onFinished">,
     private readonly auditLog: AuditLog,
     runners: Pick<WaitingRunners, "wake">,
     private readonly databaseHandle: DatabaseHandle,
@@ -84,13 +83,25 @@ export class SettingsService {
 
   apply(actor: Actor, hostId: string, containerName: string, settings: ContainerSettings): JobView {
     this.access.require(hostId, containerName, actor.userId);
-    const editing = this.jobs
-      .list(hostId, containerName)
-      .some((job) => job.action === JOB_ACTION.edit && OPEN_STATUSES.has(job.status));
-    if (editing) {
-      throw new DomainError(API_ERRORS.editBusy);
-    }
+    // An edit left waiting past its time is over before one is looked for: it holds the container no longer.
+    this.jobs.expireStale();
     const job = this.database.transaction(() => {
+      // Looked for among every job of the container, not only the newest a list shows.
+      const editing = this.database
+        .select({ id: jobs.id })
+        .from(jobs)
+        .where(
+          and(
+            eq(jobs.hostId, hostId),
+            eq(jobs.containerName, containerName),
+            eq(jobs.action, JOB_ACTION.edit),
+            inArray(jobs.status, OPEN_JOBS),
+          ),
+        )
+        .get();
+      if (editing !== undefined) {
+        throw new DomainError(API_ERRORS.editBusy);
+      }
       const requested = this.jobs.request({ kind: "user", actor }, hostId, containerName, JOB_ACTION.edit, null);
       this.database
         .update(jobs)

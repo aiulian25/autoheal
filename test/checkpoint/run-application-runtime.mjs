@@ -7,9 +7,11 @@ import { DockerClient } from "../../dist/server/runner/docker-client.js";
 import { ApplicationBackups } from "../../dist/server/runner/application-backups.js";
 import { RemedyGuard } from "../../dist/server/runner/remedy-guard.js";
 import { HOST_HELPER } from "../../dist/server/shared/constants.js";
+import { FIXTURE_LABEL, JOURNAL_LABEL, engineSocket, removeOwned } from "./owned-cleanup.mjs";
 const image = process.argv[2];
 if (!image) throw Error("Usage: node test/checkpoint/run-application-runtime.mjs <isolated-image>");
-const docker = new DockerClient("/var/run/docker.sock"),
+// The engine the docker command is pointed at, which is where the image named above was made: one engine for all of it.
+const docker = new DockerClient(engineSocket(process.env)),
   prefix = `autoheal-app-proof-${randomUUID()}`;
 const self = `${prefix}-runner`,
   a = `${prefix}-a`,
@@ -49,11 +51,11 @@ const client = {
 };
 try {
   assert.equal(
-    (await docker.volumes("autoheal.application-backup.journal")).length,
+    (await docker.volumes(JOURNAL_LABEL)).length,
     0,
     "Use an engine without existing application recovery records for this isolated fixture.",
   );
-  for (const volume of volumes) await docker.createVolume(volume, { "autoheal.fixture": prefix });
+  for (const volume of volumes) await docker.createVolume(volume, { [FIXTURE_LABEL]: prefix });
   await create(self, { Cmd: ["application-copy", "wait"], Labels: { [HOST_HELPER.label]: HOST_HELPER.labelValue } });
   await docker.start(self);
   const seed = `require('node:fs').writeFileSync('/one/original','original fixture');require('node:fs').writeFileSync('/two/secondary','second fixture');`;
@@ -135,16 +137,8 @@ try {
     }),
   );
 } finally {
-  for (const name of containers.reverse()) {
-    const value = await docker.inspect(name).catch(() => null);
-    if (!value) continue;
-    await docker.stop(name, 5).catch(() => undefined);
-    await docker.removeStopped(name).catch(() => undefined);
-  }
-  for (const volume of await docker.volumes("autoheal.application-backup.journal").catch(() => [])) {
-    const record = JSON.parse(volume.Labels?.["autoheal.application-backup.record"] ?? "{}");
-    if (record.members?.some((member) => member.name?.startsWith(prefix)))
-      await docker.removeVolume(volume.Name).catch(() => undefined);
-  }
-  for (const volume of volumes) await docker.removeVolume(volume).catch(() => undefined);
+  // Beside whatever failed above, never in its place: what is still on the engine is said, and fails the check.
+  const left = await removeOwned(docker, { prefix, containers: containers.toReversed(), volumes });
+  for (const each of left) console.error(`LEFT BEHIND: ${each}`);
+  if (left.length > 0) process.exitCode = 1;
 }

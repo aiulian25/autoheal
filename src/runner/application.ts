@@ -41,6 +41,7 @@ import {
   HEARTBEAT_INTERVAL_MILLISECONDS,
   RUNNER_BODY_LIMIT_BYTES,
   HOST_TEXT_LIMIT,
+  HOST_TERMINAL_ROOT,
   INVENTORY_REPORT_DELAY_MILLISECONDS,
   INVENTORY_REPORT_LATEST_MILLISECONDS,
   METRICS_INTERVAL_MILLISECONDS,
@@ -195,7 +196,10 @@ interface RunnerRuntime {
   // The publishers this fleet trusts and where an update waits for a signed image.
   trust: { policy: ImageTrustPolicy };
   // The service checks this host makes from where it is, and what the last ones it was given saw.
-  serviceProbes: { checks: ServiceProbes; reports: ProbeReport[] };
+  // Null for a host reached over SSH: its runner is a part of the control plane, and a check made from there would
+  // be made on the control plane's network and resolver, then reported as this host's. Such a host makes none, and
+  // says it cannot, so a check assigned to it reads as not known rather than as answered from the wrong place.
+  serviceProbes: { checks: ServiceProbes; reports: ProbeReport[] } | null;
   // The Ollama client for the settings in use, made again only when they change.
   localModel: { settings: OllamaSettings; client: OllamaClient } | null;
   // Whether the last heartbeat got through: the first one that does after none did is logged.
@@ -236,6 +240,9 @@ interface RunnerRuntime {
   metricsProblem: string | null;
   // Why the control plane's last maintenance policy was not taken, logged once rather than at every heartbeat.
   maintenanceProblem: string | null;
+  // A look at what broke while nobody listened, owed since the event stream connected with no policy taken yet: made
+  // then, every claim would be refused and nothing would bring the look again. Made once the first policy is taken.
+  catchUpOwed: { streamLostAt: number | null; since: number } | null;
 }
 
 // The .env's Ollama wins; else the control plane's, once it has said; else none yet.
@@ -432,7 +439,7 @@ export async function createRuntime(
     fromControlPlane: null,
     registries,
     trust,
-    serviceProbes: { checks: new ServiceProbes(), reports: [] },
+    serviceProbes: localHost === null ? null : { checks: new ServiceProbes(), reports: [] },
     localModel: null,
     reachingControlPlane: false,
     docker,
@@ -467,6 +474,7 @@ export async function createRuntime(
     metricsRunning: false,
     metricsProblem: null,
     maintenanceProblem: null,
+    catchUpOwed: null,
   };
   // Data is copied and backed up by helpers of Autoheal's image: this runner's own container's, or on an SSH host,
   // which has none, the exact release the control plane names, pulled there the first time.
@@ -497,7 +505,8 @@ export async function createRuntime(
     reportProgress: (jobId, update) => controlPlane?.reportJobProgress(jobId, { update }) ?? Promise.resolve(),
     reportOutput: (jobId, output) => controlPlane?.reportJobProgress(jobId, { output }) ?? Promise.resolve(),
   });
-  await containerBackups.recover().catch(() => undefined);
+  // Not caught: without its records read, nothing says which containers a restore left on half-written data.
+  await containerBackups.recover();
   runtime.containerBackups = containerBackups;
   guard.externalRecoveryBlocked = (name, id) =>
     applicationBackups.isBlocked(name, id) || containerBackups.isBlocked(name);
@@ -620,18 +629,42 @@ function touchAlive(runtime: RunnerRuntime) {
   if (runtime.aliveFile !== null) touchAliveFile(runtime.aliveFile, Date.now());
 }
 
-/** Containers that broke while no event stream was connected are handled once it is. */
-async function catchUp(runtime: RunnerRuntime, streamLostAt: number | null) {
+/**
+ * Containers that broke while no event stream was connected are handled once it is. `asOf` is when the stream
+ * connected: the hour looked back over ends there, however long the look then had to wait.
+ */
+async function catchUp(runtime: RunnerRuntime, streamLostAt: number | null, asOf: number = Date.now()) {
   try {
     // The events that would have told the inventory what changed were missed too.
     runtime.inventory.invalidateAll();
-    const count = runtime.watcher.catchUp(await runtime.inventory.snapshot(), Date.now(), streamLostAt);
+    const count = runtime.watcher.catchUp(await runtime.inventory.snapshot(), asOf, streamLostAt);
     if (count > 0) {
       log(RUNNER_MESSAGES.catchingUp(count));
     }
   } catch (error) {
     log(RUNNER_MESSAGES.catchUpFailed(describeError(error)));
   }
+}
+
+/**
+ * The look at what was missed, now or as soon as it can do anything. A runner of a control plane heals nothing until
+ * it has that control plane's policy, so a look made before the first one arrives is refused for every container,
+ * and no later event brings a container that stays down back up for another. It is kept then, the earliest one where
+ * the stream connects again meanwhile, and made by the report that brings the policy.
+ */
+function catchUpOnceAllowed(runtime: RunnerRuntime, streamLostAt: number | null) {
+  if (runtime.maintenance !== null && !runtime.maintenance.ready) {
+    runtime.catchUpOwed ??= { streamLostAt, since: Date.now() };
+    return;
+  }
+  void runtime.lifecycle.run(() => catchUp(runtime, streamLostAt));
+}
+
+function catchUpIfOwed(runtime: RunnerRuntime) {
+  const owed = runtime.catchUpOwed;
+  if (owed === null || runtime.maintenance?.ready !== true) return;
+  runtime.catchUpOwed = null;
+  void runtime.lifecycle.run(() => catchUp(runtime, owed.streamLostAt, owed.since));
 }
 
 /** One look at the container listing: a break the stream missed at two looks in a row drops it, to connect again. */
@@ -676,7 +709,7 @@ export async function watchEvents(
       reportSoon(runtime);
       heardAt = Date.now();
       touchAlive(runtime);
-      void runtime.lifecycle.run(() => catchUp(runtime, streamLostAt));
+      catchUpOnceAllowed(runtime, streamLostAt);
       look();
       looks = setInterval(look, lookEvery);
       for await (const event of events) {
@@ -889,7 +922,7 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
     const clockOffSeconds = runtime.maintenance?.clockOffSeconds ?? null;
     // The dashboard keeps these fields, and checks the same names on each request.
     const capabilities = new Set(runnerCapabilities(runtime.config));
-    const probeResults = runtime.serviceProbes.reports;
+    const probeResults = runtime.serviceProbes?.reports ?? [];
     const payload: Heartbeat = {
       applicationBackups: capabilities.has(RUNNER_CAPABILITY.applicationBackups),
       rollouts: capabilities.has(RUNNER_CAPABILITY.rollouts),
@@ -913,9 +946,11 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
       containerAccess: runtime.config.containerAccess,
       docker: true,
       hostTerminal: runtime.config.hostTerminal,
+      ...(runtime.config.hostTerminal
+        ? { hostTerminalUser: runtime.config.hostTerminalUser ?? HOST_TERMINAL_ROOT }
+        : {}),
       hostDeploy: runtime.config.hostDeploy,
-      serviceProbes: true,
-      probeAttempts: true,
+      ...(runtime.serviceProbes === null ? {} : { serviceProbes: true, probeAttempts: true }),
       ...(probeResults.length === 0 ? {} : { probeResults }),
       ...(driftReport === null ? {} : { stackDrift: driftReport }),
       ...(clockOffSeconds === null ? {} : { clockSkewSeconds: clockOffSeconds }),
@@ -925,6 +960,7 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
     };
     const answer = await runtime.controlPlane.heartbeat(fitted(payload));
     applyMaintenance(runtime, answer?.control?.maintenance);
+    catchUpIfOwed(runtime);
     runtime.fromControlPlane = answer ?? runtime.fromControlPlane;
     // A rotated or revoked credential stops being used from the next pull or check on, and a changed trust policy
     // makes every image's provenance a fresh question.
@@ -932,8 +968,11 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
       runtime.registries.allowed = answer.registries ?? [];
       runtime.trust.policy = answer.imageTrust ?? EMPTY_TRUST_POLICY;
       // What was reported has been taken; results that came in since go with the next report.
-      runtime.serviceProbes.reports = runtime.serviceProbes.reports.filter((report) => !probeResults.includes(report));
-      startProbes(runtime, answer.probes ?? []);
+      const { serviceProbes } = runtime;
+      if (serviceProbes !== null) {
+        serviceProbes.reports = serviceProbes.reports.filter((report) => !probeResults.includes(report));
+        startProbes(runtime, serviceProbes, answer.probes ?? []);
+      }
     }
     const control = answer?.control;
     // What the clock that stamps the resets read as it answered: every control plane that sends them says so too.
@@ -969,15 +1008,19 @@ export const widestOf = (pending: ReportScope | null, asked: ReportScope): Repor
  * The checks an answer gave, made beside the reports so a slow one never holds the next report back, a container's
  * change included. Their results go with the report that follows them. A batch still running skips the next.
  */
-function startProbes(runtime: RunnerRuntime, given: NonNullable<HeartbeatResponse["probes"]>) {
+function startProbes(
+  runtime: RunnerRuntime,
+  serviceProbes: NonNullable<RunnerRuntime["serviceProbes"]>,
+  given: NonNullable<HeartbeatResponse["probes"]>,
+) {
   if (given.length === 0 || runtime.probing) return;
   runtime.probing = true;
   void runtime.lifecycle.run(async () => {
     try {
       // The whole batch is bounded by the deadline the control plane waits for, each check by its own timeout.
       const deadline = AbortSignal.timeout(PROBE_LIMITS.vantageDeadlineSeconds * MILLISECONDS_PER_SECOND);
-      const reports = await runtime.serviceProbes.checks.run(given, deadline).catch(() => []);
-      runtime.serviceProbes.reports = [...runtime.serviceProbes.reports, ...reports];
+      const reports = await serviceProbes.checks.run(given, deadline).catch(() => []);
+      serviceProbes.reports = [...serviceProbes.reports, ...reports];
     } finally {
       runtime.probing = false;
     }

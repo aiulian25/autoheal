@@ -108,7 +108,8 @@ export class TerminalService {
       throw new DomainError(API_ERRORS.terminalNotFound);
     }
     const { user } = this.access.requireHostShell(hostId, actor.userId);
-    return { id: this.create(actor, session, hostId, null, start).id, user };
+    const id = this.create(actor, session, hostId, null, start).id;
+    return user === null ? { id } : { id, user };
   }
 
   private create(

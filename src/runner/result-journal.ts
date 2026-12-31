@@ -137,6 +137,33 @@ export class ResultJournal {
     ).length;
   }
 
+  /** How many entries the journal holds, finished or not: what its limit is counted against. */
+  held(): number {
+    return this.entries.size + this.later.length;
+  }
+
+  /** Every result that is finished and still kept, as it was saved: what an archive is made of. */
+  finished(): ResultReport[] {
+    return [...this.entries.values()].flatMap((entry) => (entry.report === null ? [] : [entry.report]));
+  }
+
+  /**
+   * Lets go of results a person has put in an archive: those very results and no other, and never an action still
+   * unfinished, which goes on holding its container. Gives back how many went.
+   */
+  forget(archived: readonly ResultReport[]): Promise<number> {
+    return this.change(() => {
+      const kept = archived.filter(
+        (report) => JSON.stringify(this.entries.get(keyOf(report))?.report) === JSON.stringify(report),
+      );
+      for (const report of kept) {
+        this.entries.delete(keyOf(report));
+        this.owned.delete(keyOf(report));
+      }
+      return kept.length;
+    });
+  }
+
   /** Jobs on this target an earlier runner reserved and never finished: what a restart or a reboot left behind. */
   unfinished(target: string): string[] {
     return [...this.entries.values()]
@@ -196,7 +223,7 @@ export class ResultJournal {
         );
       if (this.entries.size + this.later.length >= this.capacity)
         throw new Error(
-          "Runner result journal is full; new actions are paused. Restore result delivery before retrying.",
+          "Runner result journal is full; new actions are paused. Restore result delivery before retrying; a runner with no control plane archives its results with the archive-results command.",
         );
       this.entries.set(key, { kind, id, target, report: null });
       this.owned.add(key);

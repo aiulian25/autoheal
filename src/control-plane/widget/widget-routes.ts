@@ -59,7 +59,7 @@ function widgetView(services: ControlPlaneServices): WidgetView {
     updatesAvailable: containers.filter(hasUpdate).length,
     openTasks: tasks.open,
     urgentTasks: tasks.byPriority.urgent,
-    needsYou: services.incidentsService.list({ status: INCIDENT_STATUS.awaitingApproval }).length,
+    needsYou: services.incidentsService.countIn(INCIDENT_STATUS.awaitingApproval),
   };
 }
 

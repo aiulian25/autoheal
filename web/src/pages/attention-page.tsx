@@ -4,6 +4,8 @@ import { Link } from "react-router";
 import type { HostPackagesView } from "../../../src/shared/api.js";
 import { VERDICT_FIXED } from "../../../src/shared/constants.js";
 import {
+  shownSelection,
+  stillHandable,
   carriesHandOver,
   droppedItems,
   handedCount,
@@ -29,6 +31,8 @@ import { type HandOver, SectionLabel } from "./attention/attention-parts.js";
 import { FleetLine } from "./attention/fleet-line.js";
 import { AllClear, LookAt, SnoozedFold } from "./attention/look-at.js";
 import { PlaceCard } from "./attention/place-card.js";
+import { totalOf } from "../board.js";
+import { handableItems } from "./attention/update-rows.js";
 import { OllamaCard } from "./attention/status-strip.js";
 import { SideCard, CardList, AgentPill, ComingUp } from "./attention/side-cards.js";
 
@@ -56,15 +60,6 @@ export function AttentionPage() {
     setDragging(false);
     setDraggingHosts([]);
   };
-  const give: HandOver = (items) => {
-    setHanded(null);
-    handOver.mutate(items, {
-      onSuccess: (view) => {
-        setHanded(handedCount(view));
-        selection.select([]);
-      },
-    });
-  };
   if (board.data === undefined || hosts.data === undefined) {
     return (
       <div className="page">
@@ -85,11 +80,31 @@ export function AttentionPage() {
   const places = needsYouPlaces({
     board: board.data,
     hosts: hosts.data,
-    containers: containers.data ?? [],
+    containers: containers.data ?? null,
     packages: packageViews,
-    homeAssistantUpdates: home?.connected === true ? home.system.updates : [],
+    homeAssistantUpdates: home?.connected === true ? home.system.updates : null,
   });
+  // What the board says cannot be all there is while the containers' own state is not known.
+  const incomplete = containers.data === undefined;
+  // What can still be handed over, across every host: ticks of rows gone since count for nothing.
+  const handable = new Set(places.flatMap((place) => (place.updates === null ? [] : handableItems(place.updates))));
+  const shown = shownSelection(selection, handable);
+  // Only what can still be handed over goes, and once the agent has it only that is unticked.
+  const give: HandOver = (items) => {
+    const going = stillHandable(items, handable);
+    if (going.length === 0) return;
+    setHanded(null);
+    handOver.mutate(going, {
+      onSuccess: (view) => {
+        setHanded(handedCount(view));
+        selection.drop(going);
+      },
+    });
+  };
   const lookAt = lookAtPlaces(board.data);
+  // The board gives the first of what needs a person; past those, it says how many more there are.
+  const needsYouTotal = totalOf(board.data, "needsYou");
+  const unseen = needsYouTotal - needsYou.length;
   const lookAtCount = lookAt.reduce((sum, place) => sum + place.tasks.length, 0);
   const hostsNeeding = places.filter((place) => place.kind === ATTENTION_PLACE.host).length;
   const healed = done.filter((card) => isIncident(card) && card.incident.verdict === VERDICT_FIXED);
@@ -129,8 +144,10 @@ export function AttentionPage() {
       onDragEnd={stopDragging}
       onDrop={stopDragging}
     >
-      <PageHeader title={text.title} lede={text.lede(needsYou.length, hostsNeeding, lookAtCount)}>
-        <Link to={PATHS.board}>{text.allItems(needsYou.length + autoheal.length + noticed.length)}</Link>
+      <PageHeader title={text.title} lede={text.lede(needsYouTotal, hostsNeeding, lookAtCount)}>
+        <Link to={PATHS.board}>
+          {text.allItems(needsYouTotal + totalOf(board.data, "autoheal") + totalOf(board.data, "noticed"))}
+        </Link>
       </PageHeader>
       <FleetLine hosts={hosts.data} />
       <div className="attention-layout">
@@ -151,16 +168,27 @@ export function AttentionPage() {
                   containers={containers.data ?? []}
                   viewerId={session.user.id}
 
-                  selection={selection}
+                  selection={shown}
                   onHandOver={give}
                   handing={handOver.isPending}
                 />
               ))}
             </section>
           )}
+          {unseen > 0 && (
+            <p className="small">
+              <Link to={PATHS.board}>{text.moreOnBoard(unseen)}</Link>
+            </p>
+          )}
           <LookAt places={lookAt} />
-          {places.length === 0 && lookAt.length === 0 && (
-            <AllClear board={board.data} containers={containers.data ?? []} />
+          {incomplete && (
+            <p className="notice warning small" role="status">
+              {text.incomplete}
+            </p>
+          )}
+          <ErrorNotice error={containers.error} />
+          {places.length === 0 && lookAt.length === 0 && !incomplete && unseen === 0 && (
+            <AllClear board={board.data} containers={containers.data} />
           )}
           <SnoozedFold tasks={snoozedTasks(board.data)} />
         </div>

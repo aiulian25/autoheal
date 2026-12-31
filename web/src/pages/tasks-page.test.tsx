@@ -172,6 +172,37 @@ describe("the tasks page", () => {
     expect(screen.queryByRole("region", { name: "#7 Update whoami on Alder" })).toBeNull();
   });
 
+  it("keeps what is typed in one task's panel to that task, when another already read opens in its place", async () => {
+    const first = apiPath(API_ROUTES.task, { taskId: "t1" });
+    const second = apiPath(API_ROUTES.task, { taskId: "t2" });
+    const cables = { id: "t2", number: 8, title: "Tidy the cables", labels: [], resource: null };
+    const fetch = serve({
+      [API_ROUTES.tasks]: [summary({}), summary(cables)],
+      [first]: detail(),
+      [second]: detail({ ...cables, comments: [] }),
+      [API_ROUTES.assignees]: { users: [{ id: "u1", name: "admin" }], agents: [] },
+      [API_ROUTES.containers]: [whoami],
+    });
+    const router = renderTasks(apiPath(PATHS.task, { taskId: "t2" }));
+    // Both already read: the second is in the cache when it opens again.
+    await screen.findByRole("region", { name: "#8 Tidy the cables" });
+    await router.navigate(apiPath(PATHS.task, { taskId: "t1" }));
+    const whoamiPanel = await screen.findByRole("region", { name: "#7 Update whoami on Alder" });
+    fireEvent.change(within(whoamiPanel).getByLabelText(TEXT.tasks.comment), { target: { value: "Only for whoami" } });
+    fireEvent.change(within(whoamiPanel).getByLabelText(TEXT.tasks.addLabel), { target: { value: "whoami-only" } });
+
+    await router.navigate(apiPath(PATHS.task, { taskId: "t2" }));
+    const cablesPanel = await screen.findByRole("region", { name: "#8 Tidy the cables" });
+    expect(within(cablesPanel).getByLabelText<HTMLTextAreaElement>(TEXT.tasks.comment).value).toBe("");
+    expect(within(cablesPanel).getByLabelText<HTMLInputElement>(TEXT.tasks.addLabel).value).toBe("");
+    fireEvent.change(within(cablesPanel).getByLabelText(TEXT.tasks.comment), { target: { value: "For the cables" } });
+    fireEvent.click(within(cablesPanel).getByRole("button", { name: TEXT.tasks.send }));
+    await waitFor(() => expect(calls(fetch, "POST")).toHaveLength(1));
+    expect(calls(fetch, "POST")).toEqual([
+      [apiPath(API_ROUTES.taskComments, { taskId: "t2" }), { body: "For the cables" }],
+    ]);
+  });
+
   it("lets an admin say from the task what it waits on, and take that back", async () => {
     const taskPath = apiPath(API_ROUTES.task, { taskId: "t1" });
     const blockers = apiPath(API_ROUTES.taskBlockers, { taskId: "t1" });

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { FakeOllama, answer } from "../fakes/fake-ollama.js";
+import { directEngineId } from "../support/engine-socket.js";
 import { E2E_PORT } from "../../playwright.config.js";
 
 export const E2E_LABEL = "com.autoheal.e2e=1";
@@ -124,7 +125,24 @@ function showControlPlaneLogs() {
   console.error(`${CONTROL_PLANE_CONTAINER} said:\n${said.stdout}${said.stderr}`);
 }
 
+/**
+ * The specs make things with the docker command and look at some of them through a client of their own, on the
+ * engine's socket. Both must be the engine that was just found disposable: where they are not, nothing is made or
+ * removed, on either.
+ */
+async function assertOneEngine() {
+  const direct = await directEngineId();
+  if (direct === null) return;
+  const commanded = docker("info", "--format", "{{.ID}}");
+  if (direct !== commanded) {
+    throw new Error(
+      `The docker command and the tests' own client reach different Docker engines (${commanded} and ${direct}). Nothing was made or removed.`,
+    );
+  }
+}
+
 export default async function globalSetup() {
+  await assertOneEngine();
   removeEverything();
   // Started first, so the clean-up has it before anything else is made.
   const ollama = await FakeOllama.start("plain", "0.0.0.0");

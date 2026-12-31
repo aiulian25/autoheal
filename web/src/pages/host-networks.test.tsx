@@ -12,7 +12,8 @@ import {
   type SessionView,
 } from "../../../src/shared/api.js";
 import type { NetworkReport } from "../../../src/shared/networks.js";
-import { SESSION_QUERY_KEY } from "../constants.js";
+import { JOB_EXPIRED } from "../../../src/shared/constants.js";
+import { JOB_REFRESH_MILLISECONDS, SESSION_QUERY_KEY } from "../constants.js";
 import { HostNetworks, LeftBehindOffer, NetworksChip, NetworksHeading } from "./host-networks.js";
 
 const session: SessionView = {
@@ -56,8 +57,21 @@ const job = (overrides: Partial<JobView>) =>
 
 let view: HostNetworksView;
 let posts: { url: string; body: Record<string, unknown> }[];
+// The accepted job as it is found when looked at again by its id: still on its way, unless a test says otherwise.
+const JOB_URL = apiPath(API_ROUTES.job, { jobId: "j1" });
+let followed: () => Response;
+const foundAs = (overrides: Partial<JobView>) => {
+  followed = () => new Response(JSON.stringify(job(overrides)), { status: 200 });
+};
+const notFoundAgain = () => {
+  followed = () => new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+};
+// Long enough for the job to have been looked at again.
+const FOLLOWED = 3 * JOB_REFRESH_MILLISECONDS;
+const NEVER_TAKEN = `${JOB_EXPIRED} ${TEXT.actions.neverTaken}`;
 
 beforeEach(() => {
+  foundAs({});
   HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
     this.open = true;
   };
@@ -67,6 +81,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url === JOB_URL) return followed();
       if (init?.method === "POST") {
         posts.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
         return answer(job({}));
@@ -363,15 +378,77 @@ describe("a host's networks", () => {
   });
 
   it("shows Docker's words when a removal fails, with the way to the network", async () => {
-    view = {
-      networks: NETWORKS,
-      lastJob: job({ status: "failed", outcome: "Could not remove npm. active endpoints" }),
-    };
+    // The host's newest job is by now another one, which went well: the removal is still told by its own.
+    view = { networks: NETWORKS, lastJob: job({ id: "j2", status: "succeeded", outcome: "Made the network media." }) };
+    foundAs({ status: "failed", outcome: "Could not remove npm. active endpoints" });
     show();
     await screen.findByRole("region", { name: /Networks/ });
     fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
     fireEvent.click(within(asked("Remove network by-hand?")).getByRole("button", { name: "Remove network" }));
-    expect(await screen.findByText(/Could not remove npm/)).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not remove npm. active endpoints");
+    expect(screen.queryByText("Made the network media.")).toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("says a removal the runner never took changed nothing, and one it can no longer look at is not known", async () => {
+    foundAs({ status: "expired" });
+    show();
+    await screen.findByRole("region", { name: /Networks/ });
+    fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
+    fireEvent.click(within(asked("Remove network by-hand?")).getByRole("button", { name: "Remove network" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(NEVER_TAKEN);
+
+    notFoundAgain();
+    fireEvent.click(within(row("by-hand")).getByRole("button", { name: "Remove by-hand" }));
+    fireEvent.click(within(asked("Remove network by-hand?")).getByRole("button", { name: "Remove network" }));
+    expect(await screen.findByText(TEXT.actions.lost)).toBeTruthy();
+    // Each was asked once, by a person: nothing was sent again on its own.
+    expect(posts).toHaveLength(2);
+  });
+
+  describe("a new one, once it was asked for", () => {
+    const askFor = async (name: string) => {
+      show();
+      fireEvent.click(await screen.findByRole("button", { name: "New network" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: name } });
+      fireEvent.click(screen.getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(posts).toHaveLength(1));
+    };
+    const madeTitle = (name: string) => TEXT.hostNetworks.create.doneTitle(name, host.label);
+
+    it("is not called made when the runner never took it, and can be asked for again by a person", async () => {
+      foundAs({ status: "expired" });
+      await askFor("media");
+
+      expect((await screen.findByRole("alert")).textContent).toBe(NEVER_TAKEN);
+      expect(screen.queryByText(madeTitle("media"))).toBeNull();
+      expect(screen.queryByText(TEXT.hostNetworks.create.composeLine("media"))).toBeNull();
+      expect((screen.getByRole("button", { name: "Create" }) as HTMLButtonElement).disabled).toBe(false);
+      expect(posts).toHaveLength(1);
+    });
+
+    it("names the network that was sent, whatever is typed while the host makes it", async () => {
+      await askFor("media");
+      fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "media-two" } });
+      // Another job is the host's newest by the time this one ends.
+      view = { networks: NETWORKS, lastJob: job({ id: "j2", status: "succeeded", outcome: "Removed by-hand." }) };
+      foundAs({ status: "succeeded", outcome: "Made the network media.", output: "172.30.0.0/16" });
+
+      expect(await screen.findByRole("heading", { name: madeTitle("media") }, { timeout: FOLLOWED })).toBeTruthy();
+      expect(screen.getByText(TEXT.hostNetworks.create.composeLine("media"))).toBeTruthy();
+      expect(screen.queryByText(/media-two/)).toBeNull();
+      expect(posts).toHaveLength(1);
+    });
+
+    it("says it does not know when the job cannot be looked at again, and offers no second Create", async () => {
+      notFoundAgain();
+      await askFor("media");
+
+      expect(await screen.findByText(TEXT.actions.lost)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Create" })).toBeNull();
+      expect(screen.queryByText(madeTitle("media"))).toBeNull();
+      expect(posts).toHaveLength(1);
+    });
   });
 });
 

@@ -201,6 +201,8 @@ export const CONNECT_TEXT = {
     add: "Add host",
     trust: "Trust and add host",
     cancel: "Cancel",
+    // Cancel asked while a key or a host was still being made: it is taken back once it is.
+    cancelWaits: "Cancelling once what is being made is done, so it is taken back too…",
     runnerAddress: "Dashboard address, as the host reaches it",
     makeCommand: "Make install command",
     paste: (label: string) =>

@@ -124,10 +124,14 @@ export class OllamaServersService {
     return server;
   }
 
-  /** Stored only once that Ollama answers with the model, as the default is. */
+  /**
+   * Stored only once that Ollama answers with the model, as the default is. Its name is checked again after that wait,
+   * with the write: another tab may have taken it meanwhile.
+   */
   async add(actor: Actor, server: OllamaSettings & { name: string }): Promise<string> {
     this.requireNameFree(server.name, null);
     await checked(server);
+    this.requireNameFree(server.name, null);
     const id = randomUUID();
     this.databaseHandle.database
       .insert(ollamaServers)
@@ -144,11 +148,22 @@ export class OllamaServersService {
     return id;
   }
 
+  /**
+   * Changed only once that Ollama answers with the model. Whether it is still there, and its name still free, is
+   * checked again after that wait, with the write: another tab may have removed it, or taken the name, meanwhile.
+   */
   async change(actor: Actor, id: string, server: OllamaSettings & { name: string }) {
     this.require(id);
     this.requireNameFree(server.name, id);
     await checked(server);
-    this.databaseHandle.database.update(ollamaServers).set(server).where(eq(ollamaServers.id, id)).run();
+    this.require(id);
+    this.requireNameFree(server.name, id);
+    const { changes } = this.databaseHandle.database
+      .update(ollamaServers)
+      .set(server)
+      .where(eq(ollamaServers.id, id))
+      .run();
+    if (changes === 0) throw new DomainError(API_ERRORS.ollamaServerNotFound);
     const { name, url, model, contextTokens: contextWindow } = server;
     this.auditLog.recordUserAction(actor, AUDIT_ACTIONS.ollamaServerChanged, targetOf(id), {
       name,

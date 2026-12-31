@@ -18,7 +18,7 @@ import {
 import { startTestControlPlane } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath } from "../../shared/api.js";
-import { HOME_SCAN_INCOMPLETE } from "../../shared/home-review.js";
+import { HOME_REFERENCE_CHECK, HOME_SCAN_INCOMPLETE } from "../../shared/home-review.js";
 import { HomeReview, type HomeFacts, type HomeLogRecord } from "./home-review.js";
 
 const AUTOMATIONS = `- id: a
@@ -103,12 +103,13 @@ const reviewWith = (
     ask?: (system: string, user: string) => Promise<string>;
     log?: HomeLogRecord[];
     folder?: string;
+    facts?: HomeFacts | null;
   } = {},
 ) =>
   new HomeReview({
     root: overrides.folder ?? root,
     connected: () => true,
-    facts: () => FACTS,
+    facts: () => (overrides.facts === undefined ? FACTS : overrides.facts),
     systemLog: async () => overrides.log ?? [],
     ask: overrides.ask ?? (async () => '{"suggestions":[]}'),
     contextTokens: () => 16_384,
@@ -200,6 +201,17 @@ describe("reading the configuration", () => {
       { path: "packages/nested.yaml", why: "link" },
       { path: "sneaky.yaml", why: "link" },
     ]);
+  });
+
+  it("says which file it could not read, and reads the rest", async () => {
+    const failing = async (folder: string, path: string, budget: ScanBudget) => {
+      if (path === "automations.yaml") throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      return readConfigFile(folder, path, budget);
+    };
+    const { files, skipped } = await readYamlFiles(root, new ScanBudget(), failing);
+
+    expect(skipped).toEqual([{ path: "automations.yaml", why: "unreadable" }]);
+    expect(files.map(({ path }) => path)).toContain("configuration.yaml");
   });
 
   it("lists backups and dumps by name, with their size, a folder as a whole", async () => {
@@ -405,6 +417,14 @@ describe("what one look at the configuration may cost", () => {
       const view = await viewing;
       expect(view.scanIncomplete).toBe(HOME_SCAN_INCOMPLETE.time);
       expect(view.scannedAt).not.toBeNull();
+      expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.partial);
+    });
+
+    it("says nothing was checked when no files were read in time, and claims nothing of them", async () => {
+      const { asked, scanFolder } = stage();
+      const view = await scanningWith(scanFolder, 10, 10).view();
+      expect(view).toMatchObject({ scannedAt: null, deadReferences: [], referenceCheck: HOME_REFERENCE_CHECK.noFiles });
+      asked[0]!.finish();
     });
 
     it("starts no second scan until a stuck one has really ended", async () => {
@@ -465,6 +485,40 @@ describe("the review", () => {
     ]);
     expect(view.comments).toHaveLength(1);
     expect(view.leftovers).toHaveLength(3);
+    expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.complete);
+  });
+
+  it.each([
+    ["Home Assistant gives nothing of what it has", null],
+    ["Home Assistant lists no entities", { ...FACTS, entities: [] }],
+  ] as const)("says nothing was checked when %s, and names no entity as missing", async (_case, facts) => {
+    const view = await reviewWith({ facts }).view();
+    expect(view).toMatchObject({ deadReferences: [], referenceCheck: HOME_REFERENCE_CHECK.noInventory });
+  });
+
+  it("names what the files it read lack when one could not be read, and says it checked only those", async () => {
+    writeFileSync(join(root, "scripts.yaml"), "x");
+    const scanFolder = async (folder: string, budget: ScanBudget) => {
+      const { files } = await readYamlFiles(folder, budget);
+      return {
+        files: files.filter(({ path }) => path !== "scripts.yaml"),
+        skipped: [{ path: "scripts.yaml", why: "unreadable" as const }],
+        leftovers: [],
+      };
+    };
+    const view = await new HomeReview({
+      root,
+      connected: () => true,
+      facts: () => FACTS,
+      systemLog: async () => [],
+      ask: async () => '{"suggestions":[]}',
+      contextTokens: () => 16_384,
+      clock: () => 5_000,
+      scanFolder,
+    }).view();
+    expect(view.deadReferences.map(({ entity }) => entity)).toEqual(["light.gone_lamp"]);
+    expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.partial);
+    expect(view.skippedFiles).toEqual([{ path: "scripts.yaml", why: "unreadable" }]);
   });
 
   it("asks about a room with only what is in it, and marks what the answer makes up", async () => {

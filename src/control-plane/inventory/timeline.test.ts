@@ -29,15 +29,20 @@ import {
 import { DELIVERY_RESOURCE } from "../../shared/notification-deliveries.js";
 
 const MINUTE = 60_000;
+const RECENTLY = 24 * 60 * MINUTE;
 
 describe("a container's timeline", () => {
   let controlPlane: TestControlPlane;
   let admin: TestClient;
   let hostId: string;
+  // So many minutes after a start a day ago: within the two weeks the journal of changes is kept.
+  let at: (minutes: number) => number;
 
   beforeEach(async () => {
     controlPlane = await startTestControlPlane();
     admin = (await fullySignedInAdmin(controlPlane)).client;
+    const start = controlPlane.clock.now - RECENTLY;
+    at = (minutes) => start + minutes * MINUTE;
     hostId = (await admin.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>().host.id;
   });
 
@@ -50,7 +55,6 @@ describe("a container's timeline", () => {
   const seed = () => {
     const run = (sql: string, ...values: unknown[]) =>
       controlPlane.services.databaseHandle.sqlite.prepare(sql).run(...values);
-    const at = (minutes: number) => minutes * MINUTE;
     let tasks = 0;
     return {
       incident: (id: string, container: string, minutes: number) =>
@@ -179,7 +183,7 @@ describe("a container's timeline", () => {
       "change stopped paperless",
     ]);
     // Each carries what its own list shows, with what leads to it.
-    expect(entries.map((entry) => entry.at)).toEqual([7, 6, 4, 3, 2, 1, 1].map((minutes) => minutes * MINUTE));
+    expect(entries.map((entry) => entry.at)).toEqual([7, 6, 4, 3, 2, 1, 1].map(at));
     expect(entries[0]).toMatchObject({ notification: { resourceKind: DELIVERY_RESOURCE.task, resourceId: "look" } });
     expect(entries[0]).toMatchObject({ notification: { deliveries: [{ channel: "gotify", status: "accepted" }] } });
     expect(entries[2]).toMatchObject({ job: { action: JOB_ACTION.stop, taskId: "look", requestedBy: "Autoheal" } });
@@ -203,6 +207,24 @@ describe("a container's timeline", () => {
     // The 140 newest incidents follow, down to the one at minute 11: the ten oldest are past the end.
     expect(named(entries[changes]!)).toBe(`incident crash-${incidents}`);
     expect(named(entries.at(-1)!)).toBe(`incident crash-${incidents + changes - CONTAINER_TIMELINE_ENTRIES + 1}`);
+  });
+
+  it("keeps a job asked long ago that has only now ended, first among the newest 200", async () => {
+    const records = seed();
+    const newer = CONTAINER_TIMELINE_ENTRIES;
+    records.job("asked-first", "paperless", JOB_ACTION.update, 1);
+    for (let minute = 2; minute <= newer + 1; minute += 1)
+      records.job(`restart-${minute}`, "paperless", JOB_ACTION.restart, minute);
+    const endedLast = at(newer + 2);
+    controlPlane.services.databaseHandle.sqlite
+      .prepare("UPDATE jobs SET completed_at = ? WHERE id = 'asked-first'")
+      .run(endedLast);
+
+    const entries = (await timelineOf(admin, "paperless")).json<ContainerTimelineEntry[]>();
+    expect(entries).toHaveLength(CONTAINER_TIMELINE_ENTRIES);
+    expect(entries[0]).toMatchObject({ at: endedLast, job: { id: "asked-first" } });
+    // The one that ended earliest is past the end instead.
+    expect(entries.at(-1)).toMatchObject({ job: { id: "restart-3" } });
   });
 
   it("is there fully signed in, and refuses an address that names no host", async () => {

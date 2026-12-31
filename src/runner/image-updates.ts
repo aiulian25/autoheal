@@ -1,7 +1,6 @@
 import {
   DIGEST_SEPARATOR,
   IMAGE_ID_PREFIX,
-  NODE_TO_OCI_ARCHITECTURE,
   REGISTRY,
   REGISTRY_MESSAGES,
   UPDATE_LABEL,
@@ -46,6 +45,7 @@ export interface UpdateCheck {
 // What one check may still read from Docker Hub, where a manifest GET counts as a pull.
 interface LabelBudget {
   dockerHub: number;
+  // By image and architecture.
   reads: Map<string, Promise<RemoteImage | null>>;
   // Every image whose labels this check wanted, read now or known: kept for the next, as a digest's build never moves.
   looked: Set<string>;
@@ -60,13 +60,16 @@ interface ImageInUse {
   reference: ImageReference;
 }
 
-// What Docker knows of an image a container runs: the digests it was pulled by, and when it was built.
+// What Docker knows of an image a container runs: the digests it was pulled by, when it was built, and the
+// architecture it is for, which a registry's image is compared and read as. Null where Docker does not say: then
+// the runner's own, as before platforms were compared.
 interface RunningImage {
   digests: string[];
   builtAt: number | null;
+  architecture: string | null;
 }
 
-const NOT_INSPECTED: RunningImage = { digests: [], builtAt: null };
+const NOT_INSPECTED: RunningImage = { digests: [], builtAt: null, architecture: null };
 
 export interface UpdateSummary {
   images: number;
@@ -76,11 +79,11 @@ export interface UpdateSummary {
 
 const digestOf = (repositoryDigest: string) => repositoryDigest.slice(repositoryDigest.indexOf(DIGEST_SEPARATOR) + 1);
 
-const platform = `${REGISTRY.platformOs}/${NODE_TO_OCI_ARCHITECTURE[process.arch] ?? process.arch}`;
+// An image's id is its configuration's digest, which is one platform's alone.
 const resultKey = (imageId: string, reference: ImageReference) =>
-  JSON.stringify([imageId, reference.registry, reference.repository, reference.tag, platform]);
+  JSON.stringify([imageId, reference.registry, reference.repository, reference.tag]);
 const labelKey = (reference: ImageReference, digest: string) =>
-  JSON.stringify([reference.registry, reference.repository, digest, platform]);
+  JSON.stringify([reference.registry, reference.repository, digest]);
 
 /**
  * Whether the image each container runs still is what its tag points to, as Watchtower and Diun
@@ -91,8 +94,9 @@ const labelKey = (reference: ImageReference, digest: string) =>
  */
 export class ImageUpdateChecker {
   private readonly results = new Map<string, UpdateCheck>();
-  // A newer image's labels, by its digest: read once, whichever containers wait for it.
-  private readonly labels = new Map<string, RemoteImage>();
+  // A newer image's labels, by its digest, then by the architecture they were read for: read once, whichever
+  // containers wait for them.
+  private readonly labels = new Map<string, Map<string | null, RemoteImage>>();
   private checking: Promise<UpdateSummary> | null = null;
   private checkedOnce = false;
 
@@ -220,12 +224,13 @@ export class ImageUpdateChecker {
   private async runningImage(imageId: string): Promise<RunningImage> {
     const image = await this.docker.inspectImage(imageId);
     const builtAt = imageLabelsOf(image?.Config?.Labels ?? {}, image?.Created).createdAt;
+    const architecture = image?.Architecture ?? null;
     const recorded = (image?.RepoDigests ?? []).map(digestOf);
     if (recorded.length > 0) {
-      return { digests: recorded, builtAt };
+      return { digests: recorded, builtAt, architecture };
     }
     const stillTagged = (image?.RepoTags ?? []).length > 0;
-    return { digests: stillTagged ? [] : [imageId], builtAt };
+    return { digests: stillTagged ? [] : [imageId], builtAt, architecture };
   }
 
   private async statusOf(
@@ -255,27 +260,34 @@ export class ImageUpdateChecker {
   }
 
   /**
-   * What the newer image says it is, read once per digest. A failed read is tried again at the next check,
-   * and past this check's Docker Hub budget it waits for a later one.
+   * What the newer image says it is, its variant for the architecture the running one is for, read once per digest
+   * and architecture. A failed read is tried again at the next check, and past this check's Docker Hub budget it waits
+   * for a later one.
    */
-  private async remoteLabels(reference: ImageReference, digest: string, budget: LabelBudget) {
+  private async remoteLabels(
+    reference: ImageReference,
+    digest: string,
+    architecture: string | null,
+    budget: LabelBudget,
+  ) {
     const key = labelKey(reference, digest);
     budget.looked.add(key);
-    const known = this.labels.get(key);
+    const known = this.labels.get(key)?.get(architecture);
     if (known !== undefined) return known;
-    const reading = budget.reads.get(key);
+    const readKey = JSON.stringify([key, architecture]);
+    const reading = budget.reads.get(readKey);
     if (reading !== undefined) return reading;
     const countsAsPull = reference.registry === REGISTRY.dockerHubHost;
     if (countsAsPull && budget.dockerHub <= 0) return null;
     if (countsAsPull) budget.dockerHub -= 1;
     const request = this.registry
-      .labels(reference, digest)
+      .labels(reference, digest, architecture)
       .catch(() => null)
       .then((labels) => {
-        if (labels !== null) this.labels.set(key, labels);
+        if (labels !== null) this.labels.set(key, new Map(this.labels.get(key)).set(architecture, labels));
         return labels;
       });
-    budget.reads.set(key, request);
+    budget.reads.set(readKey, request);
     return request;
   }
 
@@ -309,7 +321,7 @@ export class ImageUpdateChecker {
    */
   private async builtLongBefore(reference: ImageReference, digest: string, running: RunningImage, budget: LabelBudget) {
     if (running.builtAt === null) return false;
-    const builtAt = (await this.remoteLabels(reference, digest, budget))?.createdAt ?? null;
+    const builtAt = (await this.remoteLabels(reference, digest, running.architecture, budget))?.createdAt ?? null;
     return builtAt !== null && builtAt < running.builtAt - REGISTRY.newerTagBuildSlackMilliseconds;
   }
 
@@ -338,8 +350,10 @@ export class ImageUpdateChecker {
       const remoteDigest = await this.registry.digest(reference);
       const status = await this.statusOf(local, remoteDigest, reference, budget);
       const remoteImage =
-        status === UPDATE_STATUS.available ? await this.remoteLabels(reference, remoteDigest, budget) : null;
-      // A tag's digest covers every platform, so a rebuild for another one moves it with nothing new for this machine.
+        status === UPDATE_STATUS.available
+          ? await this.remoteLabels(reference, remoteDigest, running.architecture, budget)
+          : null;
+      // A tag's digest covers every platform, so a rebuild for another one moves it with nothing new for this one.
       const sameImage = remoteImage?.configDigest === imageId;
       const { configDigest: _configDigest, ...remote } = remoteImage ?? {};
       const offered = !sameImage && status === UPDATE_STATUS.available;

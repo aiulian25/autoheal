@@ -49,6 +49,7 @@ import {
   HOST_PACKAGE_LIMIT,
   HOST_PACKAGE_MANAGERS,
   HOST_PACKAGES_SETTINGS,
+  HOST_TERMINAL_HELPER,
   HOST_TEXT_LIMIT,
   HIGHEST_PORT,
   JOB_OUTPUT_CHARACTERS,
@@ -426,7 +427,7 @@ export const probeReportSchema = z.object({
   problem: z.string().max(PROBE_LIMITS.problemCharacters).nullable(),
   certificate: z
     .object({
-      fingerprint: z.string().max(PROBE_LIMITS.nameCharacters),
+      fingerprint: z.string().max(PROBE_LIMITS.fingerprintCharacters),
       subject: z.string().max(PROBE_LIMITS.targetCharacters),
       issuer: z.string().max(PROBE_LIMITS.targetCharacters),
       validFrom: certificateDate,
@@ -514,6 +515,9 @@ export const heartbeatSchema = z.object({
   docker: z.boolean().optional(),
   // Its .env's HOST_TERMINAL; absent from runners from before it, which cannot open a shell on their host.
   hostTerminal: z.boolean().optional(),
+  // Whom that shell logs in as: root, or its .env's HOST_TERMINAL_USER. Absent where its terminal is off, and from
+  // runners from before it, whose login is then not known.
+  hostTerminalUser: z.string().regex(HOST_TERMINAL_HELPER.userName).optional(),
   // Its .env's HOST_DEPLOY; absent from runners from before it, which cannot put a new app on their host.
   hostDeploy: z.boolean().optional(),
   // Whether this runner can make service checks from its own host. Absent from runners from before it, whose
@@ -523,7 +527,13 @@ export const heartbeatSchema = z.object({
   // a result of theirs sent again, after its answer was lost, would count twice.
   probeAttempts: z.boolean().optional(),
   // What the checks it was given saw, each with the check, the generation and the hand-out it was given for.
-  probeResults: z.array(probeReportSchema).max(PROBE_LIMITS.resultsPerReport).optional(),
+  // One that does not read is left out, not refused: refusing it refused the host's whole report with it, containers
+  // and all, and its runner sent the same again at every report.
+  probeResults: z
+    .array(z.unknown())
+    .max(PROBE_LIMITS.resultsPerReport)
+    .transform((reports) => reports.flatMap((report) => probeReportSchema.safeParse(report).data ?? []))
+    .optional(),
 });
 
 export type Heartbeat = z.infer<typeof heartbeatSchema>;

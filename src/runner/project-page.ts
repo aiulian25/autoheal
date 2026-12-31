@@ -174,6 +174,8 @@ export async function readProjectPage(
     const folder = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
     return { kind: "compose", text, files, file, folder, ...project };
   }
+  // Guesses are for finding what a project runs, never for a file a person chose.
+  if (wantedFile !== null) return { kind: "variantUnreadable", file: wantedFile };
   // No Compose file of its own: the images its README's Compose example names, the one to propose or several to choose
   // from. Either way it is a person's to review; nothing goes ahead by itself.
   if (namedImages.length > 1) return { kind: "severalImages", images: namedImages };

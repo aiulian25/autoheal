@@ -25,15 +25,14 @@ import {
   HOST_STATE,
   HOST_UPDATE_DEFAULTS,
   HOST_UPDATE_WINDOW_SAME_TIMES,
+  CHANGING_PACKAGE_ACTIONS,
   isChangingPackageAction,
   isPowerAction,
   JOB_ACTION,
   JOB_STATUS,
   KERNEL_PACKAGE_PREFIXES,
   LIBRARY_PACKAGE_PREFIX,
-  MILLISECONDS_PER_MINUTE,
   MILLISECONDS_PER_SECOND,
-  MINUTES_PER_DAY,
   MINUTES_PER_HOUR,
   PACKAGES_UNSUPPORTED,
   POWER,
@@ -46,7 +45,7 @@ import {
 import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import { packageCheckSchema, type JobResult, type PackageCheck } from "../../shared/protocol.js";
-import { knownTimeZone, wallClock } from "../../shared/time-zones.js";
+import { knownTimeZone, spanEndsAt, spanStartsAt, wallClock } from "../../shared/time-zones.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { hostPackageChecks, jobs } from "../database/schema.js";
@@ -109,9 +108,47 @@ export function insideWindow(settings: HostUpdateSettingsView, timeZone: string,
   return start <= end ? current >= start && current < end : current >= start || current < end;
 }
 
-export const windowMilliseconds = (settings: HostUpdateSettingsView) =>
-  ((minuteOfDay(settings.windowEnd) - minuteOfDay(settings.windowStart) + MINUTES_PER_DAY) % MINUTES_PER_DAY) *
-  MILLISECONDS_PER_MINUTE;
+// A window that opened yesterday evening can still be open after midnight.
+export const YESTERDAY = -1;
+const TODAY = 0;
+
+/**
+ * The host's window that opens on the local day `offset` days from today, and that day. Both ends are where the host's
+ * clock reads them, the end on the next day for a window past midnight: a clock change inside it keeps its local times,
+ * as the scheduler's check of the clock does.
+ */
+export function windowOnDay(offset: number, timeZone: string, window: HostUpdateSettingsView, now: number) {
+  const today = wallClock(now, timeZone);
+  const dayFromToday = (days: number) => {
+    const date = new Date(Date.UTC(today.year, today.month - 1, today.day + days));
+    return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+  };
+  const readingAt = (minute: number) => ({
+    hour: Math.floor(minute / MINUTES_PER_HOUR),
+    minute: minute % MINUTES_PER_HOUR,
+    second: 0,
+  });
+  const opening = minuteOfDay(window.windowStart);
+  const closing = minuteOfDay(window.windowEnd);
+  const day = dayFromToday(offset);
+  const closingDay = closing > opening ? day : dayFromToday(offset + 1);
+  return {
+    day,
+    opensAt: spanStartsAt({ ...day, ...readingAt(opening) }, timeZone),
+    closesAt: spanEndsAt({ ...closingDay, ...readingAt(closing) }, timeZone),
+  };
+}
+
+/**
+ * When the window open now opened, by the host's clock: what was asked or checked before then was not tonight's,
+ * however close. Null outside the window.
+ */
+export function windowOpenedAt(settings: HostUpdateSettingsView, timeZone: string, now: number): number | null {
+  const open = [TODAY, YESTERDAY]
+    .map((offset) => windowOnDay(offset, timeZone, settings, now))
+    .find(({ opensAt, closesAt }) => opensAt <= now && now < closesAt);
+  return open?.opensAt ?? null;
+}
 
 // Libraries, and what the rules' own lists already sort, are never worth a question to Ollama.
 const worthAsking = (name: string) =>
@@ -158,7 +195,21 @@ export class HostPackagesService {
       this.dependencies.tasks.comment(AUTOHEAL, task.id, HOST_PACKAGE_TASK_TEXT.nightly(result.outcome));
     }
     if (isChangingPackageAction(job.action) && result.succeeded && this.openJob(host.id) === null) {
-      this.dependencies.jobs.request(AUTOHEAL, host.id, "", JOB_ACTION.checkPackages, null);
+      this.checkUnlessMaintained(host.id);
+    }
+  }
+
+  /**
+   * Asks for a check of the host's packages, unless a maintenance window holds the host: then it is left for the
+   * minute's tick to ask once the window is over. A window delays Autoheal's own next step, and must never undo the
+   * record of work that was done, which is what refusing here did to the result this follows.
+   */
+  private checkUnlessMaintained(hostId: string) {
+    try {
+      this.dependencies.jobs.request(AUTOHEAL, hostId, "", JOB_ACTION.checkPackages, null);
+    } catch (error) {
+      const maintained = error instanceof DomainError && error.code === API_ERRORS.maintenanceActive;
+      if (!maintained) throw error;
     }
   }
 
@@ -392,6 +443,7 @@ export class HostPackagesService {
     for (const host of this.dependencies.inventory.hosts()) {
       try {
         this.firstCheck(host);
+        this.afterOwnChange(host);
         this.afterChange(host);
         this.nightly(host, settings);
       } catch (error) {
@@ -437,16 +489,41 @@ export class HostPackagesService {
     }
   }
 
+  // The check that follows a package job of Autoheal's own, where it could not be asked for as that job ended: a
+  // maintenance window held the host then. Asked once, as soon as nothing holds it.
+  private afterOwnChange(host: HostView) {
+    if (!this.checkable(host) || this.openJob(host.id) !== null) {
+      return;
+    }
+    const changed = this.database
+      .select({ completedAt: jobs.completedAt })
+      .from(jobs)
+      .where(
+        and(
+          eq(jobs.hostId, host.id),
+          inArray(jobs.action, CHANGING_PACKAGE_ACTIONS),
+          eq(jobs.status, JOB_STATUS.succeeded),
+        ),
+      )
+      .orderBy(desc(jobs.completedAt))
+      .get();
+    const changedAt = changed?.completedAt ?? null;
+    if (changedAt !== null && !this.askedByAutohealSince(host.id, JOB_ACTION.checkPackages, changedAt)) {
+      this.checkUnlessMaintained(host.id);
+    }
+  }
+
   private nightly(host: HostView, settings: HostUpdateSettingsView) {
     const now = this.clock();
     const timeZone = knownTimeZone(host.health?.packages?.timeZone);
-    if (!this.checkable(host) || !insideWindow(settings, timeZone, now)) {
+    // Tonight's window, known by when it opened: a check asked before then is not tonight's, however recent.
+    const windowOpened = windowOpenedAt(settings, timeZone, now);
+    if (!this.checkable(host) || windowOpened === null) {
       return;
     }
     if (this.openJob(host.id) !== null) {
       return;
     }
-    const windowOpened = now - windowMilliseconds(settings);
     if (!this.askedByAutohealSince(host.id, JOB_ACTION.checkPackages, windowOpened)) {
       this.dependencies.jobs.request(AUTOHEAL, host.id, "", JOB_ACTION.checkPackages, null);
       return;

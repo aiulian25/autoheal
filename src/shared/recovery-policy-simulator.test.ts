@@ -124,6 +124,43 @@ describe("deterministic policy rehearsal", () => {
     expect(simulateRecovery(scenario({ containers: { app: "ignore" } })).decisions[0]?.reason).toBe("policy-ignore");
     expect(simulateRecovery(scenario({ protectedContainers: ["app"] })).decisions[0]?.reason).toBe("protected");
   });
+  describe("a dependency restarted for a failed container, as its runner would", () => {
+    const forDependency = (app: "restart" | "ask", db: "restart" | "ask", protectedContainers: string[] = []) =>
+      simulateRecovery(
+        scenario({
+          containers: { app, db },
+          protectedContainers,
+          events: [{ at: NOW, name: "app", kind: "failure", target: "db" }],
+        }),
+      );
+    const creditsOf = (result: ReturnType<typeof simulateRecovery>, name: string) =>
+      result.states.find((state) => state.name === name)?.restartTimes.length ?? 0;
+
+    it("asks first, spending none of the dependency's credit, where the failed container asks first", () => {
+      const result = forDependency("ask", "restart");
+
+      expect(result.decisions.map(({ result: outcome, reason, name }) => ({ outcome, reason, name }))).toEqual([
+        { outcome: "escalate", reason: "policy-ask", name: "db" },
+      ]);
+      expect(creditsOf(result, "db")).toBe(0);
+    });
+
+    it("asks first where the dependency asks first, and refuses a protected one, as before", () => {
+      expect(forDependency("restart", "ask").decisions[0]).toMatchObject({ result: "escalate", reason: "policy-ask" });
+      expect(forDependency("ask", "restart", ["db"]).decisions[0]).toMatchObject({
+        result: "escalate",
+        reason: "protected",
+      });
+    });
+
+    it("restarts it, spending its credit, where both may be restarted", () => {
+      const result = forDependency("restart", "restart");
+
+      expect(result.decisions[0]).toMatchObject({ result: "restart", name: "db" });
+      expect(creditsOf(result, "db")).toBe(1);
+    });
+  });
+
   it("expires maintenance without claiming or consuming credits inside its window", () => {
     const run = simulateRecovery(
       scenario({

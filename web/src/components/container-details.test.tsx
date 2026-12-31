@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ContainerView } from "../../../src/shared/api.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ContainerView, JobView } from "../../../src/shared/api.js";
+import { CONTAINER_DETAILS_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import type { ContainerDetailsView, SettingsAnswer } from "../../../src/shared/protocol.js";
 import { ContainerDetailTabs, type DetailTab } from "./container-details.js";
 
@@ -269,4 +270,93 @@ it("offers to take away only what Autoheal installed, asking about its data", as
   expect(screen.getByRole("button", { name: "Keep its data" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Remove its data too" }));
   await waitFor(() => expect(posted).toEqual([{ name: "app", removeData: true }]));
+});
+
+describe("the logs tab, following the read it asked for", () => {
+  const ACTIONS = "/api/inventory/hosts/h1/containers/app/actions";
+  const read = (id: string, over: Partial<JobView>) =>
+    ({ id, action: "logs", status: "pending", outcome: null, output: null, ...over }) as JobView;
+  // What each read is found to be when looked at, by its id; the reads asked for are handed out in this order.
+  let found: Record<string, JobView>;
+  let handedOut: string[];
+  const looksAt = (id: string) => asked.filter((url) => url === `/api/jobs/${id}`).length;
+  const SEVERAL_REFRESHES = 3 * CONTAINER_DETAILS_REFRESH_MILLISECONDS;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    found = {};
+    handedOut = ["first", "second"];
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const json = (value: unknown) =>
+        new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
+      const id = /^\/api\/jobs\/([^/?]+)$/.exec(String(url))?.[1];
+      if (id !== undefined) {
+        asked.push(String(url));
+        return json(found[id]);
+      }
+      if (url === ACTIONS && init?.method === "POST") {
+        posted.push(JSON.parse(String(init.body)) as object);
+        return json(read(handedOut.shift()!, {}));
+      }
+      return answering(url, init);
+    });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const opened = () => {
+    show();
+    open(/Logs/);
+  };
+  const settled = async (id: string) => {
+    const looks = looksAt(id);
+    await vi.advanceTimersByTimeAsync(SEVERAL_REFRESHES);
+    expect(looksAt(id)).toBe(looks);
+  };
+
+  it.each([
+    ["failed", read("first", { status: "failed", outcome: "No such container: app" }), "No such container: app"],
+    ["was never taken", read("first", { status: "expired" }), TEXT.containerDetails.logsExpired],
+  ])("says why a read that %s brought nothing, and stops looking", async (_how, ended, reason) => {
+    found.first = ended;
+    opened();
+
+    expect((await screen.findByRole("alert")).textContent).toBe(reason);
+    expect(screen.queryByText(TEXT.loading)).toBeNull();
+    await settled("first");
+  });
+
+  it("says that nothing was written when a read ends well with no lines, and stops looking", async () => {
+    found.first = read("first", { status: "succeeded", output: "" });
+    opened();
+
+    expect(await screen.findByText(TEXT.containerDetails.logsEmpty)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await settled("first");
+  });
+
+  it("keeps looking while the read is on its way, then shows what it brought", async () => {
+    found.first = read("first", { status: "delivered" });
+    opened();
+    await waitFor(() => expect(looksAt("first")).toBe(1));
+
+    found.first = read("first", { status: "succeeded", output: "listening on 3000" });
+    await vi.advanceTimersByTimeAsync(CONTAINER_DETAILS_REFRESH_MILLISECONDS);
+
+    expect(await screen.findByText("listening on 3000")).toBeTruthy();
+    await settled("first");
+  });
+
+  it("shows the new read's result when asked again after one that failed", async () => {
+    found.first = read("first", { status: "failed", outcome: "No such container: app" });
+    found.second = read("second", { status: "succeeded", output: "back again" });
+    opened();
+    await screen.findByRole("alert");
+
+    fireEvent.click(screen.getByRole("button", { name: TEXT.containerDetails.readLogs }));
+
+    expect(await screen.findByText("back again")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(posted).toEqual([{ action: "logs" }, { action: "logs" }]);
+  });
 });

@@ -7,7 +7,12 @@ import {
   OCTET_STREAM,
   RATE_LIMIT_WINDOW_MILLISECONDS,
 } from "../../src/shared/constants.js";
-import { QUERY_RETRIES, QUERY_RETRY_DELAY_MILLISECONDS, RATE_LIMITED_RETRIES } from "./constants.js";
+import {
+  QUERY_RETRIES,
+  QUERY_RETRY_DELAY_MILLISECONDS,
+  RATE_LIMITED_RETRIES,
+  UNREADABLE_ANSWER_TEXT,
+} from "./constants.js";
 
 /** A refusal from the API, with its stable error code and any detail it sent. */
 export class ApiError extends Error {
@@ -61,11 +66,16 @@ async function send<Result>(
   if (response.status === HTTP_STATUS.noContent) {
     return undefined as Result;
   }
-  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
+    // A refusal that is no JSON, as a proxy's page is, is still said by its status.
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     throw new ApiError(response.status, String(data.error ?? response.status), data);
   }
-  return data as Result;
+  // A success is its answer, or no success: a page, or an answer cut off, is never taken for an empty one.
+  return (await response.json().catch((error: unknown) => {
+    if (signal?.aborted === true) throw error;
+    throw new ReadableError(method === "GET" ? UNREADABLE_ANSWER_TEXT.read : UNREADABLE_ANSWER_TEXT.write);
+  })) as Result;
 }
 
 const isRateLimited = (error: unknown): error is ApiError =>

@@ -40,12 +40,12 @@ import { logAlertNotQueued, type Notifier } from "../notifications/notifier.js";
 import type { RunbooksService } from "../runbooks/runbooks-service.js";
 import type { TaskAuthor } from "../tasks/tasks-service.js";
 import { isFine } from "./incident-reconciler.js";
-import type { IncidentsService } from "./incidents-service.js";
+import { IncidentTurns, type IncidentsService } from "./incidents-service.js";
 
 export interface RepairWorkerDependencies {
   incidents: Pick<
     IncidentsService,
-    | "list"
+    | "pageAfter"
     | "find"
     | "update"
     | "updateIf"
@@ -120,7 +120,12 @@ const storedPlanOf = (payload: Record<string, unknown>): Plan & { jobId: string 
 export class RepairWorker {
   private running = false;
 
-  constructor(private readonly dependencies: RepairWorkerDependencies) {}
+  // A page of each status a pass, the rest in turn: older ones come up however many newer ones wait.
+  private readonly turns: IncidentTurns;
+
+  constructor(private readonly dependencies: RepairWorkerDependencies) {
+    this.turns = new IncidentTurns(dependencies.incidents);
+  }
 
   async run() {
     if (this.running) {
@@ -150,7 +155,7 @@ export class RepairWorker {
   private async finishRepairs() {
     const { incidents, jobs } = this.dependencies;
     const hosts = this.hostsById();
-    for (const incident of incidents.list({ status: INCIDENT_STATUS.approved })) {
+    for (const incident of this.turns.next(INCIDENT_STATUS.approved)) {
       const latest = incidents.latestKind(incident.id, REPAIR_STEPS);
       // No pass overlaps another, so no ask is under way now: one asked and never answered was cut short.
       if (latest === TRACE.repairStarted) {
@@ -189,7 +194,7 @@ export class RepairWorker {
 
   private async startRepairs() {
     const hosts = this.hostsById();
-    for (const incident of this.dependencies.incidents.list({ status: INCIDENT_STATUS.awaitingApproval })) {
+    for (const incident of this.turns.next(INCIDENT_STATUS.awaitingApproval)) {
       const candidate = this.candidateOf(incident, hosts);
       if (candidate === null) {
         continue;

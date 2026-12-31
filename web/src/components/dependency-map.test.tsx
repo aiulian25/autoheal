@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import type { OperationImpactView, TopologyView } from "../../../src/shared/topology.js";
 import { MemoryRouter } from "react-router";
 import { HOST_SECTIONS } from "../../../src/shared/constants.js";
 import { DEPENDENCY_MAP_TEXT, TEXT } from "../constants.js";
+import { layoutMap } from "../stack-layout.js";
 import { DependencyMap, OperationImpactReview } from "./dependency-map.js";
 
 const host: HostView = {
@@ -27,6 +28,12 @@ const host: HostView = {
   runningCount: 0,
   problemCount: 0,
 };
+// The real layout, counted: how often the map is laid out is part of what is promised.
+vi.mock("../stack-layout.js", async (original) => {
+  const real = await original<typeof import("../stack-layout.js")>();
+  return { ...real, layoutMap: vi.fn(real.layoutMap) };
+});
+
 let client: QueryClient;
 afterEach(() => {
   cleanup();
@@ -87,6 +94,39 @@ it("offers distinct accessible relationship lists and labels a stale partial gra
   ).toBeTruthy();
   expect(screen.getByText(/This report is stale/)).toBeTruthy();
   expect(screen.getByText(/This report is partial/)).toBeTruthy();
+});
+it("lays the map out again only when what is on the host or how it is linked has changed, not when only the time has", async () => {
+  const taken = (capturedAt: number, names: string[]): TopologyView => ({
+    hostId: "host",
+    available: true,
+    stale: false,
+    revision: "one",
+    snapshot: {
+      capturedAt,
+      nodes: names.map((name) => ({ name, containerId: name, composeProject: null })),
+      edges: [{ from: "app", to: "db", kind: "declared_dependency", source: "docker" }],
+      truncated: false,
+      notes: [],
+    },
+  });
+  const fetch = show(<DependencyMap host={host} />, taken(1_000, ["app", "db"]));
+  const reportedAs = async (view: TopologyView) => {
+    fetch.mockImplementation(
+      async () => new Response(JSON.stringify(view), { headers: { "content-type": "application/json" } }),
+    );
+    await act(() => client.invalidateQueries({ queryKey: ["topology", "host"] }));
+  };
+  const takenAt = (capturedAt: number) => screen.findByText(new Date(capturedAt).toLocaleString());
+  await screen.findByRole("img", { name: DEPENDENCY_MAP_TEXT.mapLabel });
+  vi.mocked(layoutMap).mockClear();
+
+  await reportedAs(taken(61_000, ["app", "db"]));
+  await takenAt(61_000);
+  expect(layoutMap).not.toHaveBeenCalled();
+
+  await reportedAs(taken(121_000, ["app", "db", "cache"]));
+  await takenAt(121_000);
+  await waitFor(() => expect(layoutMap).toHaveBeenCalledTimes(1));
 });
 it.each([
   ["a runner host", host, DEPENDENCY_MAP_TEXT.noReportFromRunner],

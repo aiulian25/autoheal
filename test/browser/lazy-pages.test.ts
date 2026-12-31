@@ -5,11 +5,13 @@ import { API_ROUTES, type EnrolledHostView } from "../../src/shared/api.js";
 import { HTTP_HEADERS, HTTP_STATUS } from "../../src/shared/constants.js";
 import { RUNNER_ROUTES } from "../../src/shared/protocol.js";
 import { runnerTokenOf, startTestControlPlane } from "../support/control-plane.js";
+import { cspViolations, recordCspViolations } from "../support/csp-violations.js";
 import { EVERY_RUNNER_CAPABILITY, containerSnapshot, heartbeatWith, hostHealth } from "../support/inventory.js";
 import { fullySignedInAdmin } from "../support/second-factor.js";
 
-// The built dashboard in a real browser: each page's code arrives when it is first opened, and a tab opened before an
-// update loads the new build when a page's file has gone.
+// The built dashboard in a real browser: each page's code arrives when it is first opened, no page is refused
+// anything by the content security policy, and a tab opened before an update loads the new build when a page's file
+// has gone.
 //   npm run build && DASHBOARD_BROWSER_CHECK=1 npm test -- test/browser/lazy-pages.test.ts
 // DASHBOARD_BUILD names another build folder than dist/web.
 const ORIGIN = "https://autoheal.example.org";
@@ -34,7 +36,7 @@ const PAGES = [
 ];
 
 it.runIf(process.env.DASHBOARD_BROWSER_CHECK === "1")(
-  "loads each page's code when it is first opened, and a stale tab loads the new build",
+  "loads each page's code when it is first opened, within the content security policy, and a stale tab loads the new build",
   async () => {
     const plane = await startTestControlPlane({ webAssetsDirectory: BUILD });
     const { client: admin } = await fullySignedInAdmin(plane);
@@ -55,6 +57,7 @@ it.runIf(process.env.DASHBOARD_BROWSER_CHECK === "1")(
 
     const browser = await chromium.launch();
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    await recordCspViolations(context);
     // One page file answers as a release that replaced it would, once: the tab must load the new build.
     const gone = { name: null as string | null, refused: 0 };
     await context.route(`${ORIGIN}/**`, async (route) => {
@@ -119,6 +122,8 @@ it.runIf(process.env.DASHBOARD_BROWSER_CHECK === "1")(
       opened[path] = [...scripts].filter((script) => !before.has(script));
     }
     expect(problems).toEqual([]);
+    // Every page so far was drawn in this one document.
+    expect(await cspViolations(page)).toEqual([]);
     // The first visit brings the dashboard and the Attention page, not every page.
     expect(first.size).toBeLessThan(scripts.size);
     const later = Object.values(opened).filter((files) => files.length > 0).length;
@@ -136,7 +141,8 @@ it.runIf(process.env.DASHBOARD_BROWSER_CHECK === "1")(
     await stale.waitForURL(`${ORIGIN}/board`);
     await settled(stale);
     expect(gone.refused).toBe(1);
-    expect(loads.length).toBe(2);
+    // The second load is the tab starting over on the new build: waited for, as it ends a moment after the page settles.
+    await expect.poll(() => loads.length).toBe(2);
     expect(new URL(stale.url()).pathname).toBe("/board");
 
     await browser.close();

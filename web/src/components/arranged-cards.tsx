@@ -37,6 +37,9 @@ export type ArrangedCard = MovableCard | FixedCard;
 
 const isMovable = (card: ArrangedCard): card is MovableCard => card.fixed !== true;
 
+// What a host's saves share, so that they go one after another: this, then the host's id.
+const HOST_CARDS_SAVES = "host-cards:";
+
 export const fixedCard = (id: string, node: ReactNode): FixedCard => ({ id, fixed: true, node });
 
 /** A page's arrangement in this browser, and whether every card's controls show just now. */
@@ -45,6 +48,11 @@ export interface PageArrangement {
   change: (next: CardArrangement) => void;
   arranging: boolean;
   setArranging: (arranging: boolean) => void;
+  // Not yet, while what the account keeps for a host is still being read: a change made on nothing would be saved
+  // in place of it, and what was pinned or hidden before would be lost.
+  ready: boolean;
+  // A change that is shown but that the account did not take, with a way to send it again; null once it is kept.
+  unsaved: { retry: () => void } | null;
 }
 
 /**
@@ -64,15 +72,28 @@ export function usePageArrangement(page: CardPage, hostId?: string): PageArrange
   const save = useMutation({
     mutationFn: ({ host, next }: { host: string; next: CardArrangement }) =>
       api<ViewPreferences>("PUT", apiPath(API_ROUTES.accountHostCards, { hostId: host }), next),
+    // One at a time for a host, in the order they were made: the last change is the last one the account takes.
+    scope: { id: `${HOST_CARDS_SAVES}${hostId}` },
     onSuccess: (saved) => queryClient.setQueryData(viewPreferencesQuery.queryKey, saved),
   });
   const fromAccount = perHost ? preferences.data?.hostCards[hostId] : undefined;
+  const ready = !perHost || preferences.data !== undefined;
   const change = (next: CardArrangement) => {
+    if (!ready) return;
     setKept({ hostId, chosen: next });
     if (!perHost) keepArrangement(page, next);
     else if (hostId !== "") save.mutate({ host: hostId, next });
   };
-  return { arrangement: kept.chosen ?? fromAccount ?? NO_ARRANGEMENT, change, arranging, setArranging };
+  const shown = kept.chosen;
+  const refused = save.isError && save.variables.host === hostId && shown !== null;
+  return {
+    arrangement: shown ?? fromAccount ?? NO_ARRANGEMENT,
+    change,
+    arranging,
+    setArranging,
+    ready,
+    unsaved: refused ? { retry: () => change(shown) } : null,
+  };
 }
 
 const text = TEXT.arrange;
@@ -154,7 +175,7 @@ export function ArrangeLine({
   page: PageArrangement;
   hint?: string;
 }) {
-  const { arrangement, change, arranging, setArranging } = page;
+  const { arrangement, change, arranging, setArranging, ready, unsaved } = page;
   const hiddenCards = cards.filter(isMovable).filter((card) => card.pressing !== true && isHidden(arrangement, card));
   return (
     <div className={arranging ? "arrange-line arranging" : "arrange-line"}>
@@ -176,7 +197,20 @@ export function ArrangeLine({
           ))}
         </span>
       )}
-      <button type="button" className={arranging ? "primary" : "link"} onClick={() => setArranging(!arranging)}>
+      {unsaved !== null && (
+        <span className="arrange-unsaved" role="alert">
+          {text.notSaved}
+          <button type="button" className="link" onClick={unsaved.retry}>
+            {text.saveAgain}
+          </button>
+        </span>
+      )}
+      <button
+        type="button"
+        className={arranging ? "primary" : "link"}
+        disabled={!ready}
+        onClick={() => setArranging(!arranging)}
+      >
         {arranging ? text.done : text.start}
       </button>
     </div>

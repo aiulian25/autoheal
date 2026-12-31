@@ -11,6 +11,10 @@ const engine = vi.hoisted(() => ({
   logs: "",
   modelServerStarts: true,
   modelServerClosed: 0,
+  // The engine's id as the docker command reads it, and as the tests' own client does.
+  commandedId: "engine-one",
+  directId: "engine-one" as string | null,
+  commands: [] as string[],
 }));
 
 vi.mock("node:child_process", () => {
@@ -55,6 +59,7 @@ vi.mock("node:child_process", () => {
     if (verb === "rm") return remove("container", words.slice(2));
     if (verb === "ps") return containers(words);
     if (verb === "logs") return engine.logs;
+    if (verb === "info") return engine.commandedId;
     if (object === "create") return add(verb, words.at(-1)!);
     if (object === "rm") return remove(verb, words.slice(2));
     if (object === "ls") return listed(verb, words);
@@ -62,6 +67,7 @@ vi.mock("node:child_process", () => {
   };
   return {
     execFileSync: (_command: string, words: string[]) => {
+      engine.commands.push(words.join(" "));
       if (engine.refusing !== null && words.join(" ").startsWith(engine.refusing)) {
         throw new Error("Error response from daemon: refused");
       }
@@ -73,6 +79,7 @@ vi.mock("node:child_process", () => {
         : { status: 1, stdout: "", stderr: "Error response from daemon: No such container\n" },
   };
 });
+vi.mock("./engine-socket.js", () => ({ directEngineId: async () => engine.directId }));
 vi.mock("../fakes/fake-ollama.js", () => ({
   answer: () => ({}),
   FakeOllama: {
@@ -101,6 +108,9 @@ describe("the browser tests' setup", () => {
     engine.logs = "the one-time password made-up-first-password";
     engine.modelServerStarts = true;
     engine.modelServerClosed = 0;
+    engine.commandedId = "engine-one";
+    engine.directId = "engine-one";
+    engine.commands = [];
     shown = vi.spyOn(console, "error").mockImplementation(() => undefined);
   });
   afterEach(() => {
@@ -159,6 +169,27 @@ describe("the browser tests' setup", () => {
     await expect(globalSetup()).rejects.toThrow("could not listen");
 
     expectNothingOfItsOwnLeft();
+  });
+
+  it("makes and removes nothing when the tests' own client reaches another engine than the docker command", async () => {
+    engine.world.add("container autoheal-e2e-victim");
+    engine.directId = "engine-two";
+
+    await expect(globalSetup()).rejects.toThrow("different Docker engines (engine-one and engine-two)");
+
+    expect(leftOnTheEngine()).toEqual(["container autoheal-e2e-victim", ...SOMEONE_ELSES].toSorted());
+    expect(engine.commands).toEqual(["info --format {{.ID}}"]);
+    expect(engine.modelServerClosed).toBe(0);
+  });
+
+  it("goes on where the engine has no socket here, so no client of the tests' own can be on another", async () => {
+    engine.directId = null;
+
+    const teardown = await globalSetup();
+    await teardown();
+
+    expectNothingOfItsOwnLeft();
+    expect(engine.commands).not.toContain("info --format {{.ID}}");
   });
 
   it("still refuses an engine with someone else's containers, and removes nothing there", async () => {

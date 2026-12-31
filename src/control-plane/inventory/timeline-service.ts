@@ -4,7 +4,7 @@ import { CONTAINER_TIMELINE_ENTRIES, JOB_ACTION } from "../../shared/constants.j
 import type { DatabaseHandle } from "../database/connection.js";
 import { jobs } from "../database/schema.js";
 import type { IncidentsService } from "../incidents/incidents-service.js";
-import { jobViews } from "../jobs/job-views.js";
+import { JOB_ENDED_OR_ASKED, jobViews } from "../jobs/job-views.js";
 import type { DeliveryService } from "../notifications/delivery-service.js";
 import type { TasksService } from "../tasks/tasks-service.js";
 import type { InventoryService } from "./inventory-service.js";
@@ -31,7 +31,7 @@ export class ContainerTimeline {
       ...this.incidents
         .list({ hostId, containerName, limit }, limit)
         .map((incident) => ({ kind: TIMELINE_ENTRY.incident, at: incident.detectedAt, incident })),
-      ...jobViews(this.databaseHandle, asked, limit).map((job) => ({
+      ...jobViews(this.databaseHandle, asked, limit, JOB_ENDED_OR_ASKED).map((job) => ({
         kind: TIMELINE_ENTRY.job,
         at: job.completedAt ?? job.createdAt,
         job,

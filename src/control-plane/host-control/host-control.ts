@@ -11,7 +11,6 @@ import {
   IMAGE_REFERENCE,
   KEPT_IMAGE_DAYS,
   MILLISECONDS_PER_DAY,
-  MINUTES_PER_HOUR,
   RESTART_CHOICE,
   UPDATE_CHOICE,
   UPDATE_POLICY,
@@ -23,8 +22,8 @@ import {
   type UpdatePolicy,
 } from "../../shared/constants.js";
 import { imageRepository } from "../../shared/image-reference.js";
-import { instantOf, wallClock, type WallClock } from "../../shared/time-zones.js";
-import { minuteOfDay, windowMilliseconds } from "../host-packages/host-packages-service.js";
+import type { WallClock } from "../../shared/time-zones.js";
+import { windowOnDay, YESTERDAY } from "../host-packages/host-packages-service.js";
 
 /** A container's own answers, once someone changed them on its host's page. */
 export interface SavedControl {
@@ -112,8 +111,6 @@ export function policyOf(control: ContainerControlView): UpdatePolicy {
   return POLICY_OF[control.update];
 }
 
-// A window that opened yesterday evening can still be open after midnight.
-const YESTERDAY = -1;
 const weekdayOf = (day: Day) => new Date(Date.UTC(day.year, day.month - 1, day.day)).getUTCDay();
 
 /**
@@ -145,17 +142,6 @@ export interface CleanupWindow {
   closesAt: number;
 }
 
-// The host's window that opens on the local day `offset` days from today, and that day.
-function windowOn(offset: number, timeZone: string, window: HostUpdateSettingsView, now: number) {
-  const today = wallClock(now, timeZone);
-  const opening = minuteOfDay(window.windowStart);
-  const date = new Date(Date.UTC(today.year, today.month - 1, today.day + offset));
-  const day = { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
-  const hour = Math.floor(opening / MINUTES_PER_HOUR);
-  const opensAt = instantOf({ ...day, hour, minute: opening % MINUTES_PER_HOUR, second: 0 }, timeZone);
-  return { day, opensAt, closesAt: opensAt + windowMilliseconds(window) };
-}
-
 /**
  * The window the schedule cleans in next: the one open now, or the first still to open, on a day that cleans. The
  * scheduler and the host's page both ask this, so what the page says is when the clean-up runs. A window that began
@@ -170,7 +156,7 @@ export function cleanupWindowAt(
   now: number,
 ): CleanupWindow | null {
   for (let offset = YESTERDAY; offset < IMAGE_CLEANUP_LOOKAHEAD_DAYS; offset += 1) {
-    const { day, opensAt, closesAt } = windowOn(offset, timeZone, window, now);
+    const { day, opensAt, closesAt } = windowOnDay(offset, timeZone, window, now);
     if (closesAt > now && cleansOn(cleanup, day, Math.max(opensAt, now), lastDoneAt)) {
       return { opensAt, closesAt };
     }
@@ -201,7 +187,7 @@ export function lastClosedCleanupWindow(
   now: number,
 ): CleanupWindow | null {
   for (let offset = 0; offset >= -IMAGE_CLEANUP_LOOKBACK_DAYS; offset -= 1) {
-    const { day, opensAt, closesAt } = windowOn(offset, timeZone, window, now);
+    const { day, opensAt, closesAt } = windowOnDay(offset, timeZone, window, now);
     if (closesAt <= now && cleansOn(cleanup, day, opensAt, null)) {
       return { opensAt, closesAt };
     }

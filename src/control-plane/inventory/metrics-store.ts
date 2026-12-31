@@ -174,6 +174,12 @@ export class MetricsStore {
     return latest !== undefined && this.isFresh(latest.at, now) ? latest : null;
   }
 
+  /** Whether the host's latest report is recent enough to stand for now: what its latest lists go by. */
+  standsForNow(hostId: string): boolean {
+    const series = this.latestOf(hostId);
+    return series !== undefined && this.isFresh(series.reportedAt, this.clock());
+  }
+
   /** Usage of the containers in the host's latest report; one missing from it was not running. */
   latestContainers(hostId: string): Map<string, ContainerUsageView> {
     const now = this.clock();

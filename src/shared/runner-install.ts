@@ -34,20 +34,24 @@ const gpuLines = [
 /**
  * One paste on the new host: a folder with the runner's compose file and an owner-only .env holding
  * the join code and the Docker socket's group (read there, when pasted), the GPU where it fits, then the start.
+ * Each step runs only if the one before it worked: where the folder cannot be made or entered, nothing is written
+ * into the folder the paste was made in, whose own Compose file and .env may be someone's, and nothing is started.
+ * It is pasted into a person's own shell, so it stops by going no further, never by leaving that shell.
  */
 export const installCommand = (image: string, joinCode: string) =>
   [
-    `mkdir -p ${RUNNER_INSTALL_DIRECTORY} && cd ${RUNNER_INSTALL_DIRECTORY}`,
-    `cat > ${COMPOSE_FILE} <<'${HEREDOC_END}'`,
+    `mkdir -p ${RUNNER_INSTALL_DIRECTORY} && cd ${RUNNER_INSTALL_DIRECTORY} &&`,
+    `cat > ${COMPOSE_FILE} <<'${HEREDOC_END}' &&`,
     RUNNER_COMPOSE(image).trimEnd(),
     HEREDOC_END,
-    `cat > .env <<${HEREDOC_END}`,
+    `cat > .env <<${HEREDOC_END} &&`,
     `${ENV_JOIN_CODE}=${joinCode}`,
     `${DOCKER_GID_SETTING}=${DOCKER_GID_COMMAND}`,
     HEREDOC_END,
-    "chmod 600 .env",
+    "chmod 600 .env && {",
     ...gpuLines,
     `docker compose up -d || { [ -n "$${GIVEN}" ] && rm ${RUNNER_GPU_OVERRIDE_FILE} && docker compose up -d; }`,
+    "}",
   ].join("\n");
 
 /**

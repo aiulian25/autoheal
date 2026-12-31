@@ -91,6 +91,9 @@ export class EmbeddedRunners {
   private paused = false;
   // Settles once the runners a restore closed have stopped.
   private closedForRestore: Promise<unknown> = Promise.resolve();
+  // Each host's runner still stopping, however it was closed, kept apart from the runners shown: a revoked host's may
+  // still be finishing work, which its replacement and the control plane's own stop wait for.
+  private readonly stopping = new Map<string, Promise<void>>();
 
   constructor(private readonly dependencies: EmbeddedRunnersDependencies) {}
 
@@ -139,16 +142,25 @@ export class EmbeddedRunners {
     session.start();
   }
 
-  /** Stops the host's runner, then its session: the runner's last writes still go through it. */
+  /**
+   * Stops the host's runner, then its session: the runner's last writes still go through it. For a host closed already,
+   * the stop still under way, if any.
+   */
   close(hostId: string): Promise<void> {
     const embedded = this.runners.get(hostId);
-    if (embedded === undefined) return Promise.resolve();
+    if (embedded === undefined) return this.stopping.get(hostId) ?? Promise.resolve();
     this.runners.delete(hostId);
-    return embedded.replaced.then(async () => {
+    const stopped = embedded.replaced.then(async () => {
       const stop = await embedded.runner;
       await stop?.().catch((error: unknown) => log(SSH_TEXT.runnerFailed(hostId, describeError(error))));
       embedded.session?.close();
     });
+    this.stopping.set(hostId, stopped);
+    const settled = () => {
+      if (this.stopping.get(hostId) === stopped) this.stopping.delete(hostId);
+    };
+    void stopped.then(settled, settled);
+    return stopped;
   }
 
   /**
@@ -174,8 +186,8 @@ export class EmbeddedRunners {
   /** Before the runner API and the database close, as a runner container stops before its control plane would. */
   async stop() {
     this.running = false;
-    await Promise.all([...this.runners.keys()].map((hostId) => this.close(hostId)));
-    await this.closedForRestore;
+    [...this.runners.keys()].forEach((hostId) => void this.close(hostId));
+    await Promise.all([this.closedForRestore, ...this.stopping.values()]);
   }
 
   /** The host's session for the hosts API: its state, and why its runner has not started; never the offered key. */

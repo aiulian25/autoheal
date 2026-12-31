@@ -17,6 +17,7 @@ import {
   type ProbeView,
 } from "../../shared/probes.js";
 import { RUNNER_ROUTES, type HeartbeatResponse, type ProbeReport } from "../../shared/protocol.js";
+import { REBOOT_PLAN_TEXT } from "../../shared/reboot-plans.js";
 import { ServiceProbes } from "../../runner/service-probes.js";
 import { ProbeService } from "./probe-service.js";
 
@@ -150,6 +151,47 @@ describe("checks made from a host rather than from Autoheal", () => {
     expect((await probesOf("Alder"))[0]!).toMatchObject({ state: PROBE_STATE.up, lastLatencyMilliseconds: 7 });
   });
 
+  it("keeps an outage it saw through its observer's silence, and tells of one recovery, once seen twice in a row", async () => {
+    const failing = { ok: false, latencyMilliseconds: null, problem: "No route to that network." };
+    const answering = { ok: true, latencyMilliseconds: 9, problem: null };
+    const told = vi.spyOn(controlPlane.services.notifier, "taskResolved");
+    const openKeys = () => controlPlane.services.tasksService.openDetectorKeys();
+    // Birch's own silence is a task of its own, resolved as it reports again: only the check's counts here.
+    const resolvedChecks = () => told.mock.calls.filter(([task]) => task.id === checkTask);
+    const answerFromBirch = async (result: object) => {
+      const given = (await heartbeat("Birch")).probes![0]!;
+      await heartbeat("Birch", { probeResults: [{ ...given, ...result }] });
+      await controlPlane.services.detectorService.run();
+    };
+    await add("Alder", bodyWith({ vantage: hostIds.Birch!, failuresBeforeDown: 1 }));
+    await tick();
+    await answerFromBirch(failing);
+    const [key] = openKeys();
+    const checkTask = controlPlane.services.tasksService.openFor(key!)!.id;
+    expect((await probesOf("Alder"))[0]!.state).toBe(PROBE_STATE.down);
+
+    // Birch goes quiet past the check's interval and the deadline after it.
+    controlPlane.clock.now += (INTERVAL_SECONDS + PROBE_LIMITS.vantageDeadlineSeconds + 1) * 1000;
+    await tick();
+    await controlPlane.services.detectorService.run();
+    const quiet = (await probesOf("Alder"))[0]!;
+    expect(quiet.state).toBe(PROBE_STATE.down);
+    expect(quiet.lastProblem).toContain("has not reported this check");
+    expect(openKeys()).toContain(key);
+
+    // Back once the check is due again: one answer is not yet a recovery; the second in a row is, and is told once.
+    controlPlane.clock.now += INTERVAL_SECONDS * 1000;
+    await answerFromBirch(answering);
+    expect((await probesOf("Alder"))[0]!.state).toBe(PROBE_STATE.down);
+    expect(openKeys()).toContain(key);
+    expect(resolvedChecks()).toEqual([]);
+    controlPlane.clock.now += INTERVAL_SECONDS * 1000;
+    await answerFromBirch(answering);
+    expect((await probesOf("Alder"))[0]!.state).toBe(PROBE_STATE.up);
+    expect(openKeys()).not.toContain(key);
+    expect(resolvedChecks()).toHaveLength(1);
+  });
+
   it("keeps what a reporting host last saw while its check waits its turn", async () => {
     await add("Alder", bodyWith({ vantage: hostIds.Alder! }));
     await tick();
@@ -186,9 +228,34 @@ describe("checks made from a host rather than from Autoheal", () => {
       return (await probesOf("Alder"))[0]!;
     };
 
-    it("holds it while the host it is about is in maintenance, wherever it is made from", async () => {
+    it("asks nothing about the host it is about while that host is in maintenance, and notes the turn", async () => {
       await openWindow("Alder");
-      const probe = await failedOnce();
+      await add("Alder", bodyWith({ vantage: hostIds.Birch! }));
+      // Asked for before any pass has looked, and after one has.
+      expect((await beat("Birch")).probes ?? []).toEqual([]);
+      await tick();
+      expect((await beat("Birch")).probes ?? []).toEqual([]);
+      const probe = (await probesOf("Alder"))[0]!;
+      expect(probe.state).not.toBe(PROBE_STATE.down);
+      expect(probe.samples.map(({ outcome }) => outcome)).toEqual([PROBE_OUTCOME.maintenance]);
+    });
+
+    it("takes no answer to what was asked before a window opened, even after the window is over", async () => {
+      await add("Alder", bodyWith({ vantage: hostIds.Birch! }));
+      await tick();
+      const given = (await beat("Birch")).probes![0]!;
+      await openWindow("Alder");
+      await tick();
+      const [window] = (await admin.get(apiPath(API_ROUTES.hostMaintenance, { hostId: hostIds.Alder! }))).json<{
+        windows: { id: string }[];
+      }>().windows;
+      const ended = await admin.delete(
+        apiPath(API_ROUTES.maintenanceWindow, { hostId: hostIds.Alder!, maintenanceId: window!.id }),
+      );
+      expect(ended.statusCode, ended.body).toBeLessThan(300);
+
+      await beat("Birch", { probeResults: [{ ...given, ...failing }] });
+      const probe = (await probesOf("Alder"))[0]!;
       expect(probe.state).not.toBe(PROBE_STATE.down);
       expect(probe.samples.map(({ outcome }) => outcome)).toEqual([PROBE_OUTCOME.maintenance]);
     });
@@ -288,6 +355,34 @@ describe("checks made from a host rather than from Autoheal", () => {
       expect((await probesOf("Alder"))[0]!.samples).toEqual([]);
     });
 
+    it("takes no result for a hand-out from before the database was replaced, and hands the check out afresh", async () => {
+      const given = await handedOut();
+      // What a restore does to the checks, the restored one the same as before.
+      controlPlane.services.probes.reset();
+
+      const answered = await heartbeat("Alder", { probeResults: [{ ...given, ...failing }] });
+      const probe = (await probesOf("Alder"))[0]!;
+      expect(probe.samples).toEqual([]);
+      expect(probe.state).not.toBe(PROBE_STATE.down);
+      expect(answered.probes?.[0]?.attempt).toBeDefined();
+      expect(answered.probes![0]!.attempt).not.toBe(given.attempt);
+    });
+
+    it("keeps no hand-out of a check removed, or of one whose host is gone", async () => {
+      const handOuts = () => (controlPlane.services.probes as unknown as { waiting: Map<string, unknown> }).waiting;
+      const given = await handedOut();
+      expect(
+        (await admin.delete(apiPath(API_ROUTES.hostProbe, { hostId: hostIds.Alder!, probeId: given.id }))).statusCode,
+      ).toBeLessThan(300);
+      expect(handOuts().size).toBe(0);
+
+      await handedOut();
+      expect(handOuts().size).toBe(1);
+      await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: hostIds.Alder! }));
+      await tick();
+      expect(handOuts().size).toBe(0);
+    });
+
     it("gives none to a runner that would not say which time each result answers", async () => {
       await add("Birch", bodyWith({ vantage: hostIds.Birch! }));
       // One from before attempts: it makes checks, but its results carry no attempt, so one could count twice.
@@ -361,6 +456,45 @@ describe("checks made from a host rather than from Autoheal", () => {
     await tick();
 
     expect(controlPlane.services.probes.evidence(probeId, null)).toContain("Nothing shows whether");
+  });
+
+  describe("an answer wanted since a moment, as since a host came back from a reboot", () => {
+    const SECOND = 1000;
+    const up = { ok: true, latencyMilliseconds: 5, problem: null };
+    // A check handed to its host's runner, not answered yet.
+    const handedOut = async () => {
+      await add("Alder", bodyWith({ vantage: hostIds.Alder! }));
+      await tick();
+      const probeId = (await probesOf("Alder"))[0]!.id;
+      return { probeId, given: (await heartbeat("Alder")).probes![0]! };
+    };
+
+    it("is not one asked for before that moment and delivered after it, however good", async () => {
+      const { probeId, given } = await handedOut();
+      controlPlane.clock.now += 10 * SECOND;
+      const cameBackAt = controlPlane.clock.now;
+      controlPlane.clock.now += 10 * SECOND;
+
+      await heartbeat("Alder", { probeResults: [{ ...given, ...up }] });
+
+      // It answers, and recently: good enough before a reboot, not as proof of what is there after one.
+      expect(controlPlane.services.probes.evidence(probeId, null)).toBeNull();
+      expect(controlPlane.services.probes.evidence(probeId, cameBackAt)).toBe(REBOOT_PLAN_TEXT.checkStale("Wiki"));
+    });
+
+    it("is one asked for after that moment", async () => {
+      const { probeId, given } = await handedOut();
+      await heartbeat("Alder", { probeResults: [{ ...given, ...up }] });
+      controlPlane.clock.now += 10 * SECOND;
+      const cameBackAt = controlPlane.clock.now;
+
+      controlPlane.clock.now += INTERVAL_SECONDS * SECOND;
+      await tick();
+      const again = (await heartbeat("Alder")).probes![0]!;
+      await heartbeat("Alder", { probeResults: [{ ...again, ...up }] });
+
+      expect(controlPlane.services.probes.evidence(probeId, cameBackAt)).toBeNull();
+    });
   });
 
   it("gives a check made from somewhere else an id of its own, so a reviewed plan cannot follow it", async () => {

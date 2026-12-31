@@ -27,6 +27,20 @@ interface ColumnInfo {
   pk: number;
 }
 
+interface ForeignKeyInfo {
+  table: string;
+  from: string;
+  to: string;
+  on_delete: string;
+}
+// References SQL enforces that the Drizzle schema leaves out on purpose, each written as the test reads it. The two
+// metric tables are described in a file of their own, which does not reach into the main schema for the tables they
+// point at; SQLite enforces these whether or not the mirror names them.
+const SQL_ONLY_REFERENCES = [
+  "metric_anomalies.feedback_by -> users.id on delete set null",
+  "metric_series.host_id -> hosts.id on delete cascade",
+];
+
 const tables = Object.values(schema).filter((value) => is(value, SQLiteTable)) as SQLiteTable[];
 
 describe("migrations", () => {
@@ -71,6 +85,30 @@ describe("migrations", () => {
         .sort((first, second) => first.name.localeCompare(second.name));
       expect(actual, `table ${config.name}`).toEqual(expected);
     }
+  });
+
+  it("gives every reference the Drizzle schema describes to SQL, with the same delete rule, and SQL no other but those listed", () => {
+    const NO_DELETE_RULE = "no action";
+    const inSql = tables.flatMap((table) => {
+      const { name } = getTableConfig(table);
+      return (handle.sqlite.pragma(`foreign_key_list(${name})`) as ForeignKeyInfo[]).map(
+        (key) => `${name}.${key.from} -> ${key.table}.${key.to} on delete ${key.on_delete.toLowerCase()}`,
+      );
+    });
+    const described = tables.flatMap((table) => {
+      const { name, foreignKeys } = getTableConfig(table);
+      return foreignKeys.flatMap((key) => {
+        const { columns, foreignTable, foreignColumns } = key.reference();
+        const target = getTableConfig(foreignTable).name;
+        return columns.map(
+          (column, index) =>
+            `${name}.${column.name} -> ${target}.${foreignColumns[index]!.name} on delete ${key.onDelete ?? NO_DELETE_RULE}`,
+        );
+      });
+    });
+
+    expect(described.filter((reference) => !inSql.includes(reference)).toSorted()).toEqual([]);
+    expect(inSql.filter((reference) => !described.includes(reference)).toSorted()).toEqual(SQL_ONLY_REFERENCES);
   });
 
   it("keeps the widget keys made before metrics keys as Homepage keys", () => {

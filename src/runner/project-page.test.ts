@@ -178,6 +178,30 @@ describe("reading a project's page", () => {
     expect(await readProjectPage(address, fetcher, chosen)).toEqual({ kind: "variantGone", file: chosen });
   });
 
+  it("offers no image in place of a chosen file that is listed but cannot be read, nor one cut off as it comes", async () => {
+    const chosen = "docker/compose/docker-compose.postgres.yml";
+    let answer: () => Response = () => new Response("", { status: 502 });
+    const fetcher = (async (url: string) => {
+      if (url.includes("api.github.com")) {
+        return new Response(JSON.stringify({ tree: [{ path: chosen, type: "blob" }] }));
+      }
+      return url.endsWith(chosen) ? answer() : new Response("", { status: 404 });
+    }) as unknown as typeof fetch;
+    const address = "https://github.com/paperless-ngx/paperless-ngx";
+    expect(await readProjectPage(address, fetcher, chosen)).toEqual({ kind: "variantUnreadable", file: chosen });
+
+    answer = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("services:\n  app:\n"));
+            controller.error(new Error("connection reset"));
+          },
+        }),
+      );
+    expect(await readProjectPage(address, fetcher, chosen)).toEqual({ kind: "variantUnreadable", file: chosen });
+  });
+
   it("finds a Compose file in a project of thousands of files", async () => {
     const tree = {
       tree: [

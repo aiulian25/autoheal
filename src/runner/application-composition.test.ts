@@ -10,6 +10,7 @@ import { FakeDockerEngine, exitedContainer } from "../../test/fakes/fake-docker-
 import { containerSnapshot, heartbeatWith } from "../../test/support/inventory.js";
 import { loadRunnerConfig } from "../config/runner-config.js";
 import { ownCertificate } from "../control-plane/tls/certificate.js";
+import { ServiceProbes } from "./service-probes.js";
 import {
   HEARTBEAT_INTERVAL_MILLISECONDS,
   HOST_TERMINAL_HELPER,
@@ -31,8 +32,18 @@ import {
   type ProbeReport,
 } from "../shared/protocol.js";
 import { ApplicationBackupJournal } from "./application-backup-journal.js";
-import { createRuntime, createContainerAccess, fitted, startRunner, watchEvents, widestOf } from "./application.js";
+import {
+  createRuntime,
+  createContainerAccess,
+  fitted,
+  localRunnerPorts,
+  startRunner,
+  watchEvents,
+  widestOf,
+} from "./application.js";
 import { DockerClient } from "./docker-client.js";
+import { LOCAL_HOST_FILES, type HostFiles } from "./host-files.js";
+import { startSystemOnlyRunner } from "./system-only-runner.js";
 import { ControlPlaneClient, PinMismatchError } from "./control-plane-client.js";
 
 describe("application backup runner composition", () => {
@@ -233,7 +244,7 @@ describe("what a runner says it can do", () => {
     const { connection, heartbeats } = await dashboard({ probes: [probe] });
     const runtime = await createRuntime({ ...configuration(), controlPlane: connection });
     let finishChecks!: () => void;
-    const checking = vi.spyOn(runtime.serviceProbes.checks, "run").mockImplementation(
+    const checking = vi.spyOn(runtime.serviceProbes!.checks, "run").mockImplementation(
       () =>
         new Promise((resolve) => {
           finishChecks = () => resolve([]);
@@ -252,6 +263,126 @@ describe("what a runner says it can do", () => {
     );
     finishChecks();
     await stop();
+  });
+
+  describe("the look at what broke while nobody listened, on a runner of a control plane", () => {
+    const POLICY_DELAY_MILLISECONDS = 50;
+    const policyAt = (observedAt: number) => ({ control: { maintenance: { generation: 0, observedAt, windows: [] } } });
+    // A runner started with a container that died before it came up, and each look it makes at what was missed.
+    const startedWith = async (answer: () => object, holdFirstReport: boolean) => {
+      engine.add(exitedContainer("paperless"));
+      const { connection } = await dashboard({});
+      const runtime = await createRuntime({ ...configuration(), controlPlane: connection });
+      const looks: { asOf: number; streamLostAt: number | null; policyTaken: boolean }[] = [];
+      const catchUp = runtime.watcher.catchUp.bind(runtime.watcher);
+      vi.spyOn(runtime.watcher, "catchUp").mockImplementation((snapshots, asOf, streamLostAt) => {
+        looks.push({ asOf, streamLostAt, policyTaken: runtime.maintenance!.ready });
+        return catchUp(snapshots, asOf, streamLostAt);
+      });
+      const reports = holdReports(runtime);
+      const send = vi.mocked(runtime.controlPlane!.heartbeat).getMockImplementation()!;
+      vi.mocked(runtime.controlPlane!.heartbeat).mockImplementation(async (payload) => {
+        const sent = await send(payload);
+        return sent === null ? null : ({ ...sent, ...answer() } as typeof sent);
+      });
+      if (holdFirstReport) reports.hold();
+      const stop = await startRunner(runtime);
+      await engine.waitForEventStream();
+      return { runtime, looks, reports, stop };
+    };
+
+    it("waits for the first policy when the event stream connects before it, then looks once", async () => {
+      const { runtime, looks, reports, stop } = await startedWith(() => policyAt(Date.now()), true);
+      await vi.waitFor(() => expect(runtime.catchUpOwed).not.toBeNull(), { timeout: 3_000 });
+      // Made now, every claim would be refused for want of a policy, and nothing would ask again.
+      expect(looks).toEqual([]);
+
+      await new Promise((resolve) => setTimeout(resolve, POLICY_DELAY_MILLISECONDS));
+      const policyCameAt = Date.now();
+      reports.release();
+      await vi.waitFor(() => expect(looks).toHaveLength(1), { timeout: 5_000 });
+
+      expect(looks[0]).toMatchObject({ streamLostAt: null, policyTaken: true });
+      // The hour it looks back over ends when the stream connected, not when the policy came.
+      expect(looks[0]!.asOf).toBeLessThan(policyCameAt);
+      expect(runtime.catchUpOwed).toBeNull();
+      // And it is made once: the reports that follow owe nothing more.
+      engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
+      await new Promise((resolve) => setTimeout(resolve, POLICY_DELAY_MILLISECONDS));
+      expect(looks).toHaveLength(1);
+      await stop();
+    });
+
+    it("keeps waiting while the policy it is given cannot be taken, and looks once one can", async () => {
+      const LONG_AGO = 0;
+      let observedAt = LONG_AGO;
+      const { runtime, looks, stop } = await startedWith(() => policyAt(observedAt), false);
+      await vi.waitFor(() => expect(runtime.maintenanceProblem).not.toBeNull(), { timeout: 5_000 });
+      expect(looks).toEqual([]);
+      expect(runtime.catchUpOwed).not.toBeNull();
+
+      observedAt = Date.now();
+      engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
+
+      await vi.waitFor(() => expect(looks).toHaveLength(1), { timeout: 5_000 });
+      expect(looks[0]!.policyTaken).toBe(true);
+      await stop();
+    });
+  });
+
+  describe("where it can make a service check from", () => {
+    const probe = { id: "p1", generation: "g1", body: {} };
+    // What its reports say it can do, and how often it ran a check, once it has reported and been given one.
+    const reportedWith = async (onItsHost: boolean) => {
+      engine.add(exitedContainer("paperless", { State: { Status: "running", Running: true, ExitCode: 0 } }));
+      const { connection, heartbeats } = await dashboard({ probes: [probe] });
+      const config = { ...configuration(), controlPlane: connection };
+      const ports = { ...localRunnerPorts(config), ...(onItsHost ? {} : { localHost: null }) };
+      const checked = vi.spyOn(ServiceProbes.prototype, "run").mockResolvedValue([]);
+      const runtime = await createRuntime(config, ports);
+      const stop = await startRunner(runtime);
+      await settled(heartbeats);
+      await stop();
+      return { heartbeats: heartbeats.map(({ heartbeat }) => heartbeat), checked: checked.mock.calls.length };
+    };
+
+    it("says it can, and makes the checks it is given, on the host it runs on", async () => {
+      const { heartbeats, checked } = await reportedWith(true);
+
+      expect(heartbeats[0]).toMatchObject({ serviceProbes: true, probeAttempts: true });
+      expect(checked).toBeGreaterThan(0);
+    });
+
+    it("says nothing of checks, and makes none, for a host it only reaches over SSH", async () => {
+      const { heartbeats, checked } = await reportedWith(false);
+
+      expect(heartbeats.length).toBeGreaterThan(0);
+      for (const heartbeat of heartbeats) {
+        expect(heartbeat).not.toHaveProperty("serviceProbes");
+        expect(heartbeat).not.toHaveProperty("probeAttempts");
+        expect(heartbeat).not.toHaveProperty("probeResults");
+      }
+      expect(checked).toBe(0);
+    });
+  });
+
+  describe("whom a shell on its host logs in as", () => {
+    const reportedBy = async (settings: { hostTerminal: boolean; hostTerminalUser: string | null }) => {
+      const { connection, heartbeats } = await dashboard();
+      const config = { ...configuration(), ...settings, controlPlane: connection };
+      const stop = await startRunner(await createRuntime(config, localRunnerPorts(config)));
+      await settled(heartbeats);
+      await stop();
+      return heartbeats.map(({ heartbeat }) => heartbeat.hostTerminalUser);
+    };
+
+    it.each([
+      ["root, where its .env names nobody", { hostTerminal: true, hostTerminalUser: null }, "root"],
+      ["the login its .env names", { hostTerminal: true, hostTerminalUser: "alex" }, "alex"],
+      ["nobody, where its terminal is off", { hostTerminal: false, hostTerminalUser: "alex" }, undefined],
+    ])("says %s", async (_, settings, login) => {
+      expect(new Set(await reportedBy(settings))).toEqual(new Set([login]));
+    });
   });
 
   type Runtime = Awaited<ReturnType<typeof createRuntime>>;
@@ -363,7 +494,7 @@ describe("what a runner says it can do", () => {
     const later = new Promise<ProbeReport[]>((resolve) => {
       finishLater = () => resolve([]);
     });
-    const checking = vi.spyOn(runtime.serviceProbes.checks, "run").mockImplementation(() =>
+    const checking = vi.spyOn(runtime.serviceProbes!.checks, "run").mockImplementation(() =>
       checking.mock.calls.length === 1
         ? new Promise((resolve) => {
             finishFirst = resolve;
@@ -379,7 +510,7 @@ describe("what a runner says it can do", () => {
     await vi.waitFor(() => expect(reports.waiting()).toBe(1), { timeout: 3_000 });
     const found = { id: probe.id, generation: probe.generation } as ProbeReport;
     finishFirst([found]);
-    await vi.waitFor(() => expect(runtime.serviceProbes.reports).toEqual([found]), { timeout: 3_000 });
+    await vi.waitFor(() => expect(runtime.serviceProbes!.reports).toEqual([found]), { timeout: 3_000 });
     reports.release();
 
     await vi.waitFor(
@@ -953,6 +1084,171 @@ describe("a runner on its own whose safety state could not be saved", () => {
     // What is left is the first hour of a runner that had no saved state.
     await vi.waitFor(() => expect(runtime.guard.recoveryHold()).toMatchObject({ reason: RECOVERY_HOLD.noSavedState }));
     await stop();
+  });
+});
+
+describe("a runner with no Docker, stopped while work is on its way", () => {
+  const JOB = randomUUID();
+  let root: string, server: Server | null;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "autoheal-system-only-"));
+    server = null;
+  });
+  afterEach(() => {
+    server?.closeAllConnections();
+    server?.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // A dashboard whose first answer to a poll waits until `polled` is let go, and whose taking of each result waits
+  // until `taken` is: what the runner asked, and the results it sent, in order.
+  async function dashboard(jobs: object[]) {
+    const material = ownCertificate(join(root, "tls"), ["127.0.0.1"], Date.now()).material;
+    const gate = () => {
+      let open!: () => void;
+      const opened = new Promise<void>((resolve) => (open = resolve));
+      return { open, opened };
+    };
+    const polled = gate();
+    const taken = gate();
+    const asked = gate();
+    const polls: number[] = [];
+    const results: string[] = [];
+    server = createServer({ key: material.key, cert: material.certificate }, (request, response) => {
+      if (request.url === RUNNER_ROUTES.containerAccess) return;
+      void buffer(request).then(async () => {
+        const json = (body: object) => {
+          response.setHeader("content-type", "application/json");
+          response.end(JSON.stringify(body));
+        };
+        if (request.url === RUNNER_ROUTES.work) {
+          polls.push(polls.length);
+          if (polls.length > 1) return json({ items: [], jobs: [] });
+          asked.open();
+          await polled.opened;
+          return json({ items: [], jobs });
+        }
+        if (request.url === RUNNER_ROUTES.resultDelivery) return json({ version: 1 });
+        if (request.url?.endsWith("/result")) {
+          results.push(request.url);
+          await taken.opened;
+          response.statusCode = 204;
+          return response.end();
+        }
+        return json({});
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const url = `https://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    return { connection: { url, token: "fixture", pin: material.pin }, polled, taken, asked, polls, results };
+  }
+  const configWith = (connection: object) => ({
+    ...loadRunnerConfig({ OLLAMA_URL: "https://localhost:1", HOST_ROOT: root }, join(root, "no-join")),
+    controlPlane: connection as never,
+  });
+  const hostJob = { id: JOB, containerName: "", action: JOB_ACTION.checkPackages, requestedBy: "admin", packages: [] };
+
+  it("runs and reports what a poll still out brings, refused or not, and takes no more, before it is done", async () => {
+    const { connection, polled, taken, asked, polls, results } = await dashboard([
+      hostJob,
+      { id: randomUUID(), containerName: "paperless", action: JOB_ACTION.restart, requestedBy: "admin" },
+    ]);
+    const stop = startSystemOnlyRunner(configWith(connection), {
+      hostFiles: LOCAL_HOST_FILES,
+      hostCommand: async () => "",
+      packageUnits: null,
+      hostShell: null,
+    });
+    await asked.opened;
+    let stopped = false;
+    const stopping = stop().then(() => (stopped = true));
+    polled.open();
+
+    await vi.waitFor(() => expect(results).toHaveLength(1), { timeout: 5_000 });
+    expect(stopped).toBe(false);
+    taken.open();
+    await stopping;
+
+    expect(results).toHaveLength(2);
+    expect(results.filter((url) => url.includes(JOB))).toHaveLength(1);
+    expect(polls).toHaveLength(1);
+  });
+
+  it("reports a refusal a poll still out brings, with no run behind it, before it is done", async () => {
+    const restart = { id: randomUUID(), containerName: "paperless", action: JOB_ACTION.restart, requestedBy: "admin" };
+    const { connection, polled, taken, asked, results } = await dashboard([restart]);
+    taken.open();
+    const stop = startSystemOnlyRunner(configWith(connection), {
+      hostFiles: LOCAL_HOST_FILES,
+      hostCommand: async () => "",
+      packageUnits: null,
+      hostShell: null,
+    });
+    await asked.opened;
+    const stopping = stop();
+    polled.open();
+    await stopping;
+
+    expect(results).toEqual([`/runner/v1/jobs/${restart.id}/result`]);
+  });
+
+  it("follows to its end a run its look for runs still going finds as it stops, and reports it", async () => {
+    const { connection, taken, results } = await dashboard([]);
+    let found!: () => void;
+    const looked = new Promise<void>((resolve) => (found = resolve));
+    let asked!: () => void;
+    const looking = new Promise<void>((resolve) => (asked = resolve));
+    const files: HostFiles = {
+      ...LOCAL_HOST_FILES,
+      exists: async () => true,
+      modifiedAt: async () => Date.now(),
+      list: async () => {
+        asked();
+        await looked;
+        return [`${JOB}-check.log`];
+      },
+      readEnd: async (path) =>
+        path.endsWith(".log")
+          ? "== upgrade\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n== exit 0\n"
+          : "success exited 0",
+    };
+    const stop = startSystemOnlyRunner(configWith(connection), {
+      hostFiles: files,
+      hostCommand: async () => "",
+      packageUnits: async () => undefined as never,
+      hostShell: null,
+    });
+    await looking;
+    let stopped = false;
+    const stopping = stop().then(() => (stopped = true));
+    found();
+
+    await vi.waitFor(() => expect(results).toHaveLength(1), { timeout: 5_000 });
+    expect(results[0]).toContain(JOB);
+    expect(stopped).toBe(false);
+    taken.open();
+    await stopping;
+    expect(results).toHaveLength(1);
+  });
+
+  it("takes no more work once stopping, though a poll was sending earlier results when it began", async () => {
+    const restart = { id: randomUUID(), containerName: "paperless", action: JOB_ACTION.restart, requestedBy: "admin" };
+    const { connection, polled, taken, polls, results } = await dashboard([restart]);
+    polled.open();
+    const stop = startSystemOnlyRunner(configWith(connection), {
+      hostFiles: LOCAL_HOST_FILES,
+      hostCommand: async () => "",
+      packageUnits: null,
+      hostShell: null,
+    });
+    // The next poll sends the refusal the first brought, before it asks for more.
+    await vi.waitFor(() => expect(results).toHaveLength(1), { timeout: 5_000 });
+    const stopping = stop();
+    taken.open();
+    await stopping;
+
+    expect(polls).toHaveLength(1);
+    expect(results).toHaveLength(1);
   });
 });
 

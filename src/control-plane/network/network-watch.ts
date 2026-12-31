@@ -1,6 +1,8 @@
 import { createSocket, type Socket } from "node:dgram";
 import { sizeText } from "../../shared/constants.js";
+import { API_ERRORS } from "../../shared/api.js";
 import { describeError } from "../../shared/errors.js";
+import { DomainError } from "../domain-error.js";
 import {
   CHECK_RESULT,
   INTERNET_PROBES,
@@ -109,6 +111,8 @@ export class NetworkWatch {
   private readonly logSenders: RouterLogSenders;
   // The router a poll under way is reading.
   private polling: RouterAdapter | null = null;
+  // Which router the live readings are of: counted up as its settings change, or it is removed.
+  private source = 0;
 
   constructor(private readonly dependencies: NetworkWatchDependencies) {
     this.logSenders = new RouterLogSenders(
@@ -139,6 +143,23 @@ export class NetworkWatch {
     this.logRefused = null;
   }
 
+  /**
+   * The router's settings changed, or it was removed: what was read live of the one before is forgotten, its log and
+   * speed test times with it, and a poll still reading it brings nothing. What the store kept stays, as history.
+   */
+  sourceChanged() {
+    this.source += 1;
+    this.reset();
+    this.logLastAt = null;
+    this.logWindow = { second: 0, lines: 0 };
+    this.lastSpeedTestAsked = 0;
+  }
+
+  /** Whether a router is set to be watched: with none, nothing it read is told as current. */
+  get watching() {
+    return this.dependencies.settings.adapter() !== null;
+  }
+
   // One poll at a time: a minute that finds the last one still reading lets it be, and the next minute reads.
   async tick() {
     this.openReceiver();
@@ -164,33 +185,43 @@ export class NetworkWatch {
 
   private async poll(adapter: RouterAdapter) {
     const at = this.now();
+    const source = this.source;
     this.polls += 1;
     const sendersRefreshed = this.dependencies.logPort == null ? undefined : this.logSenders.refresh();
     try {
-      const [clients, devices, internet] = await Promise.all([
-        adapter.clients(),
-        adapter.devices(),
-        adapter.internet(),
-      ]);
-      const works = await this.internetWorks(internet.lines[0]?.up === true, at);
-      this.reachable = true;
-      this.problem = null;
-      this.lastDevices = devices;
-      this.lastInternet = internet;
-      this.lastBands = new Map(clients.map(({ mac, band }) => [mac, band]));
-      if (internet.busyMbps !== null) this.recentBusy = [...this.recentBusy, internet.busyMbps].slice(-BUSY_READINGS);
-      this.record(clients, devices, at);
-      this.recordInternet(internet.lines, internet.lines[0]?.latency ?? null, true, works, at);
-      await this.recordSpeed(adapter, internet, at);
-      if (this.polls % NETWORK_LIMITS.exposureEveryPolls === 1) await this.recordExposure(adapter, at);
+      const reading = await Promise.all([adapter.clients(), adapter.devices(), adapter.internet()]);
+      // The router changed or went while it read: none of this is a reading of the one watched now.
+      if (source === this.source) await this.take(adapter, reading, at);
     } catch (error) {
-      // No reading is no news of any device: an unreachable router makes nothing look dropped.
-      this.reachable = false;
-      this.problem = this.problemIn(error);
-      this.recordInternet([], null, false, await this.internetWorks(false, at), at);
+      if (source === this.source) await this.takeFailure(error, at);
     }
     await sendersRefreshed;
     this.store.sweep(at);
+  }
+
+  private async take(
+    adapter: RouterAdapter,
+    [clients, devices, internet]: [RouterClient[], RouterDevice[], InternetHealth],
+    at: number,
+  ) {
+    const works = await this.internetWorks(internet.lines[0]?.up === true, at);
+    this.reachable = true;
+    this.problem = null;
+    this.lastDevices = devices;
+    this.lastInternet = internet;
+    this.lastBands = new Map(clients.map(({ mac, band }) => [mac, band]));
+    if (internet.busyMbps !== null) this.recentBusy = [...this.recentBusy, internet.busyMbps].slice(-BUSY_READINGS);
+    this.record(clients, devices, at);
+    this.recordInternet(internet.lines, internet.lines[0]?.latency ?? null, true, works, at);
+    await this.recordSpeed(adapter, internet, at);
+    if (this.polls % NETWORK_LIMITS.exposureEveryPolls === 1) await this.recordExposure(adapter, at);
+  }
+
+  // No reading is no news of any device: an unreachable router makes nothing look dropped.
+  private async takeFailure(error: unknown, at: number) {
+    this.reachable = false;
+    this.problem = this.problemIn(error);
+    this.recordInternet([], null, false, await this.internetWorks(false, at), at);
   }
 
   // Autoheal's own look past the router, at two public sites: while the router says the line is up and the last look
@@ -593,11 +624,13 @@ export class NetworkWatch {
       logIgnored: refused,
       logNameUnresolved: this.logSenders.unresolved,
       exposureReadable: this.exposureReadable || latest !== null,
+      snapshotAt: latest?.at ?? null,
     };
   }
 
-  confirmExposure() {
-    this.store.confirmLatestExposure();
+  /** A person made the firewall they were shown: confirmed, only while what they saw is still the latest look. */
+  confirmExposure(snapshotAt: number) {
+    if (!this.store.confirmExposure(snapshotAt)) throw new DomainError(API_ERRORS.networkSnapshotChanged);
   }
 
   map(): NetworkMapView {
@@ -649,6 +682,8 @@ export class NetworkWatch {
   }
 
   findings(): NetworkFinding[] {
+    // With no router watched, what was read of one before is history: nothing of it is current.
+    if (!this.watching) return [];
     const at = this.now();
     const found: NetworkFinding[] = [];
     if (this.problem !== null) {

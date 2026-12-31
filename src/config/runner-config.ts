@@ -136,6 +136,8 @@ const joinCode = () =>
       .optional(),
   );
 
+const dockerSocketPath = optionalText().transform((path) => path ?? DEFAULT_DOCKER_SOCKET_PATH);
+
 const runnerEnvironmentSchema = z
   .object({
     [ENV_HOST_LABEL]: optionalText().pipe(z.string().regex(HOST_LABEL_PATTERN, CONFIG_MESSAGES.hostLabel).optional()),
@@ -154,7 +156,7 @@ const runnerEnvironmentSchema = z
     [ENV_GOTIFY_TOKEN]: optionalText(),
     [ENV_DRY_RUN]: flag(DEFAULT_DRY_RUN),
     [ENV_PROTECTED_CONTAINERS]: list(z.string()),
-    [ENV_DOCKER_SOCKET_PATH]: optionalText().transform((path) => path ?? DEFAULT_DOCKER_SOCKET_PATH),
+    [ENV_DOCKER_SOCKET_PATH]: dockerSocketPath,
     [ENV_HOST_ROOT]: optionalText().transform((path) => path ?? DEFAULT_HOST_ROOT),
     // None listed: every local disk the host has mounted.
     [ENV_HOST_FILESYSTEMS]: list(z.string().startsWith(ABSOLUTE_PATH_PREFIX, CONFIG_MESSAGES.absolutePaths)),
@@ -253,6 +255,13 @@ function controlPlaneOf(
   }
   return { url: legacy.url, token: legacy.token, pin: null };
 }
+
+/**
+ * The Docker engine a runner uses, read on its own: the way past a runner that will not start has to reach that
+ * engine's records though the rest of its settings may not read.
+ */
+export const dockerSocketPathOf = (environment: NodeJS.ProcessEnv): string =>
+  parseEnvironment(z.object({ [ENV_DOCKER_SOCKET_PATH]: dockerSocketPath }), environment)[ENV_DOCKER_SOCKET_PATH];
 
 export function loadRunnerConfig(environment: NodeJS.ProcessEnv, joinFile: string = DEFAULT_JOIN_FILE): RunnerConfig {
   const values = parseEnvironment(runnerEnvironmentSchema, environment);

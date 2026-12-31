@@ -269,6 +269,9 @@ export function containerQueryMatchesHosts(queryKey: readonly unknown[], hostIds
   return !hostId || hostIds.has(hostId);
 }
 
+// What adding a host makes as it goes (a key, a host): Cancel waits for these before it takes the attempt back.
+export const HOST_SETUP_MAKING = ["host-setup-making"] as const;
+
 // The keys Autoheal signs in to SSH hosts with: an admin's to see.
 export const sshKeysQuery = {
   queryKey: ["ssh-keys"],

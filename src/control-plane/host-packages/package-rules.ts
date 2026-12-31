@@ -127,8 +127,8 @@ export function assess(update: PackageUpdate, keepsData: (name: string) => boole
  * Who takes care of what is pending. Autoheal installs by itself only on a host whose .env allows it,
  * only security fixes the rules don't hold, only when the owner chose the window, and never where
  * unattended-upgrades or dnf-automatic already does that work.
- * ponytail: dnf-automatic set to install everything still shows the rest as waiting for a person; read
- * its upgrade_type when that matters.
+ * ponytail: dnf-automatic set to install everything still shows the rest as waiting for a person, as the guide and
+ * the host's page say; read its upgrade_type if that is ever to be told apart.
  */
 export function planFor(
   check: PackageCheck,

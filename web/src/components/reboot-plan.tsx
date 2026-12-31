@@ -170,7 +170,7 @@ function NewPlan({ hosts }: { hosts: readonly HostView[] }) {
           <button
             type="button"
             disabled={approve.isPending || reviewed.preview.problem !== null || checksChanged}
-            onClick={() => approve.mutate(reviewed.body)}
+            onClick={() => approve.mutate({ ...reviewed.body, groups: reviewed.preview.groups })}
           >
             {text.approve}
           </button>

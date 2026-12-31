@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES } from "../../../src/shared/api.js";
 import type { NotificationInbox } from "../../../src/shared/notification-deliveries.js";
+import { TEXT } from "../constants.js";
 import { NotificationDeliveryInbox, NotificationRoutingEditor } from "./notification-deliveries.js";
 const eventId = "12345678-0000-4000-8000-000000000001";
 const deliveryId = "12345678-0000-4000-8000-000000000002";
@@ -149,4 +150,64 @@ it("edits routing using bounded form controls without sending test notifications
     ],
   });
   expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes("/test"))).toBe(false);
+});
+
+describe("routing rules read before anything changes", () => {
+  const savedRule = {
+    id: "00000000-0000-4000-8000-0000000000a1",
+    hostId: null,
+    priorities: ["urgent"],
+    channels: ["ntfy"],
+    quietStartMinute: null,
+    quietEndMinute: null,
+    urgentOverride: true,
+    escalateAfterMinutes: null,
+    escalationChannels: [],
+  };
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+  const addButton = () => screen.getByRole<HTMLButtonElement>("button", { name: "Add routing rule" });
+
+  it("offers no new rule until the saved ones are read, then keeps them first when it saves", async () => {
+    let read!: (response: Response) => void;
+    let saved: { rules: { id: string }[] } | undefined;
+    const fetch = vi.fn(async (path: string, options?: RequestInit) => {
+      if (path === API_ROUTES.hosts) return json([]);
+      if (options?.method === "PUT") {
+        saved = JSON.parse(String(options.body)) as { rules: { id: string }[] };
+        return json({ ...saved, overflowCount: 0, lastOverflowAt: null });
+      }
+      return new Promise<Response>((resolve) => (read = resolve));
+    }) as unknown as typeof globalThis.fetch;
+    show(<NotificationRoutingEditor />, fetch);
+    open("Notification routing and quiet hours");
+    await waitFor(() => expect(read).toBeDefined());
+    expect(addButton().closest("fieldset")!.disabled).toBe(true);
+
+    read(json({ rules: [savedRule], overflowCount: 0, lastOverflowAt: null }));
+    await waitFor(() => expect(addButton().closest("fieldset")!.disabled).toBe(false));
+    fireEvent.click(addButton());
+    fireEvent.click(screen.getByRole("button", { name: "Save routing" }));
+    await screen.findByText("Notification routing saved.");
+    expect(saved!.rules.map(({ id }) => id)[0]).toBe(savedRule.id);
+    expect(saved!.rules).toHaveLength(2);
+  });
+
+  it("changes nothing over saved rules it could not read, and reads them again when asked", async () => {
+    let reads = 0;
+    const fetch = vi.fn(async (path: string) => {
+      if (path === API_ROUTES.hosts) return json([]);
+      reads += 1;
+      return reads === 1
+        ? json({ error: "internal" }, 500)
+        : json({ rules: [savedRule], overflowCount: 0, lastOverflowAt: null });
+    }) as unknown as typeof globalThis.fetch;
+    show(<NotificationRoutingEditor />, fetch);
+    open("Notification routing and quiet hours");
+
+    fireEvent.click(await screen.findByRole("button", { name: TEXT.notificationRouting.retry }));
+    await waitFor(() => expect(addButton().closest("fieldset")!.disabled).toBe(false));
+    expect(screen.queryByRole("button", { name: TEXT.notificationRouting.retry })).toBeNull();
+    expect(screen.getByText(TEXT.notificationRouting.rule(1))).toBeTruthy();
+  });
 });

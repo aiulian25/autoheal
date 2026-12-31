@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useId, useState, useRef } from "react";
+import { useDeferredValue, useEffect, useId, useState, useRef } from "react";
 import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import { HOST_KIND, HOST_SECTIONS, JOB_ACTION, MILLISECONDS_PER_SECOND } from "../../../src/shared/constants.js";
 import { useLocation } from "react-router";
@@ -56,6 +56,8 @@ function DependencyGraph({ host }: { host: HostView }) {
     refetchInterval: INVENTORY_REFRESH_MILLISECONDS,
   });
   const snapshot = view.data?.snapshot;
+  // The map is drawn a moment after the rest: the notes and the list of links are there to read while it is laid out.
+  const mapped = useDeferredValue(snapshot, undefined);
   return (
     <>
       <p className="small muted">{DEPENDENCY_MAP_TEXT.explanation}</p>
@@ -76,7 +78,7 @@ function DependencyGraph({ host }: { host: HostView }) {
             {TEXT.separator}
             {DEPENDENCY_MAP_TEXT.counts(snapshot.nodes.length, snapshot.edges.length)}
           </p>
-          {snapshot.nodes.length > 0 && <StackMap snapshot={snapshot} />}
+          {mapped != null && mapped.nodes.length > 0 && <StackMap snapshot={mapped} />}
           <details>
             <summary>{DEPENDENCY_MAP_TEXT.linkList}</summary>
             {TOPOLOGY_EDGE_KINDS.map((kind) => {

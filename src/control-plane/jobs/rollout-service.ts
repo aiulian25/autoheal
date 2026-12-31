@@ -1,4 +1,4 @@
-import type { AvailabilityGroupsService } from "../inventory/availability-groups-service.js";
+import { membershipChanged, type AvailabilityGroupsService } from "../inventory/availability-groups-service.js";
 import { randomUUID } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { API_ERRORS } from "../../shared/api.js";
@@ -19,6 +19,7 @@ import {
   ROLLOUT_MESSAGES,
   ROLLOUT_REASONS,
   type RolloutCreate,
+  type RolloutPromote,
   type RolloutView,
 } from "../../shared/rollouts.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
@@ -30,6 +31,12 @@ import type { InventoryService } from "../inventory/inventory-service.js";
 import type { TopologyService } from "../inventory/topology-service.js";
 import type { JobsService } from "./jobs-service.js";
 import { rollouts } from "./rollout-schema.js";
+/**
+ * When a host's containers were last really listed. A heartbeat whose listing failed still arrives, with the rows of
+ * the listing before it: its time says the host is alive, not that anything was looked at again.
+ */
+const containersListedAt = (host: { lastHeartbeatAt: number | null; containersStaleSince: number | null }) =>
+  host.containersStaleSince ?? host.lastHeartbeatAt;
 const active = (state: RolloutView) => ["updating", "observing", "ready"].includes(state.status);
 type RolloutRow = typeof rollouts.$inferSelect;
 type ReadResult = { plan: RolloutView } | { plan: null; problem: string };
@@ -77,7 +84,7 @@ export class RolloutService {
     private readonly maintenanceHeld: (hostId: string, name: string) => boolean,
     private readonly clock = Date.now,
     // What an application's replicas say about replacing this container; absent where no group is set up.
-    private readonly availability?: Pick<AvailabilityGroupsService, "problemFor">,
+    private readonly availability?: Pick<AvailabilityGroupsService, "problemFor" | "membershipOf">,
   ) {
     // Asked again as its runner collects the job and before it acts: a replica may have stopped since it was queued.
     jobsService.rolloutDispatchAllowed = (jobId) =>
@@ -86,6 +93,7 @@ export class RolloutService {
           plan.status === "updating" &&
           plan.targets[plan.current]?.jobId === jobId &&
           this.actorAllowed(plan) &&
+          !this.groupsChanged(plan) &&
           this.availabilityProblem(plan) === null,
       );
     jobsService.onFinished((job, succeeded) => {
@@ -120,10 +128,22 @@ export class RolloutService {
    */
   containersStillToReplace(asker?: string): { hostId: string; containerName: string }[] {
     return this.plans()
-      .filter((plan) => active(plan) && plan.id !== asker)
-      .flatMap((plan) =>
-        plan.targets.slice(plan.current).map(({ hostId, containerName }) => ({ hostId, containerName })),
-      );
+      .filter((plan) => plan.id !== asker)
+      .flatMap((plan) => (active(plan) ? plan.targets.slice(plan.current) : this.admittedTargets(plan)))
+      .map(({ hostId, containerName }) => ({ hostId, containerName }));
+  }
+
+  // What a plan that is held, or ended, may still take down: the targets whose job a runner has, or may yet collect,
+  // and has not answered. Holding a plan stops its next step, not the one already handed out, so that container
+  // stays counted as going down until its job is seen to have ended. Targets never started are let go of.
+  private admittedTargets(plan: RolloutView) {
+    return plan.targets.filter((target) => this.jobOutstanding(target.jobId));
+  }
+
+  private jobOutstanding(jobId: string | null | undefined): boolean {
+    if (!jobId) return false;
+    const job = this.database.select({ status: jobs.status }).from(jobs).where(eq(jobs.id, jobId)).get();
+    return job?.status === JOB_STATUS.pending || job?.status === JOB_STATUS.delivered;
   }
 
   private plans(): RolloutView[] {
@@ -163,22 +183,13 @@ export class RolloutService {
   create(actor: Actor, session: string, body: RolloutCreate): RolloutView {
     this.requireAdmin(actor);
     const input = rolloutCreateSchema.parse(body);
-    if (
-      this.plans().some(
-        (plan) =>
-          active(plan) ||
-          (plan.status === "held" &&
-            plan.targets.some((target) => {
-              if (!target.jobId) return false;
-              const job = this.database.select().from(jobs).where(eq(jobs.id, target.jobId)).get();
-              return job?.status === JOB_STATUS.pending || job?.status === JOB_STATUS.delivered;
-            })),
-      )
-    )
+    if (this.plans().some((plan) => active(plan) || (plan.status === "held" && this.admittedTargets(plan).length > 0)))
       throw new DomainError(API_ERRORS.rolloutBusy);
     if (new Set(input.targets.map((target) => target.hostId)).size > ROLLOUT_LIMITS.hosts)
       throw new DomainError(API_ERRORS.invalidRequest);
     const now = this.clock();
+    // The availability groups of every target as their reviews saw them.
+    const reviewedGroups: Record<string, string> = {};
     const targets = input.targets.map((target) => {
       const host = this.database.select().from(hosts).where(eq(hosts.id, target.hostId)).get();
       const graph = this.topology.view(target.hostId);
@@ -206,6 +217,11 @@ export class RolloutService {
         JOB_ACTION.update,
         target.previewId,
       );
+      for (const [groupId, revision] of Object.entries(review.groups)) {
+        // Two reviews that saw one group differently: the earlier saw a membership that has changed since.
+        if ((reviewedGroups[groupId] ?? revision) !== revision) throw new DomainError(API_ERRORS.availabilityChanged);
+        reviewedGroups[groupId] = revision;
+      }
       const proof = review.answer.rolloutSafety;
       const members = review.answer.members.map((member) => member.name);
       if (members.length !== 1 || members[0] !== target.containerName) throw new DomainError(API_ERRORS.rolloutGate);
@@ -245,6 +261,9 @@ export class RolloutService {
     // One cohort cannot contain overlapping coordinator members on the same host.
     const memberships = targets.flatMap((target) => target.members.map((name) => `${target.hostId}/${name}`));
     if (new Set(memberships).size !== memberships.length) throw new DomainError(API_ERRORS.rolloutGate);
+    // Approved as reviewed: a group changed since, set up or taken away, would quietly change what it keeps up.
+    const groups = this.groupsOf(targets);
+    if (membershipChanged(reviewedGroups, groups)) throw new DomainError(API_ERRORS.availabilityChanged);
     const retained = this.plans();
     for (const old of retained.slice(ROLLOUT_LIMITS.retained - 1))
       this.database.delete(rollouts).where(eq(rollouts.id, old.id)).run();
@@ -264,6 +283,7 @@ export class RolloutService {
       externalDataIsolated: true,
       reason: null,
       rollbackReadiness: "startup_only_then_manual",
+      groups,
     };
     this.save(plan);
     try {
@@ -287,10 +307,21 @@ export class RolloutService {
     const { hostId, containerName } = plan.targets[plan.current]!;
     return this.availability?.problemFor({ containers: [{ hostId, containerName }] }, plan.id) ?? null;
   }
+  // The availability groups these targets are in, as they are now.
+  private groupsOf(targets: readonly { hostId: string; containerName: string }[]) {
+    const containers = targets.map(({ hostId, containerName }) => ({ hostId, containerName }));
+    return this.availability?.membershipOf({ containers }) ?? {};
+  }
+  // Whether the groups a rollout's targets are in are not those its reviews saw, or it kept no record of them.
+  private groupsChanged(plan: RolloutView) {
+    return membershipChanged(plan.groups, this.groupsOf(plan.targets));
+  }
   private dispatch(plan: RolloutView, actor: Actor) {
     this.requireAdmin(actor);
     const target = plan.targets[plan.current]!;
     if (this.maintenanceHeld(target.hostId, target.containerName)) throw new DomainError(API_ERRORS.maintenanceActive);
+    // Each cohort as the rollout was approved: a group changed since makes it one nobody reviewed.
+    if (this.groupsChanged(plan)) throw new DomainError(API_ERRORS.availabilityChanged);
     if (this.availabilityProblem(plan) !== null) throw new DomainError(API_ERRORS.availabilityGate);
     const job = this.jobsService.request(
       { kind: "user", actor },
@@ -328,11 +359,14 @@ export class RolloutService {
     this.audit.recordUserAction(actor, AUDIT_ACTIONS.rolloutHeld, { kind: "rollout", id });
     return plan;
   }
-  promote(actor: Actor, id: string, serviceVerified: boolean) {
+  promote(actor: Actor, id: string, { serviceVerified, cohort }: RolloutPromote) {
     this.requireAdmin(actor);
     this.tick();
     const plan = this.requirePlan(id);
-    if (plan.status !== "ready" || (plan.serviceVerificationRequired && !serviceVerified))
+    // The yes is to the cohort it was shown for. Another tab may have promoted that one since, and the next become
+    // ready: this yes was never to that one.
+    const reviewedThisCohort = cohort === plan.current;
+    if (plan.status !== "ready" || !reviewedThisCohort || (plan.serviceVerificationRequired && !serviceVerified))
       throw new DomainError(API_ERRORS.rolloutGate);
     this.audit.recordUserAction(
       actor,
@@ -367,12 +401,13 @@ export class RolloutService {
       let priorProblem = false;
       for (const prior of plan.targets.slice(0, plan.current)) {
         const previousHost = this.database.select().from(hosts).where(eq(hosts.id, prior.hostId)).get();
+        const previousListedAt = previousHost === undefined ? null : containersListedAt(previousHost);
         if (
           !previousHost ||
           previousHost.status !== HOST_STATUS_ACTIVE ||
-          !previousHost.lastHeartbeatAt ||
-          now < previousHost.lastHeartbeatAt ||
-          now - previousHost.lastHeartbeatAt > HOST_SILENT_AFTER_MILLISECONDS
+          !previousListedAt ||
+          now < previousListedAt ||
+          now - previousListedAt > HOST_SILENT_AFTER_MILLISECONDS
         ) {
           plan.status = "inconclusive";
           plan.reason = ROLLOUT_REASONS.earlierCohortStale;
@@ -420,19 +455,20 @@ export class RolloutService {
         continue;
       }
       const host = this.database.select().from(hosts).where(eq(hosts.id, target.hostId)).get();
+      const listedAt = host === undefined ? null : containersListedAt(host);
       if (
         !host ||
         host.status !== HOST_STATUS_ACTIVE ||
-        !host.lastHeartbeatAt ||
-        now < host.lastHeartbeatAt ||
-        now - host.lastHeartbeatAt > HOST_SILENT_AFTER_MILLISECONDS
+        !listedAt ||
+        now < listedAt ||
+        now - listedAt > HOST_SILENT_AFTER_MILLISECONDS
       ) {
         plan.status = "inconclusive";
         plan.reason = ROLLOUT_REASONS.observationUnavailable;
         this.save(plan);
         continue;
       }
-      if (host.lastHeartbeatAt <= (job.completedAt ?? job.createdAt)) {
+      if (listedAt <= (job.completedAt ?? job.createdAt)) {
         if (now - (job.completedAt ?? job.createdAt) > HOST_SILENT_AFTER_MILLISECONDS) {
           plan.status = "inconclusive";
           plan.reason = ROLLOUT_REASONS.noFreshReport;
@@ -470,8 +506,8 @@ export class RolloutService {
         target.replacementId = container.containerId;
         target.baselineRestarts = container.restartCount;
       }
-      if (host.lastHeartbeatAt !== (plan.lastSampleAt ?? -1)) {
-        plan.lastSampleAt = host.lastHeartbeatAt;
+      if (listedAt !== (plan.lastSampleAt ?? -1)) {
+        plan.lastSampleAt = listedAt;
         plan.samples++;
       }
       if (now < plan.observeStartedAt) {

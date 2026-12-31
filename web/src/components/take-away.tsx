@@ -1,24 +1,16 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { API_ROUTES, apiPath, type JobView } from "../../../src/shared/api.js";
 import { api } from "../api-client.js";
-import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
+import { TEXT } from "../constants.js";
 import { ErrorNotice, Loading } from "./common.js";
-import { isWaiting, jobsQuery } from "./container-actions.js";
+import { isWaiting, useFollowedJob } from "./container-actions.js";
 
 const text = TEXT.addContainer;
 
-/** A job on a container that may not be there yet, followed until it ends. */
-export function useInstallJob(hostId: string, job: JobView | null) {
-  const query = useQuery({
-    ...jobsQuery(hostId, job?.containerName ?? ""),
-    enabled: job !== null,
-    refetchInterval: (latest) => {
-      const current = latest.state.data?.find((each) => each.id === job?.id);
-      return current === undefined || isWaiting(current) ? JOB_REFRESH_MILLISECONDS : false;
-    },
-  });
-  return query.data?.find((each) => each.id === job?.id) ?? job;
+/** A job on a container that may not be there yet, followed by its id until it ends, however many come after it. */
+export function useInstallJob(job: JobView | null) {
+  return useFollowedJob(job).job;
 }
 
 /** Takes back what Autoheal installed, asking about its data first: straight after installing, or any time later. */
@@ -41,7 +33,7 @@ export function TakeAway({
     mutationFn: (removeData: boolean) =>
       api<JobView>("POST", apiPath(API_ROUTES.hostInstallUndo, { hostId }), { name, removeData }),
   });
-  const job = useInstallJob(hostId, undo.data ?? null);
+  const job = useInstallJob(undo.data ?? null);
   useEffect(() => {
     if (job !== null && !isWaiting(job)) void queryClient.invalidateQueries();
   }, [job?.status]);

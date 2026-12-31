@@ -282,7 +282,9 @@ export async function readYamlFiles(
       try {
         files.push({ path, text: await read(root, path, budget) });
       } catch (error) {
+        // A read the look's own stop cut short is told by the look being partial, not of the file.
         if (error instanceof ConfigFileRefused) skipped.push({ path, why: error.why });
+        else if (!budget.stopped) skipped.push({ path, why: HOME_SKIPPED_WHY.unreadable });
       }
     }
   };

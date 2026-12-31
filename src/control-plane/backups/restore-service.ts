@@ -13,6 +13,7 @@ import {
   ACTOR_SYSTEM,
   AUDIT_ACTIONS,
   BACKUP_ORIGIN,
+  FILE_ABSENT,
   HOST_STATUS_ACTIVE,
   HOST_STATUS_REVOKED,
   IN_MEMORY_DATABASE,
@@ -198,6 +199,8 @@ export class RestoreService {
     return new RestoreJournal(dirname(this.backups.temporaryDirectory));
   }
   private readonly pending = new Map<string, PendingRestore>();
+  // Each person's latest restore review asked for: one asked before it, ready after it, is not kept.
+  private readonly turns = new Map<string, number>();
 
   constructor(
     private readonly databaseHandle: DatabaseHandle,
@@ -377,11 +380,19 @@ export class RestoreService {
 
   private async prepare(actor: Actor, encrypted: string | Uint8Array, source: Source, fileName: string | null) {
     await mkdir(this.backups.temporaryDirectory, { recursive: true });
-    // One restore in preparation per person: a new one replaces the previous, so nothing piles up.
-    await this.forgetExpired((pending) => pending.preparedBy === actor.userId);
+    await this.forgetExpired();
+    const turn = (this.turns.get(actor.userId) ?? 0) + 1;
+    this.turns.set(actor.userId, turn);
     const restoreId = randomUUID();
     const snapshotPath = join(this.backups.temporaryDirectory, `${restoreId}${RESTORE_SUFFIX}`);
     const schemaVersion = await validatedSnapshot(encrypted, this.passphrase, this.secretBox, snapshotPath);
+    if (this.turns.get(actor.userId) !== turn) {
+      await rm(snapshotPath, { force: true });
+      throw new DomainError(API_ERRORS.restoreSuperseded);
+    }
+    // One restore in preparation per person: this one, ready, replaces the one before; one that could not be read
+    // leaves it as it was.
+    await this.forgetExpired((pending) => pending.preparedBy === actor.userId);
     const preview: RestorePreviewView = {
       restoreId,
       source,
@@ -517,19 +528,69 @@ export function forgetSetAsideDatabases(databasePath: string, cutoff: number): n
   return forgotten.size;
 }
 
-/** Where a database set aside now goes: under this moment, or the next one that no other took. */
+const DATABASE_FILES = ["", ...SQLITE_SIDE_FILES] as const;
+
+/** Where a database set aside now goes: under this moment, or the next one that no other took, side files and all. */
 function setAsideName(databasePath: string, now: number): string {
   const prefix = setAsidePrefix(databasePath);
+  const taken = (at: number) => DATABASE_FILES.some((suffix) => existsSync(`${prefix}${at}${suffix}`));
   let at = now;
-  while (existsSync(`${prefix}${at}`)) at += 1;
+  while (taken(at)) at += 1;
   return `${prefix}${at}`;
 }
 
-// With its write-ahead log, or SQLite would replay that into the file that takes its place.
-const moveDatabase = (from: string, to: string) =>
-  Promise.all(
-    ["", ...SQLITE_SIDE_FILES].map((suffix) => rename(`${from}${suffix}`, `${to}${suffix}`).catch(() => undefined)),
-  );
+/** Moves one file and says whether there was one: only a file that is not there may be passed over. */
+async function movedIfThere(from: string, to: string): Promise<boolean> {
+  try {
+    await rename(from, to);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === FILE_ABSENT) return false;
+    throw error;
+  }
+}
+
+/**
+ * Moves a database and says whether there was one. With its write-ahead log, or SQLite would replay that into the file
+ * that takes its place. All of it or none: where one file will not move, those already moved go back and it fails.
+ */
+async function moveDatabase(from: string, to: string): Promise<boolean> {
+  const moved: string[] = [];
+  try {
+    for (const suffix of DATABASE_FILES) {
+      if (await movedIfThere(`${from}${suffix}`, `${to}${suffix}`)) moved.push(suffix);
+    }
+  } catch (error) {
+    await putBack(moved, to, from, error);
+    throw new Error(RESTORE_MESSAGES.notMoved(from, to, describeError(error)), { cause: error });
+  }
+  return moved.includes("");
+}
+
+/** Undoes the moves made before one failed. Failing itself, it says where the files wait, over the first failure. */
+async function putBack(moved: readonly string[], from: string, to: string, because: unknown) {
+  try {
+    for (const suffix of moved) await rename(`${from}${suffix}`, `${to}${suffix}`);
+  } catch (error) {
+    throw new Error(RESTORE_MESSAGES.notPutBack(from, to, describeError(error)), { cause: because });
+  }
+}
+
+/**
+ * Puts the snapshot in the database's place, the one there set aside whole first, and says where that is kept: null
+ * when there was none, as on a new machine. A move that fails puts the database back as it was, and fails the restore.
+ */
+async function replaceDatabase(databasePath: string, snapshotPath: string, now: number): Promise<string | null> {
+  const setAside = setAsideName(databasePath, now);
+  const hadDatabase = await moveDatabase(databasePath, setAside);
+  try {
+    await rename(snapshotPath, databasePath);
+  } catch (error) {
+    await moveDatabase(setAside, databasePath);
+    throw new Error(RESTORE_MESSAGES.notReplaced(describeError(error)), { cause: error });
+  }
+  return hadDatabase ? setAside : null;
+}
 
 const removeDatabase = (path: string) =>
   Promise.all(["", ...SQLITE_SIDE_FILES].map((suffix) => rm(`${path}${suffix}`, { force: true })));
@@ -537,15 +598,16 @@ const removeDatabase = (path: string) =>
 /**
  * After a command-line restore: the record an online one left when it was cut short. Whatever it says is about a
  * database that is no longer in place, and it would refuse the very start this restore was run for. The copy that one
- * made of the database from before it may still be wanted, so it is set aside like the database just replaced.
+ * made of the database from before it may still be wanted, so it is set aside like the database just replaced. The record
+ * goes last: until that copy is kept, it is what says that there is one.
  */
 async function clearInterruptedRestore(dataDirectory: string, databasePath: string, now: number) {
   const journal = new RestoreJournal(dataDirectory);
   if (!journal.exists()) return;
-  journal.discard();
   const copyKeptAt = setAsideName(databasePath, now);
-  await moveDatabase(`${databasePath}${ROLLBACK_SUFFIX}`, copyKeptAt);
-  log(RESTORE_MESSAGES.interruptedCleared(existsSync(copyKeptAt) ? copyKeptAt : null));
+  const hadCopy = await moveDatabase(`${databasePath}${ROLLBACK_SUFFIX}`, copyKeptAt);
+  journal.discard();
+  log(RESTORE_MESSAGES.interruptedCleared(hadCopy ? copyKeptAt : null));
 }
 
 /**
@@ -603,7 +665,7 @@ export async function restoreOffline(
   settings: { databasePath: string; temporaryDirectory: string; passphrase: string },
   backupPath: string,
   now: number,
-): Promise<{ schemaVersion: number; cancelledIncidents: number; previousKeptAt: string }> {
+): Promise<{ schemaVersion: number; cancelledIncidents: number; previousKeptAt: string | null }> {
   await mkdir(settings.temporaryDirectory, { recursive: true });
   const secretBox = SecretBox.fromPassphrase(settings.passphrase);
   const snapshotPath = join(settings.temporaryDirectory, `${randomUUID()}${RESTORE_SUFFIX}`);
@@ -622,11 +684,17 @@ export async function restoreOffline(
     await removeDatabase(snapshotPath);
     throw error;
   }
-  const previousKeptAt = setAsideName(settings.databasePath, now);
-  await moveDatabase(settings.databasePath, previousKeptAt);
-  await rename(snapshotPath, settings.databasePath);
+  const previousKeptAt = await replaceDatabase(settings.databasePath, snapshotPath, now).catch(
+    async (error: unknown) => {
+      await removeDatabase(snapshotPath);
+      throw error;
+    },
+  );
   // Only with the settled database in place: until then, that record speaks of the one that was there.
-  await clearInterruptedRestore(dataDirectory, settings.databasePath, now);
+  await clearInterruptedRestore(dataDirectory, settings.databasePath, now).catch((error: unknown) => {
+    const record = join(dataDirectory, RESTORE_JOURNAL_FILE);
+    throw new Error(RESTORE_MESSAGES.copyNotSetAside(previousKeptAt, record, describeError(error)), { cause: error });
+  });
   if (current === null) log(RESTORE_MESSAGES.credentialsNotKept);
   return { schemaVersion, cancelledIncidents, previousKeptAt };
 }

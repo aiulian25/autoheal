@@ -51,7 +51,7 @@ import {
 } from "../../src/shared/constants.js";
 import { MAINTENANCE_CLOCK_TOLERANCE_MILLISECONDS } from "../../src/shared/maintenance.js";
 export { SECONDS_PER_MINUTE, SETTINGS_SECTIONS } from "./text/basics.js";
-export { ERROR_TEXT } from "./text/errors.js";
+export { ERROR_TEXT, UNREADABLE_ANSWER_TEXT } from "./text/errors.js";
 
 // Where a project's release notes are, by the host its image's source names; a source anywhere else gets no release
 // link. GitHub and Codeberg name a project by its owner and repository; GitLab nests groups, so a project there is all
@@ -569,6 +569,7 @@ const TONED_VALUES: Record<Exclude<Tone, "neutral">, readonly string[]> = {
     ZIGBEE_PROBLEMS.unavailable,
     ...Object.values(WATCHED_PROBLEMS),
     SAFETY_PROBLEMS.alarm,
+    SAFETY_PROBLEMS.alarmUnread,
     SAFETY_PROBLEMS.unavailable,
     SAFETY_PROBLEMS.offline,
     SAFETY_PROBLEMS.fault,

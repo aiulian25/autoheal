@@ -14,6 +14,7 @@ import {
   INCIDENT_CLEAR_MILLISECONDS,
   INCIDENT_OUTCOME_LOST,
   INCIDENT_OUTCOME_LOST_MILLISECONDS,
+  INCIDENT_SCAN_PAGE,
   INCIDENT_STATUS,
 } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type ContainerSnapshot, type IncidentSubmission } from "../../shared/protocol.js";
@@ -241,6 +242,64 @@ describe("escalations that nothing is left to decide about", () => {
         executed: true,
       });
       expect((await detail(incident.id)).status).toBe("resolved");
+    });
+  });
+
+  describe("with more of them than a pass takes", () => {
+    // A page of containers still down, each with a question of its own, one at a time.
+    const stillDown = Array.from({ length: INCIDENT_SCAN_PAGE }, (_, index) =>
+      containerSnapshot({ name: `down-${index}`, state: "exited" }),
+    );
+    const askAbout = (names: readonly string[], status: (typeof INCIDENT_STATUS)[keyof typeof INCIDENT_STATUS]) => {
+      const host = controlPlane.services.databaseHandle.database.select().from(hosts).get()!;
+      return names.map((name) => {
+        later(1);
+        return controlPlane.services.incidentsService.create(host, submission(controlPlane.clock.now, name), status);
+      });
+    };
+    const fine = "paperless is running again: nothing is left to decide.";
+
+    it("settles an older one whose container is fine, however many newer ones stay down", async () => {
+      const [older] = askAbout(["paperless"], INCIDENT_STATUS.awaitingApproval);
+      askAbout(
+        stillDown.map(({ name }) => name),
+        INCIDENT_STATUS.awaitingApproval,
+      );
+
+      await reportFor(INCIDENT_CLEAR_MILLISECONDS + MINUTE, [paperless, ...stillDown]);
+
+      expect(await detail(older!.id)).toMatchObject({ status: "resolved", outcome: fine });
+      expect(cleared).toEqual([["Alder", "paperless", fine]]);
+    });
+
+    it("settles a newer one past the first page, keeping its wait across the passes it is not in", async () => {
+      askAbout(
+        stillDown.map(({ name }) => name),
+        INCIDENT_STATUS.awaitingApproval,
+      );
+      const [newer] = askAbout(["paperless"], INCIDENT_STATUS.awaitingApproval);
+
+      const late = containerSnapshot({ name: "down-late", state: "exited" });
+      await reportFor(MINUTE, [paperless, late, ...stillDown]);
+      // Another comes to wait meanwhile.
+      askAbout([late.name], INCIDENT_STATUS.awaitingApproval);
+      await reportFor(INCIDENT_CLEAR_MILLISECONDS + MINUTE, [paperless, late, ...stillDown]);
+
+      expect(await detail(newer!.id)).toMatchObject({ status: "resolved", outcome: fine });
+      expect(cleared).toHaveLength(1);
+    });
+
+    it("asks a person about an older one whose outcome never came, however many newer ones still wait for theirs", async () => {
+      const [older] = askAbout(["paperless"], INCIDENT_STATUS.decided);
+      later(INCIDENT_OUTCOME_LOST_MILLISECONDS);
+      askAbout(
+        stillDown.map(({ name }) => name),
+        INCIDENT_STATUS.decided,
+      );
+
+      await reportFor(HALF_MINUTE, [paperless, ...stillDown]);
+
+      expect(await detail(older!.id)).toMatchObject({ status: "awaiting_approval", outcome: INCIDENT_OUTCOME_LOST });
     });
   });
 

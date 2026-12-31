@@ -6,9 +6,10 @@ import {
   OUTCOMES,
   OUTCOME_TEXT_LIMIT,
   RUNNER_JOB_CONCURRENCY,
+  VERDICT_ESCALATED,
   VERDICT_SKIPPED,
 } from "../shared/constants.js";
-import { validateAnswer } from "../shared/decision.js";
+import { validateAnswer, type Decision } from "../shared/decision.js";
 import { describeError } from "../shared/errors.js";
 import { log } from "../shared/log.js";
 import {
@@ -26,7 +27,7 @@ import { refusedForGood, type ControlPlaneClient } from "./control-plane-client.
 import type { DockerClient } from "./docker-client.js";
 import type { Executor } from "./executor.js";
 import type { HostPackageJobs } from "./host-package-jobs.js";
-import { isBroken, restartPolicyOf, summariseState } from "./incident-report.js";
+import { isBroken, restartPolicyOf, summariseState, type ContainerDetails } from "./incident-report.js";
 
 // What a job without a container acts on, in the result journal: the host itself (its packages, its images).
 const HOST_TARGET = "host";
@@ -47,6 +48,9 @@ export interface ApprovedWorkDependencies {
  * Approval is not a bypass: the container is looked at again, and the menu, protected list,
  * restart budget and dry-run still apply here.
  */
+// An approved action once its container is looked at again: the decision to carry out, or what came of it undone.
+type LookedAgain = { container: ContainerDetails | null } & ({ decision: Decision } | { outcome: Outcome });
+
 // A job that stopped on an error ends as failed, saying why: never left for the control plane to give up on.
 const stoppedOn = (error: unknown): JobResult => ({
   succeeded: false,
@@ -144,22 +148,11 @@ export class ApprovedWork {
 
   private async run(item: WorkItem) {
     if (!(await this.results.reserve("work", item.id, item.target))) return;
-    const { docker, executor, notify, settings } = this.dependencies;
-    const container = await docker.inspect(item.containerName);
+    const { executor, notify } = this.dependencies;
     const approvedBy = OUTCOMES.approvedBy(item.approvedBy);
-    const stillBroken = container !== null && isBroken(container.State, restartPolicyOf(container));
-    const result: Outcome = stillBroken
-      ? await executor.carryOut(
-          validateAnswer(
-            { action: item.action, target: item.target, diagnosis: approvedBy },
-            item.containerName,
-            await docker.containerNames(),
-            settings.protectedContainers,
-          ),
-          item.containerName,
-          true,
-        )
-      : { outcome: OUTCOMES.recovered(item.containerName), verdict: VERDICT_SKIPPED, executed: false };
+    const looked = await this.lookAgain(item, approvedBy);
+    const result: Outcome =
+      "decision" in looked ? await executor.carryOut(looked.decision, item.containerName, true) : looked.outcome;
     await this.results.complete({ kind: "work", id: item.id, result });
     await notify({
       notificationId: item.id,
@@ -167,9 +160,34 @@ export class ApprovedWork {
       verdict: result.verdict,
       outcome: result.outcome,
       diagnosis: approvedBy,
-      stateSummary: container === null ? "" : summariseState(container),
+      stateSummary: looked.container === null ? "" : summariseState(looked.container),
       incidentId: item.incidentId,
     });
+  }
+
+  /**
+   * The container looked at again before an approved action is carried out: the action, while it is still broken. A
+   * read that fails ends the action with nothing done, saying why, and back with the person: left reserved with no
+   * result, it would wait for a restart of the runner to be settled.
+   */
+  private async lookAgain(item: WorkItem, approvedBy: string): Promise<LookedAgain> {
+    const { docker, settings } = this.dependencies;
+    try {
+      const container = await docker.inspect(item.containerName);
+      if (container === null || !isBroken(container.State, restartPolicyOf(container))) {
+        const outcome = OUTCOMES.recovered(item.containerName);
+        return { container, outcome: { outcome, verdict: VERDICT_SKIPPED, executed: false } };
+      }
+      const answer = { action: item.action, target: item.target, diagnosis: approvedBy };
+      const names = await docker.containerNames();
+      return {
+        container,
+        decision: validateAnswer(answer, item.containerName, names, settings.protectedContainers),
+      };
+    } catch (error) {
+      const outcome = OUTCOMES.notLookedAt(item.containerName, describeError(error)).slice(0, OUTCOME_TEXT_LIMIT);
+      return { container: null, outcome: { outcome, verdict: VERDICT_ESCALATED, executed: false } };
+    }
   }
 
   /**

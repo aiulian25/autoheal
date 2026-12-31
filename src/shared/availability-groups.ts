@@ -13,7 +13,10 @@ export interface GroupMember {
   containerName: string;
   /** What this replica shares its fate with: a rack, a site, a machine. Null makes it its own domain. */
   failureDomain: string | null;
-  /** The check that shows it is serving; null leaves its container's own state as the evidence. */
+  /**
+   * The check that shows it is serving, once its container is seen running; null leaves its container's own state as
+   * the evidence. A container that is stopped or not there never counts, whatever the check says.
+   */
   probeId: string | null;
 }
 

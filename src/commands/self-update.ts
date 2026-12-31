@@ -10,6 +10,7 @@ import { DockerClient } from "../runner/docker-client.js";
 import { describeError } from "../shared/errors.js";
 import {
   DEFAULT_DATA_DIRECTORY,
+  ENV_DATA_DIRECTORY,
   DEFAULT_DOCKER_SOCKET_PATH,
   EXIT_FAILURE,
   EXIT_SUCCESS,
@@ -34,7 +35,8 @@ const selfUpdateArguments = z.union([
 export async function runSelfUpdate(
   commandArguments: string[],
   output: Pick<Console, "log" | "error"> = console,
-  dataDirectory: string = DEFAULT_DATA_DIRECTORY,
+  // The control plane that started this helper says where its data is, and mounts it there; a runner's says nothing.
+  dataDirectory: string = process.env[ENV_DATA_DIRECTORY] || DEFAULT_DATA_DIRECTORY,
   docker: DockerClient = new DockerClient(DEFAULT_DOCKER_SOCKET_PATH),
 ): Promise<number> {
   const parsed = selfUpdateArguments.safeParse(commandArguments);

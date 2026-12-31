@@ -13,7 +13,7 @@ import { SSH_HOST_FIELDS, SSH_KEY, SSH_SESSION } from "../../../src/shared/const
 import { api } from "../api-client.js";
 import { CopyButton, ErrorNotice, PlainText, Step } from "../components/common.js";
 import { PATHS, SSH_HOST_ANCHOR, SSH_SETUP, TEXT } from "../constants.js";
-import { hostsQuery, sshKeysQuery } from "../queries.js";
+import { HOST_SETUP_MAKING, hostsQuery, sshKeysQuery } from "../queries.js";
 
 interface Where {
   label: string;
@@ -226,6 +226,7 @@ export function SshKeyPicker({
   const queryClient = useQueryClient();
   const keys = useQuery(sshKeysQuery);
   const make = useMutation({
+    mutationKey: HOST_SETUP_MAKING,
     mutationFn: () =>
       api<MadeSshKeyView>("POST", API_ROUTES.sshKeysMake, { name: label, passphrase: pick.madePassphrase || null }),
     onSuccess: async (made) => {

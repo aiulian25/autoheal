@@ -1,8 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
+import { api } from "../api-client.js";
+import { totalOf } from "../board.js";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import type { BoardCardView, BoardView } from "../../../src/shared/api.js";
-import { BOARD_CARD, TASK_LABEL, TASK_STATUS } from "../../../src/shared/constants.js";
+import {
+  API_ROUTES,
+  apiPath,
+  BOARD_COLUMN_QUERY,
+  type BoardCardView,
+  type BoardColumnPageView,
+  type BoardView,
+} from "../../../src/shared/api.js";
+import { BOARD_CARD, BOARD_COLUMN_LIMIT, TASK_LABEL, TASK_STATUS } from "../../../src/shared/constants.js";
+import type { BoardColumnKey } from "../../../src/shared/view-preferences.js";
 import { Badge, ErrorNotice, Loading, PageHeader, TimeAgo } from "../components/common.js";
 import { IncidentSummary } from "../components/incident-parts.js";
 import { PATHS, SEARCH_PARAMETERS, TEXT } from "../constants.js";
@@ -106,6 +116,68 @@ function Drawer({ selection, onClose }: { selection: string; onClose: () => void
 }
 
 /** Every open problem in the column of who has it now, from noticed to done; details open beside it. */
+// The pages of a column past its first: each a page further on, as the board gives them.
+const pagesOf = (column: BoardColumnKey, pages: number) =>
+  Promise.all(
+    Array.from({ length: pages }, (_, page) => {
+      const query = new URLSearchParams({ [BOARD_COLUMN_QUERY.offset]: String((page + 1) * BOARD_COLUMN_LIMIT) });
+      return api<BoardColumnPageView>("GET", `${apiPath(API_ROUTES.boardColumn, { column })}?${query}`);
+    }),
+  );
+
+/** One column: its first cards, the next page of them on asking, and how many it holds in all. */
+function Column({
+  column,
+  board,
+  open,
+  onToggle,
+}: {
+  column: (typeof COLUMNS)[number];
+  board: BoardView;
+  open: string | null;
+  onToggle: (selection: string) => void;
+}) {
+  const [pages, setPages] = useState(0);
+  // Read again with the board: its key goes under the board's.
+  const more = useQuery({
+    queryKey: ["board", "column", column.key, pages],
+    queryFn: () => pagesOf(column.key, pages),
+    enabled: pages > 0,
+    placeholderData: (previous) => previous,
+  });
+  const seen = new Set<string>();
+  const cards = [...board[column.key], ...(more.data ?? []).flatMap((page) => page.cards)].filter((card) => {
+    const key = selectionOf(card);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const total = totalOf(board, column.key);
+  return (
+    <section className={`column ${column.key}`} aria-label={column.text.title}>
+      <h2>
+        {column.text.title} <span className="muted">{total}</span>
+      </h2>
+      <p className="small muted">{column.text.hint}</p>
+      {total === 0 && <p className="small muted">{column.text.empty}</p>}
+      {cards.map((card) => (
+        <BoardCard
+          key={selectionOf(card)}
+          card={card}
+          selected={open === selectionOf(card)}
+          onSelect={() => onToggle(selectionOf(card))}
+        />
+      ))}
+      <ErrorNotice error={more.error} />
+      {cards.length < total && (
+        <button type="button" className="quiet" disabled={more.isFetching} onClick={() => setPages(pages + 1)}>
+          {TEXT.board.more(total - cards.length)}
+        </button>
+      )}
+    </section>
+  );
+}
+
 export function BoardPage() {
   const board = useQuery(boardQuery);
   const hosts = useQuery(enrolledHostsQuery);
@@ -146,21 +218,7 @@ export function BoardPage() {
         <div className={open === null ? "board-layout" : "board-layout with-drawer"}>
           <div className="board">
             {columns.map((column) => (
-              <section key={column.key} className={`column ${column.key}`} aria-label={column.text.title}>
-                <h2>
-                  {column.text.title} <span className="muted">{board.data[column.key].length}</span>
-                </h2>
-                <p className="small muted">{column.text.hint}</p>
-                {board.data[column.key].length === 0 && <p className="small muted">{column.text.empty}</p>}
-                {board.data[column.key].map((card) => (
-                  <BoardCard
-                    key={selectionOf(card)}
-                    card={card}
-                    selected={open === selectionOf(card)}
-                    onSelect={() => toggle(selectionOf(card))}
-                  />
-                ))}
-              </section>
+              <Column key={column.key} column={column} board={board.data} open={open} onToggle={toggle} />
             ))}
           </div>
           {open !== null && <Drawer selection={open} onClose={() => choose(null)} />}
@@ -169,7 +227,7 @@ export function BoardPage() {
       {arranged.hidden.length > 0 && board.data !== undefined && (
         <p className="small muted">
           {TEXT.boardArrangement.hidden(
-            arranged.hidden.map((key) => `${TEXT.board.columns[key].title} (${board.data[key].length})`).join(", "),
+            arranged.hidden.map((key) => `${TEXT.board.columns[key].title} (${totalOf(board.data, key)})`).join(", "),
           )}
         </p>
       )}

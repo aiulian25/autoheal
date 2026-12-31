@@ -179,6 +179,22 @@ describe("credentials for private registries", () => {
     expect((await admin.post(testPath(wide), {})).json()).toEqual({ error: "registry_repository_needed" });
   });
 
+  it("tries a whole registry's credential on the repository named for the try, keeping its scope whole", async () => {
+    const wide = await added({ registry: "localhost:1", username: "owner", password: PASSWORD });
+
+    const answer = (await admin.post(testPath(wide), { repository: "team/app" })).json<RegistryCredentialTestView>();
+
+    expect(answer.reached).toBe(false);
+    expect(answer.problem).not.toContain(PASSWORD);
+    const events = (await admin.get(API_ROUTES.audit)).json<AuditEventView[]>();
+    const tested = events.find(({ action }) => action === AUDIT_ACTIONS.registryCredentialTested)!;
+    expect(tested.details).toMatchObject({ scope: "localhost:1", repository: "team/app" });
+    const [kept] = (await admin.get(API_ROUTES.registryCredentials)).json<
+      { id: string; repository: string | null }[]
+    >();
+    expect(kept).toMatchObject({ id: wide, repository: null });
+  });
+
   it("says what an asked-for test found, with nothing secret in the answer", async () => {
     const id = await added({
       registry: "localhost:1",

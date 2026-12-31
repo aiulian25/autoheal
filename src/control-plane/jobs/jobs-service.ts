@@ -72,7 +72,7 @@ import type { InventoryService } from "../inventory/inventory-service.js";
 import { awaitsItsBoot, bootedMeanwhile, bootedSince, cutShortByRestart, type HostBoot } from "../power/power-phase.js";
 import type { LiveEvents } from "../live/live-events.js";
 import type { TaskAuthor, TasksService } from "../tasks/tasks-service.js";
-import { jobViews, packagesOf, type JobRow } from "./job-views.js";
+import { jobViews, packagesOf, requestedPackagesOf, type JobRow } from "./job-views.js";
 
 const OPEN_JOBS = [JOB_STATUS.pending, JOB_STATUS.delivered];
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
@@ -145,6 +145,9 @@ export const bootOf = (host: HostRow): HostBoot => {
  */
 export class JobsService {
   rolloutDispatchAllowed: (jobId: string) => boolean = () => false;
+  // Why a waiting job may not be handed to its host now, asked as the host collects it: null when it may. For what
+  // was queued on evidence that does not keep, as a reboot plan's step is. The job then fails, saying why.
+  deliveryProblem: (jobId: string) => string | null = () => null;
   private readonly finishedListeners: ((job: JobRow, succeeded: boolean) => void)[] = [];
   // Each update or recreate on its way: what its runner said of it last. Gone with the job's end, or a restart.
   private readonly progressOf = new Map<string, UpdateProgress>();
@@ -306,6 +309,11 @@ export class JobsService {
       .where(and(eq(jobs.hostId, host.id), eq(jobs.status, JOB_STATUS.pending)))
       .all();
     const available = pending.filter((job) => {
+      const problem = this.deliveryProblem(job.id);
+      if (problem !== null) {
+        this.failBeforeDelivery(job, now, problem);
+        return false;
+      }
       if (
         job.rolloutJson !== null &&
         (!host.rollouts || !this.rolloutDispatchAllowed(job.id) || this.maintenanceHeld(host.id, job.containerName))
@@ -374,7 +382,7 @@ export class JobsService {
       expiresAt: job.expiresAt,
     };
     if (isHostPackageAction(job.action)) {
-      return { ...delivered, action: job.action, packages: packagesOf(job.packagesJson) };
+      return { ...delivered, action: job.action, packages: requestedPackagesOf(job.packagesJson) };
     }
     if (job.action === JOB_ACTION.removeImages) {
       return { ...delivered, action: job.action, images: imagesOf(job.imagesJson) };
@@ -638,6 +646,13 @@ export class JobsService {
     return jobViews(this.databaseHandle, and(eq(jobs.hostId, hostId), forContainer), JOB_LIST_LIMIT).map((view) =>
       this.withProgress(view),
     );
+  }
+
+  /** These jobs of a host, whatever their age: what a bulk action asked for, followed past the latest the list shows. */
+  byIds(hostId: string, ids: readonly string[]): JobView[] {
+    this.expireStale();
+    const these = and(eq(jobs.hostId, hostId), inArray(jobs.id, [...ids]));
+    return jobViews(this.databaseHandle, these, ids.length).map((view) => this.withProgress(view));
   }
 
   view(jobId: string): JobView {

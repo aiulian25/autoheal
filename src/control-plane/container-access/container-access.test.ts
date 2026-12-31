@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -23,7 +24,10 @@ import {
 import {
   FILE_OPERATION,
   HTTP_HEADERS,
+  JOB_ACTION,
   JOB_EXPIRY_MILLISECONDS,
+  JOB_LIST_LIMIT,
+  JOB_STATUS,
   SESSION_ID_LENGTH,
   SESSION_IDLE_MILLISECONDS,
   TERMINAL_ENDINGS,
@@ -43,7 +47,7 @@ import {
   type WorkResponse,
 } from "../../shared/protocol.js";
 import { SecretBox } from "../database/secret-box.js";
-import { auditEvents, sessions, users } from "../database/schema.js";
+import { auditEvents, jobs, sessions, users } from "../database/schema.js";
 import type { ResolvedSession } from "../auth/sessions.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import { SettingsService } from "./settings-service.js";
@@ -498,12 +502,14 @@ describe("reaching inside containers", () => {
   });
 
   describe("a shell on the host itself", () => {
-    const reportHostTerminal = async (hostTerminal: boolean | undefined) => {
+    // `hostTerminalUser`: whom its runner says a shell logs in as; absent, as from a runner from before it says.
+    const reportHostTerminal = async (hostTerminal: boolean | undefined, hostTerminalUser?: string) => {
       const heartbeat = heartbeatWith({ dryRun: false });
+      const said = hostTerminal === undefined ? heartbeat : { ...heartbeat, hostTerminal };
       const response = await controlPlane.runnerApp.inject({
         method: "POST",
         url: RUNNER_ROUTES.heartbeat,
-        payload: hostTerminal === undefined ? heartbeat : { ...heartbeat, hostTerminal },
+        payload: hostTerminalUser === undefined ? said : { ...said, hostTerminalUser },
         headers: { authorization: `Bearer ${token}` },
       });
       expect(response.statusCode).toBe(200);
@@ -512,7 +518,7 @@ describe("reaching inside containers", () => {
       client.post(apiPath(API_ROUTES.hostTerminals, { hostId }), { columns: 100, rows: 40 });
 
     it("opens for an admin as root, goes to the runner with no container, and is on record as the host's", async () => {
-      await reportHostTerminal(true);
+      await reportHostTerminal(true, "root");
       expect((await admin.get(API_ROUTES.hosts)).json<HostView[]>()[0]!.hostTerminal).toBe(true);
       const opened = await openOnHost();
       expect(opened.statusCode, opened.body).toBe(200);
@@ -535,6 +541,16 @@ describe("reaching inside containers", () => {
       const audit = controlPlane.stdout.join("");
       expect(audit).toContain('"action":"host.terminal_opened"');
       expect(audit).toContain('"action":"host.terminal_closed"');
+    });
+
+    it("says whom it opens as where its runner says, and nobody where its runner does not", async () => {
+      await reportHostTerminal(true, "alex");
+      expect((await openOnHost()).json<TerminalView>().user).toBe("alex");
+
+      await reportHostTerminal(true);
+      const opened = await openOnHost();
+      expect(opened.statusCode, opened.body).toBe(200);
+      expect(opened.json<TerminalView>()).not.toHaveProperty("user");
     });
 
     it("is refused where the host's .env turns it off, and where its runner cannot open one", async () => {
@@ -619,6 +635,7 @@ describe("reaching inside containers", () => {
     const runner = (method: "GET" | "POST", url: string, payload?: object) =>
       controlPlane.runnerApp.inject({ method, url, payload, headers: { authorization: `Bearer ${token}` } });
     const settingsPath = () => apiPath(API_ROUTES.containerSettings, { hostId, containerName: "paperless" });
+    const put = (payload: ContainerSettings) => admin.request({ method: "PUT", url: settingsPath(), payload });
     const settings: ContainerSettings = {
       environment: [{ name: "PAPERLESS_SECRET_KEY", value: "do-not-log-me" }],
       labels: [{ name: "com.docker.compose.project", value: "paperless" }],
@@ -783,6 +800,55 @@ describe("reaching inside containers", () => {
       expect(audit).toContain('"action":"container.settings_changed"');
       expect(audit).toContain("PAPERLESS_SECRET_KEY");
       expect(audit).not.toContain("do-not-log-me");
+    });
+
+    it("are changed by one edit at a time however many jobs of the container came after the open one", async () => {
+      const first = (await put(settings)).json<JobView>();
+      // More finished jobs of the same container than a job list shows, each newer than the edit.
+      const { database } = controlPlane.services.databaseHandle;
+      for (let newer = 1; newer <= JOB_LIST_LIMIT; newer += 1) {
+        const at = controlPlane.clock.now + newer;
+        database
+          .insert(jobs)
+          .values({
+            id: randomUUID(),
+            hostId,
+            containerName: "paperless",
+            action: JOB_ACTION.restart,
+            status: JOB_STATUS.succeeded,
+            createdAt: at,
+            expiresAt: at,
+            completedAt: at,
+          })
+          .run();
+      }
+      const changed = { ...settings, restart: { policy: "always", retries: 0 } } satisfies ContainerSettings;
+
+      expect((await put(changed)).json()).toEqual({ error: "edit_busy" });
+      const [delivered] = (await runner("GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+      expect(delivered).toMatchObject({ id: first.id, action: "edit" });
+      const fetched = await runner("GET", apiPath(RUNNER_ROUTES.jobSettings, { jobId: first.id }));
+      expect(fetched.json<ContainerSettings>()).toEqual(settings);
+      expect((await put(changed)).json()).toEqual({ error: "edit_busy" });
+
+      const settled = await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: first.id }), {
+        succeeded: true,
+        outcome: "Settings applied.",
+        output: null,
+      });
+      expect(settled.statusCode).toBe(204);
+      const next = await put(changed);
+      expect(next.statusCode, next.body).toBe(200);
+      expect(next.json<JobView>()).toMatchObject({ action: "edit", status: "pending" });
+      expect(next.json<JobView>().id).not.toBe(first.id);
+    });
+
+    it("take a new edit once the open one has waited past its time", async () => {
+      const first = (await put(settings)).json<JobView>();
+      controlPlane.clock.now += JOB_EXPIRY_MILLISECONDS;
+      const next = await put({ ...settings, restart: { policy: "always", retries: 0 } });
+      expect(next.statusCode, next.body).toBe(200);
+      expect(next.json<JobView>().id).not.toBe(first.id);
     });
 
     describe("an edit's settings, sealed in its job", () => {

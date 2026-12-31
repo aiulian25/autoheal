@@ -1,14 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
 import type { ViewPreferences } from "../../../src/shared/view-preferences.js";
-import { NO_ARRANGEMENT, hiddenAway, keepArrangement } from "../card-preferences.js";
-import { CARD_PAGES } from "../constants.js";
-import { usePageArrangement } from "./arranged-cards.js";
+import { NO_ARRANGEMENT, hiddenAway, keepArrangement, pinnedFirst } from "../card-preferences.js";
+import { CARD_PAGES, TEXT } from "../constants.js";
+import { ArrangeLine, usePageArrangement, type PageArrangement } from "./arranged-cards.js";
 
 afterEach(() => {
+  cleanup();
   window.localStorage.clear();
   vi.unstubAllGlobals();
 });
@@ -67,4 +68,116 @@ it("keeps a page of its own in this browser, asking the account nothing", () => 
   act(() => page.result.current.change(NO_ARRANGEMENT));
   expect(window.localStorage.length).toBe(0);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+// The same account, with its answers held back or refused when a test says so.
+function slowAccount(hostCards: ViewPreferences["hostCards"] = {}) {
+  const served = account(hostCards);
+  const answer = served.fetch.getMockImplementation()!;
+  const held: (() => void)[] = [];
+  const state = { holding: false, refusing: false };
+  served.fetch.mockImplementation(async (url, init) => {
+    if (state.holding) await new Promise<void>((resolve) => held.push(resolve));
+    if (state.refusing && init?.method === "PUT")
+      return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+    return answer(url, init);
+  });
+  const saves = () => served.fetch.mock.calls.filter(([, init]) => init?.method === "PUT");
+  return { ...served, state, saves, letNext: () => held.shift()!() };
+}
+const hostPage = (wrapper: ReturnType<typeof account>["wrapper"], hostId = "h1") =>
+  renderHook((props) => usePageArrangement(CARD_PAGES.host, props.hostId), { initialProps: { hostId }, wrapper });
+
+it("takes no change to a host's cards until what the account keeps for it has been read", async () => {
+  const { wrapper, state, saves, letNext, kept } = slowAccount({ h1: { pinned: ["system"], hidden: ["history"] } });
+  state.holding = true;
+  const page = hostPage(wrapper);
+  expect(page.result.current.ready).toBe(false);
+
+  act(() => page.result.current.change(hiddenAway(NO_ARRANGEMENT, "updates")));
+  expect(page.result.current.arrangement).toEqual(NO_ARRANGEMENT);
+  expect(saves()).toHaveLength(0);
+
+  state.holding = false;
+  letNext();
+  await waitFor(() => expect(page.result.current.ready).toBe(true));
+  // What was kept is the start of the first change, and none of it is lost.
+  act(() => page.result.current.change(hiddenAway(page.result.current.arrangement, "updates")));
+  await waitFor(() => expect(kept().hostCards.h1).toEqual({ pinned: ["system"], hidden: ["history", "updates"] }));
+});
+
+it("says when a host's change was not saved, and saves what is shown when asked again", async () => {
+  const { wrapper, state, saves, kept } = slowAccount();
+  const page = hostPage(wrapper);
+  await waitFor(() => expect(page.result.current.ready).toBe(true));
+  expect(page.result.current.unsaved).toBeNull();
+
+  state.refusing = true;
+  act(() => page.result.current.change(hiddenAway(NO_ARRANGEMENT, "system")));
+  await waitFor(() => expect(page.result.current.unsaved).not.toBeNull());
+  expect(page.result.current.arrangement.hidden).toEqual(["system"]);
+  expect(kept().hostCards.h1).toBeUndefined();
+
+  state.refusing = false;
+  act(() => page.result.current.unsaved!.retry());
+  await waitFor(() => expect(page.result.current.unsaved).toBeNull());
+  expect(saves()).toHaveLength(2);
+  expect(kept().hostCards.h1).toEqual(page.result.current.arrangement);
+});
+
+it("sends two quick changes to a host one after the other, so the account ends on what is shown", async () => {
+  const { wrapper, state, saves, letNext, kept } = slowAccount();
+  const page = hostPage(wrapper);
+  await waitFor(() => expect(page.result.current.ready).toBe(true));
+
+  state.holding = true;
+  act(() => page.result.current.change(hiddenAway(NO_ARRANGEMENT, "system")));
+  act(() => page.result.current.change(pinnedFirst(page.result.current.arrangement, "history")));
+  await waitFor(() => expect(saves()).toHaveLength(1));
+  // The second waits for the first to be answered.
+  letNext();
+  await waitFor(() => expect(saves()).toHaveLength(2));
+  state.holding = false;
+  letNext();
+
+  await waitFor(() => expect(kept().hostCards.h1).toEqual({ pinned: ["history"], hidden: ["system"] }));
+  expect(page.result.current.arrangement).toEqual(kept().hostCards.h1);
+  expect(page.result.current.unsaved).toBeNull();
+});
+
+it("shows what the account kept, not what it refused, on coming back to a host", async () => {
+  const { wrapper, state } = slowAccount({ h1: { pinned: [], hidden: ["history"] } });
+  const page = hostPage(wrapper);
+  await waitFor(() => expect(page.result.current.arrangement.hidden).toEqual(["history"]));
+
+  state.refusing = true;
+  act(() => page.result.current.change(hiddenAway(page.result.current.arrangement, "system")));
+  await waitFor(() => expect(page.result.current.unsaved).not.toBeNull());
+
+  page.rerender({ hostId: "h2" });
+  expect(page.result.current.unsaved).toBeNull();
+  page.rerender({ hostId: "h1" });
+  expect(page.result.current.arrangement.hidden).toEqual(["history"]);
+  expect(page.result.current.unsaved).toBeNull();
+});
+
+it("says on the page's line that a change was not saved, offers to save it again, and holds arranging until it may", () => {
+  const retry = vi.fn();
+  const page: PageArrangement = {
+    arrangement: NO_ARRANGEMENT,
+    change: vi.fn(),
+    arranging: false,
+    setArranging: vi.fn(),
+    ready: false,
+    unsaved: { retry },
+  };
+  const line = render(<ArrangeLine cards={[]} page={page} />);
+  expect(screen.getByRole("alert").textContent).toContain(TEXT.arrange.notSaved);
+  fireEvent.click(screen.getByRole("button", { name: TEXT.arrange.saveAgain }));
+  expect(retry).toHaveBeenCalledOnce();
+  expect((screen.getByRole("button", { name: TEXT.arrange.start }) as HTMLButtonElement).disabled).toBe(true);
+
+  line.rerender(<ArrangeLine cards={[]} page={{ ...page, ready: true, unsaved: null }} />);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect((screen.getByRole("button", { name: TEXT.arrange.start }) as HTMLButtonElement).disabled).toBe(false);
 });

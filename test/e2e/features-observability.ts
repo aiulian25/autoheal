@@ -135,23 +135,29 @@ export async function verifyTopology({ page, docker, openHost }: FeatureUIContex
     const graph = page.getByRole("region", { name: "Dependencies and shared resources", exact: true });
     await expect(graph).toBeVisible();
     const list = graph.locator("details").filter({ has: page.locator("summary", { hasText: "Accessible link list" }) });
+    // Folded until asked for: the map above it says the same to the eye.
+    await list.getByText("Accessible link list", { exact: true }).click();
     for (const heading of [
       "Shares network namespace",
       "Same Compose project (association only)",
       "Shares writable data",
-      "Declared dependency (operator label)",
+      "Declared dependency (Compose depends_on or autoheal.depends-on)",
     ]) {
       const relationships = list
         .locator("section")
         .filter({ has: page.getByRole("heading", { name: heading, exact: true }) });
       await expect(relationships).toBeVisible({ timeout: REPORT_WAIT });
-      await expect(relationships).toContainText(provider);
+      // A kind of link other containers already have is listed before the runner's next report adds these.
+      await expect(relationships).toContainText(provider, { timeout: REPORT_WAIT });
       await expect(relationships).toContainText(
-        heading === "Declared dependency (operator label)" ? consumer : sidecar,
+        heading === "Declared dependency (Compose depends_on or autoheal.depends-on)" ? consumer : sidecar,
+        { timeout: REPORT_WAIT },
       );
     }
     await expect(
-      graph.getByRole("img", { name: "Dependency overview; the complete accessible link list follows" }),
+      graph.getByRole("img", {
+        name: "Dependency map: hover or focus a container to see what it is linked to; the complete link list follows",
+      }),
     ).toBeVisible();
     await expect(page.getByRole("link", { name: "Dependencies", exact: true })).toHaveAttribute("aria-current", "true");
     await page.getByRole("link", { name: "Overview", exact: true }).click();

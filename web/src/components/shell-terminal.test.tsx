@@ -5,7 +5,12 @@ import { TEXT } from "../constants.js";
 import { ContainerTerminal, HostTerminal } from "./shell-terminal.js";
 import type { HostView } from "../../../src/shared/api.js";
 
-const connection = vi.hoisted(() => ({ listener: null as TerminalListener | null, opened: [] as string[] }));
+// `user`: whom the dashboard says a host's shell runs as; undefined where it does not know.
+const connection = vi.hoisted(() => ({
+  listener: null as TerminalListener | null,
+  opened: [] as string[],
+  user: "alex" as string | undefined,
+}));
 vi.mock("../terminal-connection.js", () => ({
   TerminalConnection: class {
     constructor(listener: TerminalListener) {
@@ -13,7 +18,7 @@ vi.mock("../terminal-connection.js", () => ({
     }
     async open(path: string) {
       connection.opened.push(path);
-      return { id: "t1", user: "alex" };
+      return connection.user === undefined ? { id: "t1" } : { id: "t1", user: connection.user };
     }
     close() {}
     type() {}
@@ -43,6 +48,7 @@ vi.mock("@xterm/addon-fit", () => ({
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  connection.user = "alex";
 });
 it("keeps the lost-output warning visible while the shell reconnects and continues", async () => {
   Object.defineProperty(document, "fonts", { configurable: true, value: { load: async () => [] } });
@@ -82,4 +88,30 @@ it("opens a host's shell at its own path, says whom it runs as over SSH, and fil
   expect(panel.className).toContain("terminal-full");
   fireEvent.click(screen.getByRole("button", { name: TEXT.hostTerminal.leaveFullWindow }));
   expect(panel.className).not.toContain("terminal-full");
+});
+
+it("says whom a shell on a runner's host runs as, and no login where the dashboard does not know it", async () => {
+  Object.defineProperty(document, "fonts", { configurable: true, value: { load: async () => [] } });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const alder = { id: "h1", label: "Alder", kind: "runner" } as HostView;
+  render(<HostTerminal host={alder} onClose={() => {}} />);
+  expect(await screen.findByText(TEXT.hostTerminal.who.helper("alex"))).toBeTruthy();
+  expect(screen.getByText(TEXT.hostTerminal.note.helper("Alder", "alex"))).toBeTruthy();
+  expect(screen.queryByText(/root/)).toBeNull();
+  cleanup();
+
+  connection.user = undefined;
+  const asked = connection.opened.length;
+  render(<HostTerminal host={alder} onClose={() => {}} />);
+  await waitFor(() => expect(connection.opened).toHaveLength(asked + 1));
+  await act(async () => {});
+  expect(screen.getByText(TEXT.hostTerminal.note.helper("Alder", null))).toBeTruthy();
+  expect(screen.queryByText(/on the host$/)).toBeNull();
+  expect(screen.queryByText(/root/)).toBeNull();
 });

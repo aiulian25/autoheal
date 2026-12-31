@@ -271,7 +271,12 @@ function TaskContainer({ task }: { task: TaskDetailView }) {
   );
 }
 
+/** One task's panel at a time: what is typed in it, and a send on its way, belong to the task it was opened for. */
 export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => void }) {
+  return <TaskPanelFor key={taskId} taskId={taskId} onClose={onClose} />;
+}
+
+function TaskPanelFor({ taskId, onClose }: { taskId: string; onClose: () => void }) {
   const queryClient = useQueryClient();
   const anchor = useRef<HTMLElement>(null);
   const detail = useQuery({

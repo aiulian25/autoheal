@@ -68,6 +68,8 @@ export const HOME_SKIPPED_WHY = {
   notPlain: "not_plain",
   tooBig: "too_big",
   overBudget: "over_budget",
+  // Its read failed, as a share that dropped it would.
+  unreadable: "unreadable",
 } as const;
 export type HomeSkippedWhy = (typeof HOME_SKIPPED_WHY)[keyof typeof HOME_SKIPPED_WHY];
 
@@ -81,6 +83,19 @@ export interface HomeSkippedFile {
 export const HOME_SCAN_INCOMPLETE = { time: "time", entries: "entries", bytes: "bytes" } as const;
 export type HomeScanIncomplete = (typeof HOME_SCAN_INCOMPLETE)[keyof typeof HOME_SCAN_INCOMPLETE];
 
+/**
+ * How far the look for entities the files name, and this home does not have, went: over every file and the whole of
+ * what Home Assistant has; over only the files it read, a look cut short or files left unread; or not at all, with no
+ * files read or nothing from Home Assistant to hold them against.
+ */
+export const HOME_REFERENCE_CHECK = {
+  complete: "complete",
+  partial: "partial",
+  noFiles: "no_files",
+  noInventory: "no_inventory",
+} as const;
+export type HomeReferenceCheck = (typeof HOME_REFERENCE_CHECK)[keyof typeof HOME_REFERENCE_CHECK];
+
 export interface HomeReviewView {
   // Whether the folder holds a Home Assistant configuration.
   mounted: boolean;
@@ -89,6 +104,7 @@ export interface HomeReviewView {
   // Null when Home Assistant would not give its log.
   log: HomeLogEntry[] | null;
   deadReferences: HomeDeadReference[];
+  referenceCheck: HomeReferenceCheck;
   rooms: HomeRoom[];
   leftovers: HomeLeftover[];
   comments: HomeCommentBlock[];

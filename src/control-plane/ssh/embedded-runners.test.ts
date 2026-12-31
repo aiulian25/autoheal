@@ -28,6 +28,7 @@ import {
   CONTAINER_ACCESS_REFUSALS,
   RUNNER_MESSAGES,
   HOST_KIND,
+  HOST_STATUS_REVOKED,
   HOST_STATE,
   JOB_STATUS,
   ROOT_METHOD,
@@ -103,6 +104,12 @@ describe("an SSH host's runner inside the control plane", () => {
       runningCount: 2,
     });
     expect(Object.keys(view.ssh!)).toEqual(["state", "since", "reason", "interrupted"]);
+    // Its runner is here, in the control plane, not on the host: a service check from it would be made from this
+    // machine's network. It says it can make none, so one assigned to this host reads as not known.
+    expect(view.serviceProbes).not.toBe(true);
+    expect(
+      controlPlane.services.databaseHandle.database.select().from(hosts).where(eq(hosts.id, hostId)).get(),
+    ).toMatchObject({ serviceProbes: false });
     // The host's own stats, read over its session: none of this machine's.
     expect(view.health).toMatchObject({
       loadAverage: [1.25, 0.75, 0.5],
@@ -551,6 +558,36 @@ describe("an SSH host's runner across a database restore", () => {
   const online = () =>
     until(row, (host) => host.lastHeartbeatAt === setup.controlPlane.clock.now && host.dryRun !== null);
   const takeBackup = () => setup.controlPlane.services.backupService.create("manual", null);
+  // Its runner at work: a restart the host's engine holds until released.
+  const restartHeld = async () => {
+    const { controlPlane, actor, admin, engine, hostId } = setup;
+    const { sshHostsService } = controlPlane.services;
+    sshHostsService.updateSettings(actor, hostId, { ...sshHostsService.settingsOf(hostId), dryRun: false });
+    await until(row, (host) => host.dryRun === false);
+    let release!: () => void;
+    engine.restartHeldUntil = new Promise((resolve) => {
+      release = resolve;
+    });
+    const backup = await takeBackup();
+    const asked = await admin.post(apiPath(API_ROUTES.containerActions, { hostId, containerName: "tika" }), {
+      action: "restart",
+    });
+    expect(asked.statusCode, asked.body).toBe(200);
+    await until(
+      () => engine.restarts,
+      (restarts) => restarts.length === 1,
+    );
+    return { release, backup, jobId: asked.json<JobView>().id };
+  };
+  const aWhile = () => new Promise((resolve) => setTimeout(resolve, 500));
+  const stillPending = async (promise: Promise<unknown>) => {
+    let settled = false;
+    void promise.then(() => {
+      settled = true;
+    });
+    await aWhile();
+    return !settled;
+  };
   const restore = async (fileName: string) => {
     const { restoreService } = setup.controlPlane.services;
     const preview = await restoreService.prepareStored(setup.actor, fileName);
@@ -621,26 +658,10 @@ describe("an SSH host's runner across a database restore", () => {
   });
 
   it("leaves work the old runner already started to finish first, done once, before the new runner starts", async () => {
-    const { controlPlane, actor, admin, engine, server, hostId } = setup;
-    const { embeddedRunners, sshHostsService } = controlPlane.services;
-    embeddedRunners.begin();
+    const { controlPlane, engine, server } = setup;
+    controlPlane.services.embeddedRunners.begin();
     await online();
-    sshHostsService.updateSettings(actor, hostId, { ...sshHostsService.settingsOf(hostId), dryRun: false });
-    await until(row, (host) => host.dryRun === false);
-    let release!: () => void;
-    engine.restartHeldUntil = new Promise((resolve) => {
-      release = resolve;
-    });
-    const backup = await takeBackup();
-    const asked = await admin.post(apiPath(API_ROUTES.containerActions, { hostId, containerName: "tika" }), {
-      action: "restart",
-    });
-    expect(asked.statusCode, asked.body).toBe(200);
-    const jobId = asked.json<JobView>().id;
-    await until(
-      () => engine.restarts,
-      (restarts) => restarts.length === 1,
-    );
+    const { release, backup, jobId } = await restartHeld();
 
     nextBeat();
     const connections = server.connections.length;
@@ -648,7 +669,7 @@ describe("an SSH host's runner across a database restore", () => {
 
     // The restore did not wait on it, and nothing new reached the host while it runs.
     expect(controlPlane.services.databaseHandle.restore.busy).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await aWhile();
     expect(server.connections).toHaveLength(connections);
     expect(row().lastHeartbeatAt).not.toBe(controlPlane.clock.now);
 
@@ -657,5 +678,63 @@ describe("an SSH host's runner across a database restore", () => {
     expect(engine.restarts).toEqual(["tika"]);
     const restoredJobs = controlPlane.services.databaseHandle.database.select().from(jobs).all();
     expect(restoredJobs.map(({ id }) => id)).not.toContain(jobId);
+  });
+
+  it("keeps a host revoked mid-job revoked across the restore of an earlier backup, starting nothing on it", async () => {
+    const { controlPlane, actor, engine, server, hostId } = setup;
+    const { embeddedRunners, hostsService } = controlPlane.services;
+    embeddedRunners.begin();
+    await online();
+    const { release, backup } = await restartHeld();
+
+    hostsService.revoke(actor, hostId);
+    nextBeat();
+    const connections = server.connections.length;
+    await restore(backup.fileName);
+    expect(row().status).toBe(HOST_STATUS_REVOKED);
+    await aWhile();
+    expect(server.connections).toHaveLength(connections);
+
+    // Its old runner, no longer shown, is still followed to the end of its work.
+    const stopping = embeddedRunners.close(hostId);
+    expect(await stillPending(stopping)).toBe(true);
+    release();
+    await stopping;
+    expect(engine.restarts).toEqual(["tika"]);
+    expect(server.connections).toHaveLength(connections);
+  });
+
+  it("starts a host's runner anew only once the one closed before it, no longer shown, has finished its work", async () => {
+    const { controlPlane, actor, server, hostId } = setup;
+    const { embeddedRunners, hostsService } = controlPlane.services;
+    embeddedRunners.begin();
+    await online();
+    const { release } = await restartHeld();
+    hostsService.revoke(actor, hostId);
+    expect(embeddedRunners.connectionOf(hostId)).toBeNull();
+
+    // Whatever starts it anew waits for the old one, whose last writes still go through its session.
+    const connections = server.connections.length;
+    const opening = embeddedRunners.open(hostId);
+    expect(await stillPending(opening)).toBe(true);
+    expect(server.connections).toHaveLength(connections);
+
+    release();
+    await opening;
+  });
+
+  it("keeps the control plane's own stop waiting on a revoked host's runner until its work is done", async () => {
+    const { controlPlane, actor, hostId } = setup;
+    const { embeddedRunners, hostsService } = controlPlane.services;
+    embeddedRunners.begin();
+    await online();
+    const { release } = await restartHeld();
+    hostsService.revoke(actor, hostId);
+
+    const stopping = embeddedRunners.stop();
+    expect(await stillPending(stopping)).toBe(true);
+
+    release();
+    await stopping;
   });
 });

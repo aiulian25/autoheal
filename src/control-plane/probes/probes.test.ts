@@ -13,6 +13,7 @@ import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView } from "../../shared/api.js";
 import { AGENT_AUTOHEAL, DETECTOR_KEYS, HTTP_HEADERS } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type WorkResponse } from "../../shared/protocol.js";
+import { REBOOT_PLAN_TEXT } from "../../shared/reboot-plans.js";
 import {
   PROBE_LIMITS,
   PROBE_SCOPE,
@@ -445,6 +446,51 @@ describe("running many checks", () => {
     expect(started).toBe(PROBE_LIMITS.atOnce);
     await service.tick();
     expect(started).toBe(PROBE_LIMITS.atOnce + 3);
+  });
+
+  it("does not take a check begun before a moment, and answered after it, as an answer since that moment", async () => {
+    let answer: () => void = () => undefined;
+    const service = serviceWith(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, latencyMilliseconds: 4, problem: null });
+        }),
+    );
+    const id = await service.create(hostId, body);
+    const ticked = service.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    plane.clock.now += 1000;
+    const since = plane.clock.now;
+    plane.clock.now += 1000;
+    answer();
+    await ticked;
+
+    expect(service.evidence(id, null)).toBeNull();
+    expect(service.evidence(id, since)).toBe(REBOOT_PLAN_TEXT.checkStale("Wiki"));
+
+    // Begun and answered after it: that is an answer since.
+    plane.clock.now += body.intervalSeconds * 1000;
+    const again = service.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    answer();
+    await again;
+    expect(service.evidence(id, since)).toBeNull();
+  });
+
+  it("still knows when the last answer was asked for after a restart, and asks anew where it was never kept", async () => {
+    const answering = async () => ({ ok: true, latencyMilliseconds: 4, problem: null });
+    const before = serviceWith(answering);
+    const id = await before.create(hostId, body);
+    const since = plane.clock.now;
+    await before.tick();
+
+    const restarted = serviceWith(answering);
+    expect(restarted.evidence(id, since)).toBeNull();
+
+    // An answer from before such times were kept.
+    database.sqlite.prepare("UPDATE service_probes SET last_asked_at = NULL WHERE id = ?").run(id);
+    expect(restarted.evidence(id, since)).toBe(REBOOT_PLAN_TEXT.checkStale("Wiki"));
+    expect(restarted.evidence(id, null)).toBeNull();
   });
 
   it("drops an answer that arrives after it was told to stop", async () => {

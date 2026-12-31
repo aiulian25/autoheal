@@ -13,6 +13,12 @@ export const ROLLOUT_LIMITS = {
   // How long each cohort is watched before it can be promoted, in minutes.
   observeMinutes: { min: 1, max: 60 },
 } as const;
+// A yes to one cohort: which one it was shown for goes with it, so that it is never taken for the cohort after. A
+// request that does not say, as a page from before this sends, is refused, and a fresh look gives the right one.
+export const rolloutPromoteSchema = z
+  .object({ serviceVerified: z.boolean(), cohort: z.number().int().min(0).max(ROLLOUT_LIMITS.targets) })
+  .strict();
+export type RolloutPromote = z.infer<typeof rolloutPromoteSchema>;
 // Why a rollout stands where it does, shown with it.
 export const ROLLOUT_REASONS = {
   awaitingReport: "Waiting for a fresh inventory report after the update.",
@@ -140,6 +146,9 @@ export const rolloutViewSchema = z
     externalDataIsolated: z.literal(true),
     reason: z.string().nullable(),
     rollbackReadiness: z.literal("startup_only_then_manual"),
+    // The availability groups its targets are in, as its reviews saw them: each cohort is held to them. Absent from a
+    // rollout created before they were kept, which a new reviewed plan takes the place of.
+    groups: z.record(z.string(), z.string()).optional(),
   })
   .strict()
   .refine((plan) => plan.current < plan.targets.length);

@@ -57,6 +57,14 @@
   border-right: var(--border-width) solid var(--border);
 }
 
+/* A choice the account did not take: said in the warning colour, with its way to send it again beside it. */
+.arrange-unsaved {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: baseline;
+  color: var(--warning);
+}
+
 /* What arranging does reads first, apart from the hidden cards and the way out. */
 .arrange-hint {
   margin-right: auto;

@@ -131,6 +131,10 @@ describe("a rollout's own transitions", () => {
       externalDataIsolated: true,
       reason: null,
       rollbackReadiness: "startup_only_then_manual",
+      // As its reviews would have seen the groups its targets are in.
+      groups: controlPlane.services.availabilityGroups.membershipOf({
+        containers: ["canary", ...followers].map((containerName) => ({ hostId, containerName })),
+      }),
     };
     database()
       .insert(rollouts)
@@ -209,18 +213,22 @@ describe("a rollout's own transitions", () => {
     await replaced();
     service.tick();
     expect(planNow()).toMatchObject({ status: "held", samples: 1 });
-    expect(() => service.promote(admin, id, true)).toThrow(refusedWith(API_ERRORS.rolloutGate));
+    expect(() => service.promote(admin, id, { serviceVerified: true, cohort: 0 })).toThrow(
+      refusedWith(API_ERRORS.rolloutGate),
+    );
     expect(() => service.hold(admin, id)).toThrow(refusedWith(API_ERRORS.rolloutGate));
   });
 
   it("promotes only a ready cohort, and the last one completes the rollout", async () => {
     const { id, jobId } = underWay();
     updated(jobId);
-    expect(() => service.promote(admin, id, false)).toThrow(refusedWith(API_ERRORS.rolloutGate));
+    expect(() => service.promote(admin, id, { serviceVerified: false, cohort: 0 })).toThrow(
+      refusedWith(API_ERRORS.rolloutGate),
+    );
     await reportAfter(SECOND);
     await reportAfter(OBSERVE_MILLISECONDS / 2);
     await reportAfter(OBSERVE_MILLISECONDS / 2);
-    expect(service.promote(admin, id, false)).toMatchObject({
+    expect(service.promote(admin, id, { serviceVerified: false, cohort: 0 })).toMatchObject({
       status: "completed",
       reason: ROLLOUT_REASONS.completed,
     });
@@ -266,12 +274,17 @@ describe("a rollout's own transitions", () => {
       await ready(jobId);
       await spareStopped(true);
 
-      expect(() => service.promote(admin, id, false)).toThrow(refusedWith(API_ERRORS.availabilityGate));
+      expect(() => service.promote(admin, id, { serviceVerified: false, cohort: 0 })).toThrow(
+        refusedWith(API_ERRORS.availabilityGate),
+      );
       expect(planNow()).toMatchObject({ status: "ready", current: 0 });
       expect(jobsFor("follower")).toEqual([]);
 
       await spareStopped(false);
-      expect(service.promote(admin, id, false)).toMatchObject({ status: "updating", current: 1 });
+      expect(service.promote(admin, id, { serviceVerified: false, cohort: 0 })).toMatchObject({
+        status: "updating",
+        current: 1,
+      });
       expect(jobsFor("follower")).toHaveLength(1);
     });
 
@@ -279,13 +292,16 @@ describe("a rollout's own transitions", () => {
       const { id, jobId } = underWay(admin.userId, ["follower", "spare"]);
       await ready(jobId);
 
-      expect(service.promote(admin, id, false)).toMatchObject({ status: "updating", current: 1 });
+      expect(service.promote(admin, id, { serviceVerified: false, cohort: 0 })).toMatchObject({
+        status: "updating",
+        current: 1,
+      });
     });
 
     it("hands its runner no queued later target while the replica it would leave serving is stopped", async () => {
       const { id, jobId } = underWay(admin.userId, ["follower"]);
       await ready(jobId);
-      service.promote(admin, id, false);
+      service.promote(admin, id, { serviceVerified: false, cohort: 0 });
       const handed = () => controlPlane.services.jobsService.take(host()).map(({ containerName }) => containerName);
 
       await spareStopped(true);

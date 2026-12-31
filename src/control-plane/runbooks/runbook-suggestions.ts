@@ -1,5 +1,5 @@
 import { sha256Hex } from "../../shared/hash.js";
-import { API_ERRORS, type RunbookSuggestionView, type RunbookView } from "../../shared/api.js";
+import { API_ERRORS, type ReplayRunView, type RunbookSuggestionView, type RunbookView } from "../../shared/api.js";
 import {
   INCIDENT_STATUS,
   RUNBOOK_CHARACTER_LIMIT,
@@ -52,10 +52,21 @@ WHERE incidents.status = @resolved AND incidents.verdict = @fixed AND incidents.
 ORDER BY incidents.detected_at DESC
 LIMIT @limit`;
 
-// The latest replay that tried this draft version.
-const REPLAY_OF_VERSION = `
+// The latest replays that tried this draft version, the newest first.
+const REPLAYS_OF_VERSION = `
 SELECT replay_runs.id AS id FROM replay_runs, json_each(replay_runs.draft_version_ids_json) AS draft
-WHERE draft.value = ? ORDER BY replay_runs.created_at DESC, replay_runs.rowid DESC LIMIT 1`;
+WHERE draft.value = ? ORDER BY replay_runs.created_at DESC, replay_runs.rowid DESC LIMIT ?`;
+
+/**
+ * Whether a replay is a try of this draft version alone on this case's incidents: no other draft beside it, as many
+ * incidents, and every result it has one of theirs. One on another host's incidents of a container of the same name
+ * is not. One with no result yet is taken while nothing says otherwise.
+ */
+const triesTheCase = (run: ReplayRunView, versionId: string, incidentIds: ReadonlySet<string>) =>
+  run.draftVersionIds.length === 1 &&
+  run.draftVersionIds[0] === versionId &&
+  run.incidentCount === incidentIds.size &&
+  run.results.every(({ incidentId }) => incidentIds.has(incidentId));
 
 const newestVersion = (runbook: RunbookView) =>
   runbook.versions.reduce((newest, version) => (version.version > newest.version ? version : newest));
@@ -190,15 +201,20 @@ export class RunbookSuggestions {
     };
   }
 
-  // The draft's latest replay: how many of its decisions came out as the fix that held.
+  // The draft's latest replay on the case's own incidents: how many of its decisions came out as the fix that held.
   private replayOf(runbook: RunbookView, found: Case): RunbookSuggestionView["replay"] {
-    const row = this.dependencies.databaseHandle.sqlite.prepare(REPLAY_OF_VERSION).get(newestVersion(runbook).id) as
-      { id: string } | undefined;
-    if (row === undefined) {
+    const versionId = newestVersion(runbook).id;
+    const incidentIds = new Set(found.settled.map(({ id }) => id));
+    const rows = this.dependencies.databaseHandle.sqlite
+      .prepare(REPLAYS_OF_VERSION)
+      .all(versionId, RUNBOOK_SUGGESTION.replaysLooked) as { id: string }[];
+    const run = rows
+      .map(({ id }) => this.dependencies.replays.get(id))
+      .find((each) => triesTheCase(each, versionId, incidentIds));
+    if (run === undefined) {
       return null;
     }
     const [newest] = found.settled;
-    const run = this.dependencies.replays.get(row.id);
     const matched = run.results.filter(
       (result) => result.replayAction === newest!.action && result.replayTarget === newest!.target,
     ).length;

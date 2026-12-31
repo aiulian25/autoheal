@@ -83,6 +83,9 @@ export const HOST_STORAGE_TEXT = {
     lookInside: "Look inside",
     looking: "Reading it…",
     lookEmpty: "It is empty.",
+    lookNotRead:
+      "It could not be read through, and nothing of it was listed. That does not mean it is empty: it may hold data.",
+    lookAgain: "Look again",
     lookPartial: "It holds more than this: only the first part was read, so sizes may be short.",
     lookHint: "Files can be looked at here, not changed. Use a container's Files to edit them.",
     lookLabel: "What the volume holds",

@@ -376,6 +376,23 @@ describe("a container's files", () => {
     );
   });
 
+  it("asked to replace nothing, writes a new file and leaves one that is there as it is", async () => {
+    const before = container.nodes.get("/srv/app.env");
+    const refused = await files.answer(request(FILE_OPERATION.create, "/srv/app.env", { content: base64("A=9\n") }));
+    expect(refused.error).toBe("/srv/app.env is already there.");
+    expect(container.nodes.get("/srv/app.env")).toEqual(before);
+    // Through a link too: what it leads to is what would be replaced.
+    expect((await files.answer(request(FILE_OPERATION.create, "/srv/current", { content: base64("x") }))).error).toBe(
+      "/srv/current is already there.",
+    );
+    expect(container.nodes.get("/srv/app.env")).toEqual(before);
+
+    expect(
+      (await files.answer(request(FILE_OPERATION.create, "/srv/new.txt", { content: base64("hello") }))).error,
+    ).toBeNull();
+    expect(container.nodes.get("/srv/new.txt")).toMatchObject({ mode: 0o644, uid: 33, gid: 33 });
+  });
+
   it("keeps an owner whose numbers are past what a plain tar header holds, for a file and for a folder", async () => {
     container.nodes.set("/srv", { kind: "folder", mode: 0o755, ...FAR_OWNER });
     container.nodes.set("/srv/app.env", { kind: "file", mode: 0o640, ...FAR_OWNER, content: Buffer.from("A=1\n") });

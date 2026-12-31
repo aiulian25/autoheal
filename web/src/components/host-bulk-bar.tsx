@@ -28,7 +28,8 @@ function BulkProgress({ asked, progress }: { asked: BulkAsked; progress: ReturnT
   const line =
     progress.waiting > 0
       ? BULK_TEXT.going(label, asked.jobIds.length - progress.waiting, asked.jobIds.length)
-      : BULK_TEXT.finished(label, progress.succeeded, asked.total);
+      : BULK_TEXT.finished(label, progress.succeeded, asked.total) +
+        (progress.unknown > 0 ? BULK_TEXT.unknown(progress.unknown) : "");
   return (
     <span className="bulk-progress small" role="status">
       <span className="muted">{line}</span>

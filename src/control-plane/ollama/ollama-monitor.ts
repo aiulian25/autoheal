@@ -1,7 +1,7 @@
 import type { OllamaStatusView } from "../../shared/api.js";
 import { OLLAMA_MODEL_LIST_LIMIT } from "../../shared/constants.js";
 import { describeError } from "../../shared/errors.js";
-import { modelNamesOf, type OllamaClient } from "../../ollama/ollama-client.js";
+import { listedModel, type OllamaClient } from "../../ollama/ollama-client.js";
 
 const timestampOf = (isoTime: string | undefined) => {
   const milliseconds = Date.parse(isoTime ?? "");
@@ -51,8 +51,8 @@ export class OllamaMonitor {
         parameterSize: model.details?.parameter_size ?? null,
         quantization: model.details?.quantization_level ?? null,
       }));
-      const wanted = modelNamesOf(this.client.model);
-      const modelPresent = models.some((model) => wanted.has(model.name));
+      // Looked for in all Ollama lists, by either name, before the page's list is cut short.
+      const modelPresent = listedModel(available, this.client.model) !== undefined;
       // What it says of itself, when it is there: a server that cannot say leaves it unknown.
       const facts = modelPresent ? await this.client.modelFacts().catch(() => null) : null;
       this.latest = {

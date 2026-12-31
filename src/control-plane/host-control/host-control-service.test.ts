@@ -29,6 +29,7 @@ import {
   type WorkResponse,
 } from "../../shared/protocol.js";
 import {
+  AUDIT_ACTIONS,
   BYTES_PER_GIBIBYTE,
   IGNORE_EVERY_VERSION,
   KEPT_IMAGE_TAG_SUFFIX,
@@ -573,6 +574,21 @@ describe("what each host's page lets Autoheal do on its own", () => {
       // Half past midnight on Monday is Sunday's window.
       expect(await attemptAt(Date.UTC(2026, 9, 26, 0, 30))).toHaveLength(1);
     });
+
+    it("runs at a first report late in a window the clocks going back make longer, as the page names it", async () => {
+      await admin.put(API_ROUTES.hostUpdateSettings, {
+        securityInWindow: true,
+        windowStart: "00:00",
+        windowEnd: "03:00",
+      });
+      await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      // Sunday 25 October 2026 in Lisbon: open since midnight summer time, until 03:00 winter time.
+      const halfPastTwo = Date.UTC(2026, 9, 25, 2, 30);
+      controlPlane.clock.now = halfPastTwo;
+      await report();
+      expect(view().nextCleanupAt).toBe(halfPastTwo);
+      expect(await attemptAt(halfPastTwo)).toHaveLength(1);
+    });
   });
 
   it("removes unused images in the host's window, once, and only where the host acts", async () => {
@@ -837,6 +853,71 @@ describe("what each host's page lets Autoheal do on its own", () => {
       ]);
       service().ignoreVersions(actor, hostId, [{ container: "paperless-db", version: null }]);
       expect(stored()).toEqual([{ container: "paperless", version: IGNORE_EVERY_VERSION }]);
+    });
+
+    describe("a write turned away at the second container", () => {
+      const records = (action: string) =>
+        controlPlane.services.databaseHandle.database
+          .select()
+          .from(auditEvents)
+          .all()
+          .filter((event) => event.action === action).length;
+      // A disposable trigger turns away the second container's row, as a full disk would part-way through.
+      const refuseSecond = (table: string, ...events: string[]) =>
+        controlPlane.services.databaseHandle.sqlite.exec(
+          events
+            .map(
+              (event) =>
+                `CREATE TRIGGER refuse_${event.toLowerCase()} BEFORE ${event} ON ${table} WHEN ${event === "DELETE" ? "OLD" : "NEW"}.container_name = 'paperless-db' BEGIN SELECT RAISE(ABORT, 'refused'); END;`,
+            )
+            .join(""),
+        );
+      const allowAgain = (...events: string[]) =>
+        controlPlane.services.databaseHandle.sqlite.exec(
+          events.map((event) => `DROP TRIGGER refuse_${event.toLowerCase()};`).join(""),
+        );
+
+      it("leaves every container's choice and the record as they were, and changes all together once it goes through", () => {
+        const names = ["paperless", "paperless-db"];
+        const whenFailing = () => names.map((name) => service().forRunner(hostId).whenFailing?.[name]);
+        service().setContainers(actor, hostId, { names, restart: RESTART_CHOICE.tell });
+        const recorded = records(AUDIT_ACTIONS.containerControlSaved);
+
+        refuseSecond("container_controls", "INSERT", "UPDATE");
+        expect(() => service().setContainers(actor, hostId, { names, restart: RESTART_CHOICE.ignore })).toThrow(
+          "refused",
+        );
+        expect(whenFailing()).toEqual([RESTART_CHOICE.tell, RESTART_CHOICE.tell]);
+        expect(records(AUDIT_ACTIONS.containerControlSaved)).toBe(recorded);
+
+        allowAgain("INSERT", "UPDATE");
+        service().setContainers(actor, hostId, { names, restart: RESTART_CHOICE.ignore });
+        expect(whenFailing()).toEqual([RESTART_CHOICE.ignore, RESTART_CHOICE.ignore]);
+        expect(records(AUDIT_ACTIONS.containerControlSaved)).toBe(recorded + 1);
+      });
+
+      it("replaces one ignored version and forgets another together, or neither", () => {
+        service().ignoreVersions(actor, hostId, [
+          { container: "paperless", version: "2.14" },
+          { container: "paperless-db", version: "17" },
+        ]);
+        const before = stored();
+        const recorded = records(AUDIT_ACTIONS.versionsIgnored);
+        const mixed = [
+          { container: "paperless", version: "2.15" },
+          { container: "paperless-db", version: null },
+        ];
+
+        refuseSecond("ignored_versions", "DELETE");
+        expect(() => service().ignoreVersions(actor, hostId, mixed)).toThrow("refused");
+        expect(stored()).toEqual(before);
+        expect(records(AUDIT_ACTIONS.versionsIgnored)).toBe(recorded);
+
+        allowAgain("DELETE");
+        service().ignoreVersions(actor, hostId, mixed);
+        expect(stored()).toEqual([{ container: "paperless", version: "2.15" }]);
+        expect(records(AUDIT_ACTIONS.versionsIgnored)).toBe(recorded + 1);
+      });
     });
   });
 });

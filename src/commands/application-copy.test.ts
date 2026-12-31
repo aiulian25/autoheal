@@ -122,6 +122,59 @@ describe("encrypted application batch", () => {
     ).rejects.toThrow("32 MiB");
     await expect(readFile(f.artifact)).rejects.toThrow();
   });
+  describe("its limit on files and folders, counted across all its volumes", () => {
+    const FILES_EACH = 3;
+    // Two volumes of FILES_EACH files: each counts its own root too.
+    const ACROSS_BOTH = 2 * (FILES_EACH + 1);
+    const twoVolumes = async (f: Awaited<ReturnType<typeof fixture>>, extra = 0) => {
+      const mounts = [join(f.root, "source"), join(f.root, "second")];
+      await mkdir(mounts[1]!);
+      for (const [index, mount] of mounts.entries())
+        for (let file = 0; file < FILES_EACH + (index === 1 ? extra : 0); file += 1)
+          await writeFile(join(mount, `file-${file}`), "x");
+      return mounts;
+    };
+
+    it("takes a backup of exactly as many as it allows", async () => {
+      const f = await fixture();
+      const mounts = await twoVolumes(f);
+
+      await captureApplication({ mounts, work: join(f.root, "capture"), ...f, entries: ACROSS_BOTH }, f.recipient);
+
+      expect((await lstat(f.artifact)).size).toBeGreaterThan(0);
+    });
+
+    it("refuses one more than it allows, though each volume alone is well within it, and publishes nothing", async () => {
+      const f = await fixture();
+      const mounts = await twoVolumes(f, 1);
+
+      await expect(
+        captureApplication({ mounts, work: join(f.root, "capture"), ...f, entries: ACROSS_BOTH }, f.recipient),
+      ).rejects.toThrow(`more than ${ACROSS_BOTH} files and folders`);
+      await expect(readFile(f.artifact)).rejects.toThrow();
+      expect(await readdir(join(f.root, "capture"))).toEqual([]);
+    });
+
+    it("still restores over volumes holding more than it allows now, as a backup made before it may", async () => {
+      const f = await fixture();
+      const mounts = await twoVolumes(f, 1);
+      await captureApplication({ mounts, work: join(f.root, "capture"), ...f }, f.recipient);
+      const clones = [join(f.root, "clone"), join(f.root, "second-clone")];
+      await mkdir(clones[1]!);
+      // What is there now, about to be replaced, is more than a new backup could hold.
+      for (const clone of clones)
+        for (let file = 0; file < ACROSS_BOTH; file += 1) await writeFile(join(clone, `now-${file}`), "x");
+
+      await restoreApplication(
+        { mounts: clones, work: join(f.root, "restore"), ...f, entries: ACROSS_BOTH },
+        f.identity,
+      );
+
+      const restored = Array.from({ length: FILES_EACH + 1 }, (_, file) => `file-${file}`);
+      expect((await readdir(clones[1]!)).toSorted()).toEqual(restored.toSorted());
+    });
+  });
+
   it("authenticates the complete encrypted payload before changing an existing destination", async () => {
     const f = await fixture();
     await writeFile(join(f.root, "source", "original"), "source");

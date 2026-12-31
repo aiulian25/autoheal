@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { API_ROUTES, apiPath, type JobView } from "../../../src/shared/api.js";
 import { JOB_ACTION, JOB_STATUS, type JobAction } from "../../../src/shared/constants.js";
 import { SECRET_NAME } from "../../../src/shared/install.js";
@@ -11,6 +11,7 @@ import {
   type StackAsk,
   type StackCheck,
   type StackFile,
+  type StackJobDetails,
 } from "../../../src/shared/stacks.js";
 import { api } from "../api-client.js";
 import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
@@ -32,10 +33,16 @@ export const askStackJob = (
   project: string,
   removeData = false,
   reconcile?: { revision: string },
+  reviewed?: StackJobDetails["reviewed"],
 ) =>
   api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId }), {
     action,
-    stack: { project, removeData, ...(reconcile === undefined ? {} : { reconcile }) },
+    stack: {
+      project,
+      removeData,
+      ...(reconcile === undefined ? {} : { reconcile }),
+      ...(reviewed === undefined ? {} : { reviewed }),
+    },
   });
 
 export const stackDriftKey = (hostId: string) => ["stack-drift", hostId];
@@ -63,12 +70,14 @@ export function useStackJob(hostId: string) {
       project,
       removeData,
       reconcile,
+      reviewed,
     }: {
       action: JobAction;
       project: string;
       removeData?: boolean;
       reconcile?: { revision: string };
-    }) => askStackJob(hostId, action, project, removeData, reconcile),
+      reviewed?: StackJobDetails["reviewed"];
+    }) => askStackJob(hostId, action, project, removeData, reconcile, reviewed),
     onSuccess: (started) => setJobId(started.id),
   });
   return {
@@ -193,6 +202,11 @@ interface Question {
   go: () => void;
 }
 
+interface Draft {
+  text: string;
+  hash: StackFile["hash"];
+}
+
 /**
  * A Compose app's real files, in place: edit, have the host's own Compose say what that would change, then save, or
  * save and recreate. Saving alone touches no container. A failed recreate shows why, and the last file is one click.
@@ -220,34 +234,51 @@ export function ComposePanel({
     gcTime: 0,
   });
   const files = read.data?.files ?? null;
-  const [edits, setEdits] = useState<ReadonlyMap<string, string>>(new Map());
-  const [check, setCheck] = useState<StackCheck | null>(null);
+  // Each draft with the hash of the file it was begun from. That hash goes with it when saved, whatever the list was
+  // refreshed to since: the host refuses a file that changed under a draft, and this one cannot replace it unseen.
+  const [edits, setEdits] = useState<ReadonlyMap<string, Draft>>(new Map());
+  // What a check said, with what it was a check of: an answer is only ever shown beside the input it was given for.
+  const [reviewed, setReviewed] = useState<{ of: string; check: StackCheck | null } | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  // What loses edits, replaces files or interrupts what runs waits for a yes, above the panel's own buttons.
-  const [asking, setAsking] = useState<Asked | null>(null);
+  // What loses edits, replaces files or interrupts what runs waits for a yes, above the panel's own buttons. The
+  // question is of the files and drafts as they were when it was asked: once either changes, it is asked again.
+  const [asking, setAsking] = useState<{ what: Asked; of: string } | null>(null);
   const stackJob = useStackJob(hostId);
-  const textOf = (file: StackFile) => edits.get(file.path) ?? file.text ?? "";
-  const edited: EditedStackFile[] = (files?.files ?? []).flatMap((file) =>
-    edits.has(file.path) && edits.get(file.path) !== (file.text ?? "")
-      ? [{ path: file.path, text: edits.get(file.path)!, hash: file.hash }]
-      : [],
+  const textOf = (file: StackFile) => edits.get(file.path)?.text ?? file.text ?? "";
+  const edited: EditedStackFile[] = (files?.files ?? []).flatMap((file) => {
+    const draft = edits.get(file.path);
+    return draft === undefined || draft.text === (file.text ?? "") ? [] : [{ path: file.path, ...draft }];
+  });
+  // Drafts begun from a file that is no longer what the host holds: saved by someone else since.
+  const overtaken = new Set(
+    (files?.files ?? [])
+      .filter((file) => edited.some((draft) => draft.path === file.path && draft.hash !== file.hash))
+      .map(({ path }) => path),
   );
   const changed = edited.length > 0;
+  // Everything a check is of: each draft in full, and each file as the host last gave it.
+  const reviewKey = JSON.stringify([edited, (files?.files ?? []).map(({ path, hash }) => [path, hash])]);
+  const latestReview = useRef(reviewKey);
+  latestReview.current = reviewKey;
   const asked = useMutation({
-    mutationFn: (candidates: EditedStackFile[]) =>
+    mutationFn: ({ candidates }: { of: string; candidates: EditedStackFile[] }) =>
       askStack(hostId, project, { kind: STACK_ASK.check, files: candidates }),
-    onSuccess: (answer) => setCheck(answer.check ?? null),
+    // An answer for what is no longer on the screen came too late, and is not taken.
+    onSuccess: (answer, { of }) => {
+      if (of === latestReview.current) setReviewed({ of, check: answer.check ?? null });
+    },
   });
-  const editedKey = JSON.stringify(edited);
+  // Null from the moment a draft or a file changes until that very input has been checked.
+  const check = reviewed?.of === reviewKey ? reviewed.check : null;
   // What the files would do, as they stand: on opening too, as a file can already differ from what runs.
   useEffect(() => {
     if (files === null) return undefined;
-    const timer = setTimeout(() => asked.mutate(edited), CHECK_DELAY_MILLISECONDS);
+    const timer = setTimeout(() => asked.mutate({ of: reviewKey, candidates: edited }), CHECK_DELAY_MILLISECONDS);
     return () => clearTimeout(timer);
-  }, [editedKey, files === null]);
+  }, [reviewKey, files === null]);
   const reload = () => queryClient.invalidateQueries({ queryKey: key });
   const save = useMutation({
-    mutationFn: () => askStack(hostId, project, { kind: STACK_ASK.save, files: edited }),
+    mutationFn: (sent: EditedStackFile[]) => askStack(hostId, project, { kind: STACK_ASK.save, files: sent }),
   });
   const restore = useMutation({
     mutationFn: () => askStack(hostId, project, { kind: STACK_ASK.restore }),
@@ -260,10 +291,22 @@ export function ComposePanel({
     },
   });
   const saved = async () => {
-    const answer = await save.mutateAsync();
+    const sent = edited;
+    const answer = await save.mutateAsync(sent);
     if (answer.error !== null) return false;
-    setEdits(new Map());
     await reload();
+    const now = queryClient.getQueryData<StackAnswer>(key)?.files?.files ?? [];
+    // What was typed while it saved is kept, begun now from the file this save wrote. The rest is saved, and goes.
+    setEdits((latest) => {
+      const kept = new Map<string, Draft>();
+      for (const [path, draft] of latest) {
+        const wasSent = sent.find((file) => file.path === path);
+        if (wasSent?.text === draft.text) continue;
+        const written = now.find((file) => file.path === path);
+        kept.set(path, wasSent === undefined || written === undefined ? draft : { ...draft, hash: written.hash });
+      }
+      return kept;
+    });
     return true;
   };
   const saveOnly = async () => {
@@ -277,7 +320,8 @@ export function ComposePanel({
   if (read.isPending) return <p className="small muted compose-panel">{text.loading}</p>;
   if (read.error) return <ErrorNotice error={read.error} />;
   if (files === null) return <p className="small text-danger compose-panel">{read.data?.error}</p>;
-  const canSave = !readOnly && check?.problem === null && !asked.isPending && !save.isPending;
+  const canSave = !readOnly && check?.problem === null && !save.isPending;
+  const raise = (what: Asked) => setAsking({ what, of: reviewKey });
   const job = stackJob.job;
   const failed = job !== null && job.status === JOB_STATUS.failed;
   const hasPrevious = files.files.some((file) => file.hasPrevious);
@@ -339,7 +383,9 @@ export function ComposePanel({
       go: () => void saveAndRecreate(),
     },
   };
-  const question = asking === null ? null : questions[asking];
+  const stillAsked = asking?.of === reviewKey ? asking.what : null;
+  const unreviewed = stillAsked === ASKED.recreate && !canSave;
+  const question = stillAsked === null || unreviewed ? null : questions[stillAsked];
   return (
     <div className="compose-panel">
       <p className="small">
@@ -351,7 +397,9 @@ export function ComposePanel({
           const isEdited = edited.some(({ path }) => path === file.path);
           const change = (next: string) => {
             setNote(null);
-            setEdits(new Map(edits).set(file.path, next));
+            setEdits((latest) =>
+              new Map(latest).set(file.path, { text: next, hash: latest.get(file.path)?.hash ?? file.hash }),
+            );
           };
           return (
             <div
@@ -361,6 +409,7 @@ export function ComposePanel({
               <div className="compose-pane-head mono small">
                 {name}
                 {isEdited && <span className="text-warning">{text.edited}</span>}
+                {overtaken.has(file.path) && <span className="text-danger">{text.overtaken}</span>}
               </div>
               {file.kind === STACK_FILE_KIND.compose ? (
                 <textarea
@@ -379,7 +428,7 @@ export function ComposePanel({
         })}
       </div>
       <div className="compose-actions">
-        <CheckLine check={check} checking={asked.isPending} />
+        <CheckLine check={check} checking={!asked.isError} />
         {readOnly && <p className="small muted">{TEXT.stacks.readOnly}</p>}
         {note !== null && (
           <p className="small" role="status">
@@ -398,7 +447,7 @@ export function ComposePanel({
         <ErrorNotice error={asked.error ?? save.error ?? restore.error ?? stackJob.start.error} />
         {!readOnly && question !== null && (
           <ConfirmBand
-            key={asking}
+            key={stillAsked}
             title={question.title}
             tone={question.tone}
             icon={question.icon}
@@ -421,7 +470,7 @@ export function ComposePanel({
             )}
             <span className="compose-grow" />
             {changed && (
-              <button type="button" className="danger" onClick={() => setAsking(ASKED.discard)}>
+              <button type="button" className="danger" onClick={() => raise(ASKED.discard)}>
                 {text.discard}
               </button>
             )}
@@ -429,13 +478,13 @@ export function ComposePanel({
               <button
                 type="button"
                 disabled={restore.isPending || stackJob.running}
-                onClick={() => setAsking(ASKED.putBack)}
+                onClick={() => raise(ASKED.putBack)}
               >
                 {text.putBack}
               </button>
             )}
             {files.builds && (
-              <button type="button" disabled={stackJob.running || changed} onClick={() => setAsking(ASKED.rebuild)}>
+              <button type="button" disabled={stackJob.running || changed} onClick={() => raise(ASKED.rebuild)}>
                 {text.rebuild}
               </button>
             )}
@@ -446,7 +495,7 @@ export function ComposePanel({
               type="button"
               className="primary"
               disabled={!canSave || stackJob.running}
-              onClick={() => setAsking(ASKED.recreate)}
+              onClick={() => raise(ASKED.recreate)}
             >
               {changed ? text.saveAndRecreate : text.recreate}
             </button>

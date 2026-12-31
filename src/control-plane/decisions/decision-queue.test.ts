@@ -86,6 +86,50 @@ describe("DecisionQueue", () => {
     expect(await next).toBe("fresh");
   });
 
+  describe("a replay stopped for live work", () => {
+    // A replay that waits until it is stopped; started again, it would finish at once.
+    const startedReplay = async (queue: DecisionQueue, signal?: AbortSignal) => {
+      const starts = { count: 0 };
+      const replay = queue.enqueue(
+        "replay",
+        (stop) => {
+          starts.count += 1;
+          return starts.count === 1 ? abortable(deferred().promise, stop) : Promise.resolve("ran again");
+        },
+        { signal },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return { replay, starts };
+    };
+
+    it("is never run again once a cancellation took it before its stop was heard", async () => {
+      const queue = new DecisionQueue();
+      const { replay, starts } = await startedReplay(queue);
+      const live = queue.enqueue("live", async () => "live");
+      queue.cancelAll();
+
+      await expect(replay).rejects.toThrow("restore_maintenance");
+      await expect(live).rejects.toThrow("restore_maintenance");
+      expect(queue.pending).toBe(0);
+      queue.resume();
+      expect(await queue.enqueue("live", async () => "fresh")).toBe("fresh");
+      expect(starts.count).toBe(1);
+      expect(queue.pending).toBe(0);
+    });
+
+    it("is not run again for whoever stopped waiting for it while it ran", async () => {
+      const queue = new DecisionQueue();
+      const gone = new AbortController();
+      const { replay, starts } = await startedReplay(queue, gone.signal);
+      gone.abort(new Error("runner gone"));
+
+      expect(await queue.enqueue("live", async () => "live")).toBe("live");
+      await expect(replay).rejects.toThrow("runner gone");
+      expect(starts.count).toBe(1);
+      expect(queue.pending).toBe(0);
+    });
+  });
+
   it("runs one job at a time", async () => {
     const queue = new DecisionQueue();
     let running = 0;

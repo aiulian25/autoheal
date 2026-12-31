@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { API_ERRORS, hasUpdate, type UpdateRunView } from "../../shared/api.js";
 import {
   AGENT_AUTOHEAL,
   AUDIT_ACTIONS,
   JOB_ACTION,
+  JOB_STATUS,
   REPORT_LIMITS,
   TARGET_HOST,
+  UPDATE_RUN_INTERRUPTED,
   UPDATE_RUN_STATUS,
   type UpdateRunStatus,
 } from "../../shared/constants.js";
@@ -41,6 +43,10 @@ export interface ReviewedUpdate {
 }
 
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
+// A job its runner has yet to take or answer: how it went is still to be heard.
+const WAITING: ReadonlySet<string> = new Set([JOB_STATUS.pending, JOB_STATUS.delivered]);
+// A fresh review of the next one that could not be had.
+const REVIEW_FAILED = Symbol("review failed");
 const storedNames = z.array(z.string().min(1).max(REPORT_LIMITS.nameCharacters));
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 // Runs kept before reviews named their members hold the fingerprint alone.
@@ -67,6 +73,7 @@ export class UpdateRunsService {
   constructor(private readonly dependencies: UpdateRunsDependencies) {
     this.clock = dependencies.clock ?? Date.now;
     dependencies.jobs.onFinished((job, succeeded) => this.jobFinished(job.id, succeeded));
+    this.reconcile();
   }
 
   private get database() {
@@ -84,31 +91,35 @@ export class UpdateRunsService {
       throw new DomainError(API_ERRORS.updateRunBusy);
     }
     this.requireWaiting(hostId, ordered);
-    // Sent before the run is kept: a host that can't take it says so to the person asking.
-    const first = this.request({ kind: "user", actor }, hostId, ordered[0]!, reviews?.[ordered[0]!]?.fingerprint);
-    const now = this.clock();
-    const run = this.database
-      .insert(updateRuns)
-      .values({
-        id: randomUUID(),
-        hostId,
-        namesJson: JSON.stringify(ordered),
-        expectedResourcesJson: reviews === undefined ? null : JSON.stringify(reviews),
-        status: UPDATE_RUN_STATUS.running,
-        doneCount: 0,
-        currentJobId: first,
-        requestedByUserId: actor.userId,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
-    this.dependencies.auditLog.recordUserAction(
-      actor,
-      AUDIT_ACTIONS.updateRunStarted,
-      { kind: TARGET_HOST, id: hostId },
-      { names: ordered },
-    );
+    // The first job and the run that follows it are kept together. Asked first: a host that can't take it says so
+    // to the person asking, and nothing is kept.
+    const run = this.dependencies.databaseHandle.atomically(() => {
+      const first = this.request({ kind: "user", actor }, hostId, ordered[0]!, reviews?.[ordered[0]!]?.fingerprint);
+      const now = this.clock();
+      const started = this.database
+        .insert(updateRuns)
+        .values({
+          id: randomUUID(),
+          hostId,
+          namesJson: JSON.stringify(ordered),
+          expectedResourcesJson: reviews === undefined ? null : JSON.stringify(reviews),
+          status: UPDATE_RUN_STATUS.running,
+          doneCount: 0,
+          currentJobId: first,
+          requestedByUserId: actor.userId,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get();
+      this.dependencies.auditLog.recordUserAction(
+        actor,
+        AUDIT_ACTIONS.updateRunStarted,
+        { kind: TARGET_HOST, id: hostId },
+        { names: ordered },
+      );
+      return started;
+    });
     return this.view(run);
   }
 
@@ -122,6 +133,29 @@ export class UpdateRunsService {
       .limit(1)
       .get();
     return run === undefined ? null : this.view(run);
+  }
+
+  /**
+   * At the start: what a run's job did while nobody was left to hear of it, and a run whose job is gone. One still
+   * waiting on its job hears of it as it ends.
+   */
+  private reconcile() {
+    const running = this.database
+      .select()
+      .from(updateRuns)
+      .where(eq(updateRuns.status, UPDATE_RUN_STATUS.running))
+      .all();
+    for (const run of running) {
+      const job =
+        run.currentJobId === null
+          ? undefined
+          : this.database.select().from(jobs).where(eq(jobs.id, run.currentJobId)).get();
+      if (job === undefined) {
+        this.end(run, UPDATE_RUN_STATUS.stopped, run.currentJobId);
+        continue;
+      }
+      if (!WAITING.has(job.status)) this.jobFinished(job.id, job.status === JOB_STATUS.succeeded);
+    }
   }
 
   private jobFinished(jobId: string, succeeded: boolean) {
@@ -161,21 +195,34 @@ export class UpdateRunsService {
     return stillTheSame ? fresh.fingerprint : reviewed.fingerprint;
   }
 
-  // Asks for the next one, or ends the run when none is left.
+  /**
+   * Asks for the next one, or ends the run when none is left. `run` is as it was when the job before finished, its
+   * count past that one. The next job and the run's move to it are kept together, and only while the run still waits
+   * on that job: heard of twice, as when a start finds it finished while a first hearing still waits on a review,
+   * the run moves once.
+   */
   private async next(run: UpdateRunRow) {
     const name = namesOf(run)[run.doneCount];
     if (name === undefined) {
       this.end(run, UPDATE_RUN_STATUS.finished);
       return;
     }
-    const expected = await this.fingerprintFor(run, name);
+    const expected = await this.fingerprintFor(run, name).catch((): typeof REVIEW_FAILED => REVIEW_FAILED);
+    if (expected === REVIEW_FAILED) {
+      this.end(run, UPDATE_RUN_STATUS.stopped);
+      return;
+    }
     try {
-      const jobId = this.request(AUTOHEAL, run.hostId, name, expected);
-      this.database
-        .update(updateRuns)
-        .set({ doneCount: run.doneCount, currentJobId: jobId, updatedAt: this.clock() })
-        .where(eq(updateRuns.id, run.id))
-        .run();
+      this.dependencies.databaseHandle.atomically(() => {
+        if (this.database.select({ id: updateRuns.id }).from(updateRuns).where(this.stillAt(run)).get() === undefined)
+          return;
+        const jobId = this.request(AUTOHEAL, run.hostId, name, expected);
+        this.database
+          .update(updateRuns)
+          .set({ doneCount: run.doneCount, currentJobId: jobId, updatedAt: this.clock() })
+          .where(eq(updateRuns.id, run.id))
+          .run();
+      });
     } catch (error) {
       // Gone, kept aside, or its label turned updates off since it was ticked: it waits with the rest.
       if (!(error instanceof DomainError)) {
@@ -183,6 +230,15 @@ export class UpdateRunsService {
       }
       this.end(run, UPDATE_RUN_STATUS.stopped);
     }
+  }
+
+  // The run still going, and still waiting on the job it waited on when `run` was read.
+  private stillAt(run: UpdateRunRow) {
+    return and(
+      eq(updateRuns.id, run.id),
+      eq(updateRuns.status, UPDATE_RUN_STATUS.running),
+      run.currentJobId === null ? isNull(updateRuns.currentJobId) : eq(updateRuns.currentJobId, run.currentJobId),
+    );
   }
 
   // The update closes the container's update task when it comes back healthy.
@@ -198,12 +254,17 @@ export class UpdateRunsService {
     ).id;
   }
 
-  // A run that stopped keeps the job that stopped it, so the page can say what happened; a finished one keeps none.
+  /**
+   * A run that stopped keeps the job that stopped it, so the page can say what happened; a finished one keeps none.
+   * Only while it still waits on the job it waited on when `run` was read: one moved on since is not this one's to end.
+   */
   private end(run: UpdateRunRow, status: UpdateRunStatus, stoppedBy: string | null = null) {
+    // Stopped by the job it waited on, that one is left named as it is: it may be one no longer there.
+    const job = stoppedBy === run.currentJobId ? {} : { currentJobId: stoppedBy };
     this.database
       .update(updateRuns)
-      .set({ status, doneCount: run.doneCount, currentJobId: stoppedBy, updatedAt: this.clock() })
-      .where(eq(updateRuns.id, run.id))
+      .set({ status, doneCount: run.doneCount, ...job, updatedAt: this.clock() })
+      .where(this.stillAt(run))
       .run();
   }
 
@@ -237,11 +298,14 @@ export class UpdateRunsService {
     }
   }
 
-  // The words its runner gave for the job that stopped the run, so the page says what happened rather than a guess.
+  /**
+   * The words its runner gave for the job that stopped the run, so the page says what happened rather than a guess. A
+   * job that is no longer there stopped it at a start, with nobody left to hear how it went.
+   */
   private outcomeOf(jobId: string | null): string | null {
     if (jobId === null) return null;
     const job = this.database.select({ outcome: jobs.outcome }).from(jobs).where(eq(jobs.id, jobId)).get();
-    return job?.outcome ?? null;
+    return job === undefined ? UPDATE_RUN_INTERRUPTED : job.outcome;
   }
 
   private view(run: UpdateRunRow): UpdateRunView {

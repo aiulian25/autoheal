@@ -12,8 +12,8 @@ import {
 } from "../../../test/support/control-plane.js";
 import { EVERY_RUNNER_CAPABILITY, heartbeatWith } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
-import { API_ROUTES, apiPath, type EnrolledHostView, type JobView } from "../../shared/api.js";
-import { HTTP_HEADERS } from "../../shared/constants.js";
+import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView, type JobView } from "../../shared/api.js";
+import { HTTP_HEADERS, HTTP_STATUS } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type WorkResponse } from "../../shared/protocol.js";
 
 const SECRET_VALUE = "a-value-only-its-owner-should-see";
@@ -152,12 +152,39 @@ describe("an install's details, until its job has an outcome", () => {
     expect(stored().map(({ payload }) => payload)).toEqual([null]);
   });
 
-  it("keeps the first details when the same install is asked for twice while it waits", async () => {
-    const first = await ask();
-    const second = await ask(OTHER_SPEC);
-    expect(second).toBe(first);
-    await takeWork();
-    expect((await fetched(first)).json()).toMatchObject({ compose: OWN.compose });
+  describe("asked again for the same app while its install is still on its way", () => {
+    const askedAgain = (own: object) => admin.post(apiPath(API_ROUTES.hostInstallOwn, { hostId }), own);
+
+    it("is the same job when the details are the very same", async () => {
+      const first = await ask();
+
+      expect(await ask()).toBe(first);
+      expect(stored()).toHaveLength(1);
+    });
+
+    it.each([
+      ["before its runner has taken it", async () => undefined],
+      ["once its runner has taken it", async () => void (await takeWork())],
+    ])("is refused with other details %s, and the host is given only the first", async (_when, reach) => {
+      const first = await ask();
+      await reach();
+
+      const second = await askedAgain(OTHER_SPEC);
+
+      expect(second.statusCode).toBe(HTTP_STATUS.conflict);
+      expect(second.json()).toMatchObject({ error: API_ERRORS.installUnderWay });
+      expect(stored()).toHaveLength(1);
+      await takeWork();
+      expect((await fetched(first)).json()).toMatchObject({ compose: OWN.compose });
+    });
+
+    it("takes other details once the first install has ended", async () => {
+      const first = await ask();
+      await takeWork();
+      await answerIt(first);
+
+      expect(await ask(OTHER_SPEC)).not.toBe(first);
+    });
   });
 
   describe("a second try", () => {

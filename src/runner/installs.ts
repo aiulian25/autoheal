@@ -147,6 +147,7 @@ export class Installs {
     if (page.kind === "composeOnly") return refused(INSTALL_TEXT.composeOnly);
     if (page.kind === "composeTooLarge") return refused(COMPOSE_IMPORT.composeTooLarge);
     if (page.kind === "variantGone") return refused(COMPOSE_IMPORT.variantGone(page.file));
+    if (page.kind === "variantUnreadable") return refused(COMPOSE_IMPORT.variantUnreadable(page.file));
     if (page.kind === "severalImages") return refused(INSTALL_TEXT.severalImages(page.images.join(", ")));
     if (page.kind === "found") return this.draft(page.hints.image, null, { address, hints: page.hints });
     if (page.kind === "compose") return this.fromCompose(page.text, page, address, deadline);

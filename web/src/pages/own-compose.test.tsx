@@ -47,7 +47,10 @@ beforeEach(() => {
         new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
       if (url === CHECK) return json({ error: null, draft: null, checks: [], own: answer });
       if (url === INSTALL) return json({ id: "j1", status: "pending", action: "install" });
-      return json([{ id: "j1", status: jobStatus, action: "install", outcome: "wiki is running.", output: null }]);
+      // The install's job, asked for by its id.
+      if (url === "/api/jobs/j1")
+        return json({ id: "j1", status: jobStatus, action: "install", outcome: "wiki is running.", output: null });
+      return json([]);
     }),
   );
 });

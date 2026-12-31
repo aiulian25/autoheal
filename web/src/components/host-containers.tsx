@@ -1,5 +1,4 @@
 import { type ContainerView, type HostView } from "../../../src/shared/api.js";
-import { HOST_KIND } from "../../../src/shared/constants.js";
 import {
   type LineJob,
   workOf,
@@ -110,9 +109,11 @@ export function HostContainers({
   // The one being worked on keeps its row in view: the last thing opened, if two are.
   const pinnedName = reach?.name ?? selection.open;
   const pinnedRow = useRef<HTMLTableRowElement>(null);
+  const reachRow = useRef<HTMLTableRowElement>(null);
   // A panel with buttons at its foot needs the room; stats opened by a click on the row leave that row where it is.
   useEffect(() => {
-    if (reach !== null && pinnedRow.current !== null) bringUnderListHeader(pinnedRow.current);
+    if (reach === null || pinnedRow.current === null || reachRow.current === null) return;
+    bringUnderListHeader(pinnedRow.current, reachRow.current);
   }, [reach?.name]);
   const toggleReach = (name: string, kind: Reach) => setReach(reachingOf(name) === kind ? null : { name, kind });
   // Once an action is asked, from a row or for the ticked ones, no tick stays behind to be acted on again by mistake.
@@ -317,7 +318,6 @@ export function HostContainers({
                                 members={membersOf(group.stack)}
                                 canRestart={mayRestart(group.stack)}
 
-                                overSsh={host.kind === HOST_KIND.ssh}
                                 tick={{
                                   ticked:
                                     tickableIn(group.stack).length > 0 &&
@@ -510,7 +510,7 @@ export function HostContainers({
                               </tr>
                             )}
                             {reach?.name === container.name && (
-                              <tr className="reach-row">
+                              <tr className="reach-row" ref={reachRow}>
                                 <td colSpan={COLUMN_COUNT}>
                                   <ReachPanel
                                     reach={reach.kind}

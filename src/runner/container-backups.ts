@@ -39,6 +39,7 @@ import {
   type BackupTarget,
 } from "../shared/container-backups.js";
 import { describeError } from "../shared/errors.js";
+import { log } from "../shared/log.js";
 import type { UpdateProgress } from "../shared/protocol.js";
 import { STACK_ASK, type StackFile } from "../shared/stacks.js";
 import { HelperImageMissing, type HelperImage } from "./application-backups.js";
@@ -166,8 +167,9 @@ const journalSchema = z.object({
   kind: z.enum(["backup", "restore"]),
   // Only stopped may be started again by itself. Writing means data is half-way. Activating means the data is whole
   // but what it belongs with is not in place and checked yet. Incomplete means the data is whole but something the
-  // restore was asked for did not happen. None of those is over, and nobody should act on it alone.
-  phase: z.enum(["stopped", "writing", "activating", "incomplete"]),
+  // restore was asked for did not happen. None of those is over, and nobody should act on it alone. Done means it is
+  // over, and is only written where an earlier revision would not go: alone, that one would be taken for the last word.
+  phase: z.enum(["stopped", "writing", "activating", "incomplete", "done"]),
   stopped: z.array(
     z.object({
       id: z.string(),
@@ -175,9 +177,42 @@ const journalSchema = z.object({
       policy: z.object({ Name: z.string(), MaximumRetryCount: z.number() }).nullable(),
     }),
   ),
+  // Every container a restore holds, those it found already stopped too: `stopped` is only what to start again.
+  // Absent from a backup's record, and from one written before this was kept.
+  held: z.array(z.string()).optional(),
 });
 type JournalRecord = z.infer<typeof journalSchema>;
 type Stopped = JournalRecord["stopped"];
+// One volume of the journal: which operation and revision it is, and its record where that reads.
+interface JournalRevision {
+  volume: string;
+  operation: string;
+  revision: number;
+  record: JournalRecord | null;
+}
+
+const OPERATION_ID_LENGTH = 36;
+const operationOf = (id: string) => id.slice(0, OPERATION_ID_LENGTH);
+const JOURNAL_VOLUME = new RegExp(`^${CONTAINER_BACKUP.journalPrefix}(.+)-(\\d+)$`);
+const heldBy = (record: JournalRecord) => record.held ?? record.stopped.map(({ name }) => name);
+
+function recordIn(labels: Record<string, string> | null | undefined): JournalRecord | null {
+  try {
+    return journalSchema.parse(JSON.parse(labels?.[CONTAINER_BACKUP.journalRecord] ?? "null"));
+  } catch {
+    return null;
+  }
+}
+
+// A record that reads says which operation and revision it is. One that does not is still told by its volume's name.
+function revisionIn(volume: { Name: string; Labels?: Record<string, string> | null }): JournalRevision | null {
+  const record = recordIn(volume.Labels);
+  if (record !== null)
+    return { volume: volume.Name, operation: operationOf(record.id), revision: record.revision, record };
+  const named = JOURNAL_VOLUME.exec(volume.Name);
+  if (named === null) return null;
+  return { volume: volume.Name, operation: named[1]!, revision: Number(named[2]), record: null };
+}
 
 const nameOf = (details: ContainerDetails) => details.Name.replace(/^\//, "");
 const reportSchema = z.looseObject({ ok: z.boolean(), message: z.string().optional() });
@@ -332,6 +367,8 @@ export class ContainerBackups {
   private readonly clock: () => number;
   private readonly sleep: (milliseconds: number) => Promise<unknown>;
   private readonly blocked = new Map<string, JournalRecord>();
+  // Per operation, the volumes of earlier revisions that would not go when the next was written.
+  private readonly lingering = new Map<string, Set<string>>();
   private busy = false;
 
   constructor(private readonly dependencies: ContainerBackupsDependencies) {
@@ -342,7 +379,21 @@ export class ContainerBackups {
   // --- what a crash left behind ------------------------------------------------------------------
 
   private journalName = (record: Pick<JournalRecord, "id" | "revision">) =>
-    `${CONTAINER_BACKUP.journalPrefix}${record.id.slice(0, 36)}-${record.revision}`;
+    `${CONTAINER_BACKUP.journalPrefix}${operationOf(record.id)}-${record.revision}`;
+
+  // Removes journal volumes, and remembers those that would not go: a start reads the latest revision as the last
+  // word, and whatever ends the operation has to know that earlier ones are still there.
+  private async forget(id: string, volumes: readonly string[]) {
+    const left = new Set<string>();
+    for (const volume of volumes) {
+      await this.dependencies.docker.removeVolume(volume).catch(() => left.add(volume));
+    }
+    if (left.size === 0) this.lingering.delete(operationOf(id));
+    else this.lingering.set(operationOf(id), left);
+    return left.size === 0;
+  }
+
+  private stillThere = (id: string) => [...(this.lingering.get(operationOf(id)) ?? [])];
 
   private async journal(record: Omit<JournalRecord, "revision"> & { revision?: number }) {
     const saved: JournalRecord = { ...record, revision: (record.revision ?? -1) + 1 };
@@ -350,16 +401,45 @@ export class ContainerBackups {
       [CONTAINER_BACKUP.journalLabel]: "1",
       [CONTAINER_BACKUP.journalRecord]: JSON.stringify(saved),
     });
-    if (saved.revision > 0) {
-      await this.dependencies.docker
-        .removeVolume(this.journalName({ id: saved.id, revision: saved.revision - 1 }))
-        .catch(() => undefined);
-    }
+    const earlier = saved.revision > 0 ? [this.journalName({ id: saved.id, revision: saved.revision - 1 })] : [];
+    await this.forget(saved.id, [...this.stillThere(saved.id), ...earlier]);
     return saved;
   }
 
+  // The record of an operation that is over goes, every revision of it. Where one will not go, a last revision says
+  // that it is over: left alone, an earlier one would have its containers started, or blocked, at the next start.
   private async closeJournal(record: JournalRecord) {
-    await this.dependencies.docker.removeVolume(this.journalName(record)).catch(() => undefined);
+    // The latest goes last, and only once the earlier ones have: until then it is what says which of them is true.
+    const earlierGone = await this.forget(record.id, this.stillThere(record.id));
+    if (earlierGone && (await this.forget(record.id, [this.journalName(record)]))) return;
+    if (record.phase === "done") return;
+    await this.journal({ ...record, phase: "done", stopped: [], held: [] }).catch(() => undefined);
+  }
+
+  private block(record: JournalRecord) {
+    for (const name of heldBy(record)) this.blocked.set(name, record);
+  }
+
+  // The latest revision of one operation is its last word, and the earlier ones go. Returns it where it says its
+  // containers may be started again. Where the latest cannot be read, or two volumes claim to be it, nothing is
+  // removed and everything any of its revisions names is blocked: which of them is true is for a person to say.
+  private async lastWord(revisions: readonly JournalRevision[]): Promise<JournalRecord | null> {
+    const [latest, ...earlier] = revisions.toSorted((one, other) => other.revision - one.revision);
+    const record = latest!.record;
+    const unclear = record === null || earlier[0]?.revision === latest!.revision;
+    if (unclear) {
+      for (const revision of revisions) if (revision.record !== null) this.block(revision.record);
+      log(BACKUP_TEXT.recordUnclear(revisions.map(({ volume }) => volume).join(", ")));
+      return null;
+    }
+    await this.forget(
+      record.id,
+      earlier.map(({ volume }) => volume),
+    );
+    if (record.phase === "stopped") return record;
+    if (record.phase === "done") await this.closeJournal(record);
+    else this.block(record);
+    return null;
   }
 
   /** On starting: whatever a backup stopped starts again. What a restore was half-way through stays stopped. */
@@ -369,18 +449,24 @@ export class ContainerBackups {
       if (summary.Labels?.[CONTAINER_BACKUP.helperLabel] !== undefined)
         await docker.remove(summary.Id).catch(() => undefined);
     }
+    const operations = new Map<string, JournalRevision[]>();
     for (const volume of await docker.volumes(CONTAINER_BACKUP.journalLabel)) {
-      const parsed = journalSchema.safeParse(JSON.parse(volume.Labels?.[CONTAINER_BACKUP.journalRecord] ?? "null"));
-      if (!parsed.success) continue;
-      const record = parsed.data;
-      // Half-written data, data not yet under what it belongs with, or a restore that could not finish what it was
-      // asked: each waits for a person, and each is still here to be found after this runner went down.
-      if (record.phase !== "stopped") {
-        for (const { name } of record.stopped) this.blocked.set(name, record);
+      const revision = revisionIn(volume);
+      if (revision === null) {
+        log(BACKUP_TEXT.recordUnclear(volume.Name));
         continue;
       }
-      await this.settle(record);
+      operations.set(revision.operation, [...(operations.get(revision.operation) ?? []), revision]);
     }
+    // Half-written data, data not yet under what it belongs with, or a restore that could not finish what it was
+    // asked: each waits for a person, and each is still here to be found after this runner went down. All of them are
+    // known before anything starts, so that no other record starts what one of them holds.
+    const toStart: JournalRecord[] = [];
+    for (const revisions of operations.values()) {
+      const record = await this.lastWord(revisions);
+      if (record !== null) toStart.push(record);
+    }
+    for (const record of toStart) await this.settle(record, new Set(this.blocked.keys()));
   }
 
   isBlocked(name: string) {
@@ -1089,6 +1175,22 @@ export class ContainerBackups {
     // ran before this restore, which may be newer than the data now under it.
     const ownSettings = saved.containers.map(({ name }) => name).filter((name) => restoring.has(name));
     if (ownSettings.length > 0) wider.push(BACKUP_TEXT.ownSettingsNotRestored(ownSettings.join(", ")));
+    // Every project's files as they are now, read before any is written: a saved file is only known to be in place,
+    // or put there, where it is found among them. One found nowhere cannot be said to be back, whichever project's
+    // it was, and a project that cannot be read cannot be said to match.
+    const now = new Map<string, StackFile[] | null>();
+    for (const project of saved.projects) {
+      const read = await stacks
+        .answer({ kind: STACK_ASK.read, id: randomUUID(), project })
+        .catch(() => ({ error: BACKUP_TEXT.settingsUnread, files: null }));
+      now.set(project, read.error === null ? (read.files?.files ?? null) : null);
+    }
+    const found = new Set([...now.values()].flatMap((files) => (files ?? []).map(({ path }) => path)));
+    const gone = saved.files.map(({ path }) => path).filter((path) => !found.has(path));
+    const notBack = (project: string, reason: string) => {
+      refused.push(project);
+      refusals.push(BACKUP_TEXT.settingsNotRestored(reason));
+    };
     for (const project of saved.projects) {
       const others = all
         .filter((container) => projectOf(container) === project && !restoring.has(container.name))
@@ -1097,19 +1199,26 @@ export class ContainerBackups {
         wider.push(BACKUP_TEXT.settingsWiderThanRestore(project, others.join(", ")));
         continue;
       }
-      const current = await stacks.answer({ kind: STACK_ASK.read, id: randomUUID(), project });
+      const current = now.get(project) ?? null;
+      if (current === null) {
+        notBack(project, BACKUP_TEXT.settingsUnread);
+        continue;
+      }
+      if (gone.length > 0) {
+        notBack(project, BACKUP_TEXT.settingsFileGone(gone.join(", ")));
+        continue;
+      }
       const edited = saved.files.flatMap(({ path, text }) => {
-        const now = current.files?.files.find((file) => file.path === path);
-        if (now === undefined || now.text === text) return [];
-        return [{ path, text, hash: now.hash }];
+        const file = current.find((each) => each.path === path);
+        if (file === undefined || file.text === text) return [];
+        return [{ path, text, hash: file.hash }];
       });
       const error =
         edited.length === 0
           ? null
           : (await stacks.answer({ kind: STACK_ASK.save, id: randomUUID(), project, files: edited })).error;
       if (error !== null) {
-        refused.push(project);
-        refusals.push(BACKUP_TEXT.settingsNotRestored(error));
+        notBack(project, error);
         continue;
       }
       filesBack.push(project);
@@ -1194,6 +1303,7 @@ export class ContainerBackups {
         kind: "restore",
         phase: halfWritten ? "writing" : "stopped",
         stopped: earlier.flatMap(({ stopped }) => stopped),
+        held: [...new Set([...names, ...earlier.flatMap(heldBy)])],
       });
       for (const old of earlier) await this.closeJournal(old);
       // `taken`: containers something else is responsible for starting, so this must not start them as they were.
@@ -1355,7 +1465,7 @@ export class ContainerBackups {
           // It stays on record, and its containers stay Autoheal's to leave alone: a restart still finds this, and
           // a person or the next restore takes it up from here.
           record = await this.journal({ ...record, phase: "incomplete" }).catch(() => record);
-          for (const name of names) this.blocked.set(name, record);
+          this.block(record);
         }
         const when = new Date(manifest.createdAt).toISOString().replace("T", " ").slice(0, 16);
         const notes = [
@@ -1382,7 +1492,7 @@ export class ContainerBackups {
         // Some may have been started for their dumps: blocked, nothing should still be running on this data.
         const uncertain = await this.quiesce(stopping);
         this.release(names);
-        for (const name of names) this.blocked.set(name, record);
+        this.block(record);
         const notes = [
           BACKUP_TEXT.restoreFailedStopped(reason, names.join(", ")),
           ...(uncertain.length === 0 ? [] : [BACKUP_TEXT.stillRunning(uncertain.join(", "))]),

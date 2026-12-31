@@ -69,7 +69,9 @@ export const ACCOUNT_TEXT = {
   passkeys: {
     title: "Passkeys",
     explanation:
-      "Sign in with your fingerprint, face or device PIN instead of your password and code. The passkey stays on your phone, computer or password manager; Autoheal keeps only its public key.",
+      "Sign in with your fingerprint, face or device PIN instead of your password and code. " +
+      "Your device or password manager keeps the passkey. Autoheal keeps only its public key. " +
+      "Check your password manager to see where your passkey is available now.",
     needsName:
       "Passkeys need this dashboard at a name with a certificate your devices trust (https://autoheal.example.org, say): browsers don't allow them at an IP address.",
     unsupported: "This browser can't make passkeys.",
@@ -79,7 +81,7 @@ export const ACCOUNT_TEXT = {
     addedOn: "Added",
     lastUsed: "last used",
     neverUsed: "not used yet",
-    synced: "synced",
+    synced: "Backed up at registration",
     otherAddress: (address: string) => `Made for ${address}: browsers won't offer it at this address.`,
     rename: "Rename",
     newName: (name: string) => `New name for ${name}`,

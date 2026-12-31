@@ -13,6 +13,13 @@ import {
   TRUSTED_PROXY_WIDEST_PREFIX,
 } from "../../../src/shared/constants.js";
 
+// An answer that said it went well but cannot be read: a request that changes something may or may not have been done.
+export const UNREADABLE_ANSWER_TEXT = {
+  read: "The dashboard's answer could not be read. Try again.",
+  write:
+    "The dashboard's answer could not be read, so it is not known whether this was done. Look before asking again.",
+} as const;
+
 // Every code the API can answer with; the dashboard never shows a bare code.
 export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   topology_unavailable: "A connected runner supporting operation previews is required. Update the runner and retry.",
@@ -29,6 +36,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   application_backup_busy: "An application backup operation is already active.",
   application_backup_not_found: "That application backup record is no longer available.",
   application_backup_invalid: "The backup or its reviewed scope could not be verified.",
+  application_backup_not_drilled:
+    "This backup has not passed an isolated restore drill, so it cannot be restored yet. Run the drill on it first.",
   application_backup_recovery_required: "Data recovery is incomplete. Keep the workload stopped and resume recovery.",
   notification_queue_full: "Notification storage is full. Review pending deliveries before retrying.",
   notification_delivery_not_found: "That notification delivery is no longer available.",
@@ -144,6 +153,7 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   restore_maintenance:
     "Database restore maintenance is in progress or work has not drained yet. Wait and retry; sign in again after a successful restore.",
   restore_not_found: "That restore expired or was already used. Start again.",
+  restore_superseded: "Another restore review was asked for since this one, so only that one is kept.",
   payload_too_large: "That file is too large.",
   runbook_too_long: `A runbook can be at most ${RUNBOOK_CHARACTER_LIMIT} characters.`,
   runbook_pattern_invalid: "Give a pattern for container and image runbooks, and none for every-incident ones.",
@@ -182,6 +192,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   terminals_full: `${TERMINALS_PER_HOST} shells are open on this host, as many as it takes at once: close one first.`,
   runner_no_answer: "The host's runner did not answer in time: try again.",
   host_deploy_off: "This host cannot add containers: its .env says no, or its runner is older than this.",
+  install_under_way:
+    "Another install of this app is already on its way to this host, with other details than these. Nothing of this one was sent. Wait for that one to end, then install again.",
   ollama_unreachable:
     "No Ollama answered at that address: check it, and that Autoheal can reach it from where it runs.",
   backup_key_refused: "The dashboard would not open that backup's key.",
@@ -191,6 +203,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   router_certificate_changed:
     "The router showed a certificate other than the one trusted, so your password was not sent.",
   network_device_not_found: "That device is no longer listed. Reload the page.",
+  network_snapshot_changed:
+    "The firewall changed since this page showed it, or this page is older than the dashboard. Look again at what it shows now before confirming.",
   ollama_server_name_taken: "Another Ollama server already has that name.",
   ollama_server_not_found: "That Ollama server is no longer here. Reload the page.",
   model_not_found: "That Ollama server has no model by that name. Pull it there first.",
@@ -214,6 +228,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   availability_groups_full: "There are as many groups as Autoheal keeps. Remove one first.",
   availability_gate:
     "This would leave an availability group with less serving than it needs. Its replicas are on the Fleet page.",
+  availability_changed:
+    "An availability group this touches has changed since it was reviewed, or was not part of its review. Review it again.",
   runner_update_not_here:
     "Only a runner container on its own host is updated from here. This machine updates with Autoheal itself, and a host reached over SSH already runs Autoheal's own code.",
   registry_scope_taken: "A credential for that registry and repository is already set up. Replace that one instead.",

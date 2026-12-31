@@ -516,6 +516,31 @@ it("asks before restarting several ticked containers, and never before restartin
   await waitFor(() => expect(restarts()).toHaveLength(3));
 });
 
+it("counts a host's check of every image as one job, whichever rows were ticked, and asks for it by its id", async () => {
+  const check = {
+    id: "j1",
+    hostId: "h1",
+    containerName: "",
+    action: "check_updates",
+    status: "succeeded",
+    outcome: null,
+  };
+  const fetch = serve({
+    [API_ROUTES.containers]: CONTAINERS,
+    [`POST ${apiPath(API_ROUTES.hostActions, { hostId: "h1" })}`]: check,
+    [API_ROUTES.jobs]: [check],
+  });
+  show(<HostContainers host={alder(false)} />);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Tick attic" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tick BentoPDF" }));
+  const bar = screen.getByRole("group", { name: TEXT.hostContainers.bulk.label });
+  fireEvent.click(within(bar).getByRole("button", { name: TEXT.hostContainers.bulk.buttons.check_updates() }));
+
+  const done = TEXT.hostContainers.bulk.finished(TEXT.actions.names.check_updates, 1, 1);
+  expect(await within(bar).findByText(done)).toBeTruthy();
+  expect(fetch.mock.calls.some(([url]) => String(url).includes("ids=j1"))).toBe(true);
+});
+
 it("asks about several ticked containers under the bar that acts on them, naming each", async () => {
   serve({ [API_ROUTES.containers]: CONTAINERS });
   show(<HostContainers host={alder(false)} />);

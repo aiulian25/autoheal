@@ -7,6 +7,7 @@ import {
   REPLAY_DEFAULT_INCIDENTS,
   REPLAY_FINISHED,
   REPLAY_MAXIMUM_INCIDENTS,
+  REPLAY_MODEL_SEPARATOR,
   REPLAY_RUNNING,
 } from "../../../src/shared/constants.js";
 import { api } from "../api-client.js";
@@ -110,7 +111,7 @@ export function ReplaysPage() {
                     </Link>
                   </td>
                   <td>{run.createdBy}</td>
-                  <td className="mono small">{run.modelName}</td>
+                  <td className="mono small">{modelsOf(run)}</td>
                   <td>
                     <Badge value={run.status} />
                   </td>
@@ -127,6 +128,19 @@ export function ReplaysPage() {
     </div>
   );
 }
+
+/**
+ * The models a run's answers came from, as the page names it: the ones that answered once that was kept, and before
+ * then, the ones it was to ask, said to be only that. Nothing answered yet: the ones it is asking.
+ */
+function modelsOf(run: ReplayRunView): string {
+  if (run.answeredModels === null) return TEXT.replays.notKept(run.modelName);
+  if (run.answeredModels.length === 0) return run.modelName;
+  return run.answeredModels.join(REPLAY_MODEL_SEPARATOR);
+}
+
+// The model a finished run tried, to use from now on: the ones that answered, or, before that was kept, the planned.
+const triedModel = (run: ReplayRunView) => run.answeredModels?.join(REPLAY_MODEL_SEPARATOR) ?? run.modelName;
 
 /** A finished replay with another model: that model for live decisions from now on, through the Ollama card's checks. */
 function UseThisModel({ modelName }: { modelName: string }) {
@@ -184,7 +198,7 @@ export function ReplayDetailPage() {
             {TEXT.separator}
             <TimeAgo timestamp={run.createdAt} />
             {TEXT.separator}
-            {run.modelName}
+            {modelsOf(run)}
             {TEXT.separator}
             {run.changedCount} / {run.incidentCount} {TEXT.replays.changed.toLowerCase()}
           </>
@@ -193,7 +207,7 @@ export function ReplayDetailPage() {
         <Badge value={run.status} />
       </PageHeader>
       {run.status === REPLAY_RUNNING && <p className="muted">{TEXT.replays.running}</p>}
-      {run.status === REPLAY_FINISHED && <UseThisModel modelName={run.modelName} />}
+      {run.status === REPLAY_FINISHED && <UseThisModel modelName={triedModel(run)} />}
       <div className="table-wrap">
         <table>
           <thead>
@@ -202,6 +216,7 @@ export function ReplayDetailPage() {
               <th>{TEXT.replays.original}</th>
               <th>{TEXT.replays.now}</th>
               <th>{TEXT.incident.diagnosis}</th>
+              <th>{TEXT.replays.model}</th>
             </tr>
           </thead>
           <tbody>
@@ -219,6 +234,7 @@ export function ReplayDetailPage() {
                   )}
                 </td>
                 <td className="small">{result.error ?? result.replayDiagnosis ?? TEXT.none}</td>
+                <td className="mono small">{result.answeredModel ?? TEXT.none}</td>
               </tr>
             ))}
           </tbody>

@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
+import { BAND_TONE, useConfirmBand } from "./confirm-band.js";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
 import {
   APPLICATION_BACKUP_ARTIFACT_STATUS,
@@ -73,12 +74,30 @@ export function ApplicationBackupPlans() {
     return () => window.clearInterval(timer);
   }, []);
   const refresh = () => client.invalidateQueries({ queryKey: key });
+  // A saved plan leaves nothing behind for the next: its schedule, its boot settings and above all the yes that only
+  // Docker containers write its volumes were said of that application, on that host, and of no other.
+  const clearForm = () => {
+    setName("");
+    setHost("");
+    setContainer("");
+    setInterval("");
+    setMount("");
+    setPath("");
+    setBootAllowed(false);
+    setReadySeconds(String(APPLICATION_BACKUP_FORM.readySeconds));
+    setTestSettings("");
+    setExclusive(false);
+  };
+  // The yes is to one container on one host: named anew, it is asked for anew.
+  const aimAt = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    setExclusive(false);
+  };
   const create = useMutation({
     mutationFn: (definition: ApplicationPlanDefinition) =>
       api("POST", API_ROUTES.applicationBackups, { hostId: host, definition, enabled: true }),
     onSuccess: async () => {
-      setName("");
-      setContainer("");
+      clearForm();
       await refresh();
     },
   });
@@ -125,6 +144,11 @@ export function ApplicationBackupPlans() {
       await refresh();
     },
   });
+  const release = useMutation({
+    mutationFn: (artifactId: string) => api("POST", apiPath(API_ROUTES.applicationBackupRelease, { artifactId })),
+    onSuccess: refresh,
+  });
+  const releasing = useConfirmBand();
   const resume = useMutation({
     mutationFn: (runId: string) => api("POST", apiPath(API_ROUTES.applicationBackupResume, { runId })),
     onSuccess: refresh,
@@ -173,7 +197,14 @@ export function ApplicationBackupPlans() {
       </p>
       <ErrorNotice
         error={
-          view.error ?? create.error ?? action.error ?? prepare.error ?? restore.error ?? resume.error ?? toggle.error
+          view.error ??
+          create.error ??
+          action.error ??
+          prepare.error ??
+          restore.error ??
+          resume.error ??
+          release.error ??
+          toggle.error
         }
       />
       {!view.data && !view.error && <Loading />}
@@ -193,7 +224,7 @@ export function ApplicationBackupPlans() {
             </label>
             <label>
               {text.host}
-              <select required value={host} onChange={(e) => setHost(e.target.value)}>
+              <select required value={host} onChange={(e) => aimAt(setHost)(e.target.value)}>
                 <option value="">{text.chooseHost}</option>
                 {hosts.data?.map((h) => (
                   <option key={h.id} value={h.id}>
@@ -208,7 +239,7 @@ export function ApplicationBackupPlans() {
                 required
                 maxLength={APPLICATION_BACKUPS.containerNameCharacters}
                 value={container}
-                onChange={(e) => setContainer(e.target.value)}
+                onChange={(e) => aimAt(setContainer)(e.target.value)}
               />
             </label>
             <label>
@@ -331,55 +362,76 @@ export function ApplicationBackupPlans() {
               </div>
             )}
             {artifacts.map((artifact) => (
-              <div key={artifact.id} className="row">
-                <TimeAgo timestamp={artifact.createdAt} />
-                <span>
-                  {artifact.lastDrillAt === null ? (
-                    text.notDrilled
-                  ) : (
-                    <>
-                      {bootText.integrityVerified} <TimeAgo timestamp={artifact.lastDrillAt} />
-                    </>
-                  )}
-                  {artifact.retained ? `${TEXT.separator}${text.retained}` : ""}
-                </span>
-                {plan.definition.bootDrill != null && (
-                  <span className="small">
-                    {artifact.bootVerifiedAt === null ? (
-                      bootText.notVerified
+              <Fragment key={artifact.id}>
+                <div className="row">
+                  <TimeAgo timestamp={artifact.createdAt} />
+                  <span>
+                    {artifact.lastDrillAt === null ? (
+                      text.notDrilled
                     ) : (
                       <>
-                        {bootText.verified} <TimeAgo timestamp={artifact.bootVerifiedAt} />
+                        {bootText.integrityVerified} <TimeAgo timestamp={artifact.lastDrillAt} />
                       </>
                     )}
+                    {artifact.retained ? `${TEXT.separator}${text.retained}` : ""}
+                    {artifact.restorable ? "" : `${TEXT.separator}${text.byHandOnly}`}
                   </span>
-                )}
-                <button
-                  type="button"
-                  disabled={busy || active}
-                  onClick={() =>
-                    action.mutate({
-                      planId: plan.id,
-                      operation: APPLICATION_BACKUP_OPERATION.drill,
-                      artifactId: artifact.id,
-                    })
-                  }
-                >
-                  {text.drill}
-                </button>
-                {plan.definition.bootDrill != null && artifact.imageId !== null && (
-                  <button type="button" disabled={busy || active} onClick={() => setBootAsked(artifact.id)}>
-                    {bootText.run}
+                  {plan.definition.bootDrill != null && (
+                    <span className="small">
+                      {artifact.bootVerifiedAt === null ? (
+                        bootText.notVerified
+                      ) : (
+                        <>
+                          {bootText.verified} <TimeAgo timestamp={artifact.bootVerifiedAt} />
+                        </>
+                      )}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy || active}
+                    onClick={() =>
+                      action.mutate({
+                        planId: plan.id,
+                        operation: APPLICATION_BACKUP_OPERATION.drill,
+                        artifactId: artifact.id,
+                      })
+                    }
+                  >
+                    {text.drill}
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={busy || active || !artifact.lastDrillAt}
-                  onClick={() => prepare.mutate({ planId: plan.id, artifactId: artifact.id })}
-                >
-                  {text.reviewRestore}
-                </button>
-              </div>
+                  {plan.definition.bootDrill != null && artifact.imageId !== null && (
+                    <button type="button" disabled={busy || active} onClick={() => setBootAsked(artifact.id)}>
+                      {bootText.run}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy || active || !artifact.lastDrillAt || !artifact.restorable}
+                    onClick={() => prepare.mutate({ planId: plan.id, artifactId: artifact.id })}
+                  >
+                    {text.reviewRestore}
+                  </button>
+                  {artifact.releasable && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={release.isPending}
+                      onClick={() =>
+                        releasing.ask(
+                          text.releaseAsk(artifact.payloadBytes !== null),
+                          text.releaseConfirm,
+                          () => release.mutate(artifact.id),
+                          { at: artifact.id, tone: BAND_TONE.warning, icon: "history" },
+                        )
+                      }
+                    >
+                      {text.release}
+                    </button>
+                  )}
+                </div>
+                {releasing.bandAt(artifact.id)}
+              </Fragment>
             ))}
           </section>
         );
@@ -423,7 +475,11 @@ export function ApplicationBackupPlans() {
       )}
       {view.data?.runs
         .filter((run) => run.operation !== APPLICATION_BACKUP_OPERATION.preview)
-        .slice(0, APPLICATION_BACKUP_FORM.runsShown)
+        // The newest, and every one that waits for a person however many came after it.
+        .filter(
+          (run, place) =>
+            place < APPLICATION_BACKUP_FORM.runsShown || run.status === APPLICATION_BACKUP_RUN_STATUS.recoveryRequired,
+        )
         .map((run) => (
           <div key={run.id} className="card">
             <p>

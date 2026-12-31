@@ -206,7 +206,8 @@ export function NotificationRoutingEditor() {
     <SettingsFold title={routing.title} state={countState(current.data?.rules, routing.count)}>
       <p className="small muted">{routing.explanation}</p>
       {!current.data && !current.error && <Loading />}
-      <fieldset className="routing-rules" disabled={save.isPending}>
+      {/* Nothing changes until the saved rules are read: a rule added over an empty list would replace them all. */}
+      <fieldset className="routing-rules" disabled={save.isPending || current.data === undefined}>
         <legend>{routing.rules}</legend>
         {rules.map((rule, index) => (
           <section className="section" key={rule.id}>
@@ -389,6 +390,11 @@ export function NotificationRoutingEditor() {
       </fieldset>
       {invalid && <p className="notice warning">{routing.invalid}</p>}
       <ErrorNotice error={current.error ?? hosts.error ?? save.error} />
+      {current.error !== null && current.data === undefined && (
+        <button type="button" disabled={current.isFetching} onClick={() => void current.refetch()}>
+          {routing.retry}
+        </button>
+      )}
       {save.isSuccess && <p role="status">{routing.saved}</p>}
     </SettingsFold>
   );

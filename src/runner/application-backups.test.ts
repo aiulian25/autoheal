@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { APPLICATION_BOOT_DRILL, APPLICATION_BOOT_TEXT } from "../shared/application-backups.js";
@@ -15,8 +15,10 @@ function setup() {
   const containers = new Map<string, ContainerDetails>();
   const volumes = new Map<string, { Name: string; Labels: Record<string, string> }>();
   const calls: string[] = [];
-  // The image each helper was created with.
+  // The image each helper was created with, the mounts each container was created with, and what each helper was given.
   const helperImages: string[] = [];
+  const created = new Map<string, unknown>();
+  const inputs: string[] = [];
   const results: ApplicationBackupResult[] = [];
   let now = 1_000_000;
   let reportFails = false,
@@ -80,8 +82,12 @@ function setup() {
       const value = await docker.inspect(name);
       if (value) containers.delete(value.Id!);
     },
-    create: async (name: string, config: { Labels: Record<string, string>; Image: string }) => {
+    create: async (
+      name: string,
+      config: { Labels: Record<string, string>; Image: string; HostConfig?: { Mounts?: unknown } },
+    ) => {
       helperImages.push(config.Image);
+      created.set(name, config.HostConfig?.Mounts);
       const value = member(name, [], false);
       value.Config.Labels = config.Labels;
     },
@@ -95,12 +101,15 @@ function setup() {
       stderr: "",
       truncated: false,
     }),
-    runInputCommand: async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ ok: true, integrity: "metadata-verified" }),
-      stderr: "",
-      truncated: false,
-    }),
+    runInputCommand: async (...[, , input]: unknown[]) => {
+      inputs.push(String(input));
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, integrity: "metadata-verified" }),
+        stderr: "",
+        truncated: false,
+      };
+    },
     getArchiveStream: async () => Readable.from([Buffer.from("encrypted fixture tar")]),
     putArchiveStream: async (_a: string, _b: string, stream: Readable) => {
       for await (const _chunk of stream) {
@@ -164,6 +173,8 @@ function setup() {
     task,
     calls,
     helperImages,
+    created,
+    inputs,
     results,
     containers,
     volumes,
@@ -285,6 +296,74 @@ describe("application writer orchestration", () => {
     await restarted.flush();
     expect(f.results[0]).toMatchObject({ ok: false, stopped: ["a"] });
     expect(restarted.isBlocked("a")).toBe(true);
+  });
+  describe("the safety copy a restore takes first", () => {
+    const SAFETY_ARTIFACT = "22222222-2222-4222-8222-222222222222";
+    const restoring = async (
+      f: ReturnType<typeof setup>,
+      runtime: ReturnType<ReturnType<typeof setup>["runtime"]>,
+    ) => ({
+      ...f.task,
+      operation: "restore" as const,
+      expectedFingerprint: (await runtime.discover("a")).fingerprint,
+      identity: "AGE-SECRET-KEY-" + "A".repeat(50),
+      safetyArtifactId: SAFETY_ARTIFACT,
+      safetyRecipient: f.task.recipient,
+    });
+    // What the dashboard received for the safety copy, to hold the runner's word against.
+    const receiving = (f: ReturnType<typeof setup>) => {
+      const received = { bytes: 0, hash: createHash("sha256"), artifact: "" };
+      f.client.uploadApplicationBackup = async (_task: string, artifact: string, stream: Readable) => {
+        received.artifact = artifact;
+        for await (const chunk of stream) {
+          received.bytes += (chunk as Buffer).length;
+          received.hash.update(chunk as Buffer);
+        }
+      };
+      return received;
+    };
+
+    it("is named in the restore's result with what it was copied from, as a capture is", async () => {
+      const f = setup(),
+        runtime = f.runtime();
+      await runtime.initialize();
+      const received = receiving(f);
+      const task = await restoring(f, runtime);
+
+      await runtime.run(task);
+
+      const result = f.results.at(-1)!;
+      expect(result.ok).toBe(true);
+      expect(received.artifact).toBe(SAFETY_ARTIFACT);
+      expect(result.safety).toMatchObject({
+        fingerprint: task.expectedFingerprint,
+        payloadBytes: received.bytes,
+        payloadSha256: received.hash.digest("hex"),
+      });
+    });
+
+    it("is still named when the restore fails after it was taken", async () => {
+      const f = setup(),
+        runtime = f.runtime();
+      await runtime.initialize();
+      const received = receiving(f);
+      const task = await restoring(f, runtime);
+      const { authorizeApplicationBackup } = f.client;
+      // The data cannot be put in once the writers are stopped and the safety copy is taken.
+      f.client.authorizeApplicationBackup = async () => {
+        f.docker.putArchiveStream = async () => {
+          throw new Error("no space left");
+        };
+        return authorizeApplicationBackup();
+      };
+
+      await runtime.run(task);
+
+      const result = f.results.at(-1)!;
+      expect(result.ok).toBe(false);
+      expect(result.recoveryRequired).toBe(true);
+      expect(result.safety).toMatchObject({ fingerprint: task.expectedFingerprint, payloadBytes: received.bytes });
+    });
   });
   it("refuses unlimited shutdown grace before stopping writers", async () => {
     const f = setup(),
@@ -506,6 +585,52 @@ describe("application writer orchestration", () => {
       await app.run(bootTask(fixture));
       return fixture.results.at(-1)!;
     };
+
+    // The mounts its boot was made with: the copies are in source order, one (index 0) and two (index 1).
+    const bootMounts = (fixture: ReturnType<typeof setup>) =>
+      [...fixture.created].find(([name]) => name.startsWith(APPLICATION_BOOT_DRILL.containerPrefix))?.[1];
+    const clone = (fixture: ReturnType<typeof setup>, index: number) =>
+      `autoheal-application-drill-${fixture.task.id}-${index}`;
+
+    it("mounts only the application's own data, at its own paths, never a copy only another service uses", async () => {
+      const fixture = setup();
+      await booted(fixture);
+      // a mounts one at /data/0; c mounts two at /data/0 too, which a's boot must not get.
+      expect(bootMounts(fixture)).toEqual([{ Type: "volume", Source: clone(fixture, 0), Target: "/data/0" }]);
+    });
+
+    it("mounts one copy at each path the application has it, and the other service's data at its own path", async () => {
+      const aliased = setup();
+      const a = aliased.containers.get("id-a")!;
+      a.Mounts = [...a.Mounts!, { ...a.Mounts![0]!, Destination: "/data/1" }];
+      await booted(aliased);
+      expect(bootMounts(aliased)).toEqual([
+        { Type: "volume", Source: clone(aliased, 0), Target: "/data/0" },
+        { Type: "volume", Source: clone(aliased, 0), Target: "/data/1" },
+      ]);
+
+      const other = setup();
+      other.task.definition = { ...other.task.definition, containerName: "c" };
+      await booted(other);
+      expect(bootMounts(other)).toEqual([{ Type: "volume", Source: clone(other, 1), Target: "/data/0" }]);
+    });
+
+    it("finds the SQLite file in the application's own copy, where another service has other data at that path", async () => {
+      const fixture = setup();
+      fixture.task.definition = {
+        ...fixture.task.definition,
+        containerName: "c",
+        sqlite: { mountTarget: "/data/0", path: "app.db" },
+      };
+      await booted(fixture);
+      expect(JSON.parse(fixture.inputs.at(-1)!)).toMatchObject({ index: 1 });
+
+      const nowhere = setup();
+      nowhere.task.definition = { ...nowhere.task.definition, sqlite: { mountTarget: "/nowhere", path: "app.db" } };
+      const result = await booted(nowhere);
+      expect(result.ok).toBe(false);
+      expect(result.boot?.problem).toContain(APPLICATION_BOOT_TEXT.sqliteUnmapped("/nowhere"));
+    });
 
     it("starts the application on clones, says it did, leaves nothing, and touches nothing live", async () => {
       const fixture = setup();

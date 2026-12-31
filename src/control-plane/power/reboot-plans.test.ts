@@ -12,7 +12,7 @@ import {
 import { EVERY_RUNNER_CAPABILITY, heartbeatWith, hostHealth, hostMetrics } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView, type TaskSummaryView } from "../../shared/api.js";
-import { HOST_KIND, HTTP_HEADERS, JOB_ACTION, JOB_OUTCOMES } from "../../shared/constants.js";
+import { HOST_KIND, HTTP_HEADERS, JOB_ACTION, JOB_OUTCOMES, MILLISECONDS_PER_DAY } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type PackageFacts, type WorkResponse } from "../../shared/protocol.js";
 import type { ProbeView } from "../../shared/probes.js";
 import {
@@ -41,6 +41,7 @@ const PACKAGES: PackageFacts = {
   recentChanges: [],
 };
 const MINUTE = 60_000;
+const DAY = MILLISECONDS_PER_DAY;
 // What a host says of how long it has been up: a day on the boot it was enrolled on, moments on any since.
 const UP_A_DAY_SECONDS = 86_400;
 const JUST_BOOTED_SECONDS = 5;
@@ -137,6 +138,85 @@ describe("a plan of reboots across three hosts", () => {
   afterEach(async () => {
     await world.plane.app.close();
     await world.plane.runnerApp.close();
+  });
+
+  describe("a reboot the plan asked for, collected only later", () => {
+    it("is not handed out once too few of the other hosts still report, and the plan pauses saying so", async () => {
+      await approve();
+      tick();
+      expect(await statuses()).toEqual(["asked", "waiting", "waiting"]);
+
+      // A minute on, the first host comes for its work, and one of the other two has gone quiet meanwhile.
+      later(MINUTE + 1000);
+      await report(0);
+      await report(1);
+      expect(await take(0)).toEqual([]);
+
+      const [job] = rebootJobs();
+      expect(job).toMatchObject({ status: "failed", deliveredAt: null });
+      expect(job!.outcome).toBe(REBOOT_PLAN_TEXT.tooFew(1, 2, "One"));
+      tick();
+      const paused = await plan();
+      expect(paused.status).toBe("paused");
+      expect(paused.reason).toContain(REBOOT_PLAN_TEXT.tooFew(1, 2, "One"));
+      expect(paused.steps.map(({ status }) => status)).toEqual(["refused", "waiting", "waiting"]);
+    });
+
+    it("is handed out when the others still report", async () => {
+      await approve();
+      tick();
+      later(MINUTE + 1000);
+      await reportAll();
+
+      expect((await take(0)).length).toBe(1);
+      expect(rebootJobs()[0]).toMatchObject({ status: "delivered" });
+    });
+
+    it("is never handed out twice, nor failed after its host has it", async () => {
+      await approve();
+      tick();
+      expect((await take(0)).length).toBe(1);
+
+      later(MINUTE + 1000);
+      await report(0);
+      expect(await take(0)).toEqual([]);
+
+      expect(rebootJobs()).toHaveLength(1);
+      expect(rebootJobs()[0]).toMatchObject({ status: "delivered" });
+    });
+
+    it("holds back only the plan's own reboot, not other work waiting for the same host", async () => {
+      await approve();
+      tick();
+      // Other work for the same host, of no plan: Autoheal's own clearing of unused images.
+      world.plane.services.jobsService.request(
+        { kind: "agent", agent: "autoheal" },
+        world.ids[0]!,
+        "",
+        JOB_ACTION.pruneImages,
+        null,
+      );
+      later(MINUTE + 1000);
+      await report(0);
+
+      const collected = (await runner(0, "GET", RUNNER_ROUTES.work)).json<WorkResponse>().jobs;
+
+      expect(collected.map(({ action }) => action)).toEqual([JOB_ACTION.pruneImages]);
+      expect(rebootJobs()[0]).toMatchObject({ status: "failed", deliveredAt: null });
+    });
+
+    it("leaves a reboot no plan asked for to its own rules, whatever the other hosts do", async () => {
+      const asked = await world.admin.post(apiPath(API_ROUTES.hostActions, { hostId: world.ids[0]! }), {
+        action: "reboot",
+        packages: [],
+      });
+      expect(asked.statusCode, asked.body).toBe(200);
+      // Both other hosts quiet: a plan's reboot would be refused, a person's own is theirs.
+      later(MINUTE + 1000);
+      await report(0);
+
+      expect((await take(0)).length).toBe(1);
+    });
   });
 
   describe("a saved plan this version cannot read", () => {
@@ -618,6 +698,36 @@ describe("a plan of reboots across three hosts", () => {
     expect(after.map(({ title }) => title)).not.toContain(REBOOT_PLAN_TEXT.taskTitle("Kernel updates"));
   });
 
+  it("follows, taken up again long after, the reboot it asked for, which the daily clean-up keeps for it", async () => {
+    const approved = await approve();
+    const [job] = await take(0);
+    await runner(0, "POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: job!.id }), {
+      succeeded: true,
+      outcome: "Rebooting.",
+      output: null,
+    });
+    later(11 * MINUTE);
+    await reportAll([0]);
+    tick();
+    expect((await plan()).status).toBe("paused");
+
+    // Months on, past how long a finished job is kept, the clean-up runs while the plan still waits for a person.
+    later(91 * DAY);
+    world.plane.services.retentionSweep.sweep();
+    expect(rebootJobs()).toHaveLength(1);
+
+    world.boots[0]! += 1;
+    await reportAll();
+    // The sign-in of months ago has long ended: its owner, signed in again, says to carry on.
+    const owner = world.plane.services.databaseHandle.sqlite.prepare("SELECT id FROM users").get() as { id: string };
+    const actor = { userId: owner.id, username: "admin", ip: "127.0.0.1", requestId: "resume-after-months" };
+    world.plane.services.rebootPlans.resume(actor, approved.id);
+    tick();
+    const resumed = world.plane.services.rebootPlans.list()[0]!;
+    expect(resumed.steps[0]!.status).toBe("done");
+    expect(resumed.reason ?? "").not.toContain("can no longer be found");
+  });
+
   it("asks again only after a host really refused", async () => {
     const approved = await approve();
     const [job] = await take(0);
@@ -761,7 +871,13 @@ describe("a plan of reboots across three hosts", () => {
       probeId = made.json<{ id: string }>().id;
     });
     const answering = () =>
-      setProbe({ state: "up", lastCheckedAt: world.plane.clock.now, lastLatencyMilliseconds: 3, lastProblem: null });
+      setProbe({
+        state: "up",
+        lastCheckedAt: world.plane.clock.now,
+        lastAskedAt: world.plane.clock.now,
+        lastLatencyMilliseconds: 3,
+        lastProblem: null,
+      });
 
     it("will not start on a remembered answer, or one that says down", async () => {
       expect((await world.admin.post(REBOOT_PLAN_ROUTES.plans, bodyWith({ probeIds: [probeId] }))).statusCode).toBe(
@@ -792,6 +908,24 @@ describe("a plan of reboots across three hosts", () => {
       answering();
       tick();
       expect((await plan()).steps[0]!.status).toBe("done");
+    });
+
+    it("does not take an answer that came since the return, to a check asked for before it, as proof it is back", async () => {
+      answering();
+      await approve({ probeIds: [probeId] });
+      const askedBeforeTheReboot = world.plane.clock.now;
+      await rebootAndReturn(0);
+      later(MINUTE);
+      await reportAll();
+      // Its answer arrives now, late: what it looked at was there before the host went down.
+      setProbe({ lastCheckedAt: world.plane.clock.now, lastAskedAt: askedBeforeTheReboot });
+      tick();
+      expect((await plan()).steps[0]!.status).toBe("back");
+
+      // And one from before such times were kept is not known to be since either.
+      setProbe({ lastCheckedAt: world.plane.clock.now, lastAskedAt: null });
+      tick();
+      expect((await plan()).steps[0]!.status).toBe("back");
     });
 
     it("pauses when a required check is gone", async () => {

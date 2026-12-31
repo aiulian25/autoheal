@@ -76,7 +76,7 @@ describe("the network watch", () => {
   };
 
   // Reading what `reader` gives, which is a new connection whenever the router's settings change.
-  const watchReading = (reader: () => RouterAdapter) =>
+  const watchReading = (reader: () => RouterAdapter | null) =>
     new NetworkWatch({
       store,
       settings: {
@@ -227,6 +227,49 @@ describe("the network watch", () => {
     }
   });
 
+  it("forgets what it read live once the router is removed, takes nothing from a poll still reading it, and writes no week up", async () => {
+    const THIRD = "00:00:5e:00:53:04";
+    let watched = true;
+    watch = watchReading(() => (watched ? adapter : null));
+    await tick();
+    clients = [client(NAS), client(PHONE)];
+    await tick();
+    expect(findingKeys()).toEqual([`new:${PHONE}`]);
+
+    // Removed while a poll is still reading what the router had then.
+    let release!: () => void;
+    answering = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    clients = [client(NAS), client(PHONE), client(THIRD)];
+    const reading = tick();
+    watched = false;
+    watch.sourceChanged();
+    release();
+    await reading;
+
+    expect(findingKeys()).toEqual([]);
+    expect(watch.overview()).toMatchObject({ connected: false, toLookAt: 0, updates: [] });
+    expect(store.device(THIRD)).toBeUndefined();
+    // What it read before stays, as history.
+    expect(store.device(PHONE)).toBeDefined();
+
+    const notify = vi.fn(async (_title: string, _body: string) => undefined);
+    const ask = vi.fn(async () => ({ content: "{}", server: null }));
+    const review = new NetworkReview({ store, watch, ask, notify, clock: () => now });
+    await tick((7 * DAY) / MINUTE);
+    await review.weekly();
+    expect(review.reports()).toEqual([]);
+    expect(notify).not.toHaveBeenCalled();
+
+    // Set again, it reads afresh.
+    watched = true;
+    watch.sourceChanged();
+    await tick();
+    expect(watch.overview().connected).toBe(true);
+    expect(store.device(THIRD)).toBeDefined();
+  });
+
   it("tells of an outage only once it has lasted", async () => {
     await tick();
     internet = { ...internet, lines: [{ wan: "WAN", up: false, latency: null }] };
@@ -359,7 +402,7 @@ describe("the network watch", () => {
       ["web", false],
       ["ssh", true],
     ]);
-    watch.confirmExposure();
+    watch.confirmExposure(watch.firewall().snapshotAt!);
     expect(findingKeys()).not.toContain("exposure");
     expect(checkOf("rules")).toBe(CHECK_RESULT.passed);
     expect(checkOf("separation")).toBe(CHECK_RESULT.notTested);

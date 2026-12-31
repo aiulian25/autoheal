@@ -1,3 +1,6 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   AuthenticationResponseJSON,
   PublicKeyCredentialCreationOptionsJSON,
@@ -14,7 +17,14 @@ import {
 } from "../../../test/support/control-plane.js";
 import { NEW_ADMIN_PASSWORD, currentCode, fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { SoftwarePasskey } from "../../../test/support/software-passkey.js";
-import { API_ROUTES, apiPath, type PasskeyStatusView, type PasskeyView, type SessionView } from "../../shared/api.js";
+import {
+  API_ROUTES,
+  apiPath,
+  type PasskeyStatusView,
+  type PasskeyView,
+  type SessionView,
+  type SettingsView,
+} from "../../shared/api.js";
 import {
   LOCAL_PUBLIC_BASE_URL,
   LOGIN_FAILURE_REASONS,
@@ -69,6 +79,63 @@ type FirstAnswer = (
   options: PublicKeyCredentialRequestOptionsJSON,
 ) => AuthenticationResponseJSON;
 
+async function closeControlPlane(plane: TestControlPlane) {
+  await plane.app.close();
+  await plane.runnerApp.close();
+  plane.services.databaseHandle.close();
+}
+
+it.each([
+  { site: "the default dashboard", publicBaseUrl: undefined, rpId: PUBLIC_HOST },
+  { site: "HTTPS with a port", publicBaseUrl: "https://dashboard.example.test:8443", rpId: "dashboard.example.test" },
+  { site: "localhost", publicBaseUrl: LOCAL_PUBLIC_BASE_URL, rpId: "localhost" },
+])(
+  "uses one site for passkey enrolment and sign-in after reopening SQLite on $site",
+  async ({ publicBaseUrl, rpId }) => {
+    const databasePath = join(mkdtempSync(join(tmpdir(), "autoheal-passkeys-")), "autoheal.sqlite");
+    const start = () => startTestControlPlane({ databasePath, publicBaseUrl });
+    const origin = publicBaseUrl ?? PUBLIC_ORIGIN;
+    const first = await start();
+    const passkey = new SoftwarePasskey(first.publicOrigin);
+    try {
+      const { client, secret } = await fullySignedInAdmin(first);
+      expect((await client.get(API_ROUTES.settings)).json<SettingsView>().publicBaseUrl).toBe(origin);
+      first.clock.now += NEXT_CODE_MILLISECONDS;
+      const response = await client.post(API_ROUTES.accountPasskeyOptions, {
+        code: currentCode(secret, first.clock.now),
+      });
+      expect(response.raw.req.headers.host).toBe(new URL(origin).host);
+      expect(response.raw.req.headers.origin).toBe(origin);
+      const options = response.json<PublicKeyCredentialCreationOptionsJSON>();
+      expect(options.rp.id).toBe(rpId);
+      const added = await client.post(API_ROUTES.accountPasskeys, {
+        response: passkey.register(options),
+        name: "Laptop",
+      });
+      expect(added.json<PasskeyView>().lastUsedAt).toBeNull();
+      expect((await client.post(API_ROUTES.logout)).statusCode).toBe(204);
+    } finally {
+      await closeControlPlane(first);
+    }
+
+    const reopened = await start();
+    try {
+      reopened.clock.now = first.clock.now + NEXT_CODE_MILLISECONDS;
+      const visitor = reopened.client();
+      const options = (
+        await visitor.post(API_ROUTES.passkeySignInOptions)
+      ).json<PublicKeyCredentialRequestOptionsJSON>();
+      expect(options.rpId).toBe(rpId);
+      const signedIn = await visitor.post(API_ROUTES.passkeySignIn, { response: passkey.signIn(options) });
+      expect(signedIn.statusCode).toBe(200);
+      const listed = (await visitor.get(API_ROUTES.accountPasskeys)).json<PasskeyView[]>();
+      expect(listed).toMatchObject([{ lastUsedAt: reopened.clock.now }]);
+    } finally {
+      await closeControlPlane(reopened);
+    }
+  },
+);
+
 describe("passkeys", () => {
   let controlPlane: TestControlPlane;
   let admin: TestClient;
@@ -82,8 +149,7 @@ describe("passkeys", () => {
   afterEach(async () => {
     afterCheck.signIn = afterCheck.nothing;
     afterCheck.enrol = afterCheck.nothing;
-    await controlPlane.app.close();
-    await controlPlane.runnerApp.close();
+    await closeControlPlane(controlPlane);
   });
 
   // A code from a step not used yet: a code works once.
@@ -108,7 +174,7 @@ describe("passkeys", () => {
     expect((await admin.post(API_ROUTES.accountPasskeyOptions, { code: "000000" })).json()).toMatchObject({
       error: "wrong_code",
     });
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL, { aaguid: GOOGLE_PASSWORD_MANAGER, synced: true });
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin, { aaguid: GOOGLE_PASSWORD_MANAGER, synced: true });
 
     const added = (await enrol(passkey)).json<PasskeyView>();
     expect(added).toMatchObject({
@@ -133,7 +199,7 @@ describe("passkeys", () => {
   });
 
   it("makes the place it signs in from the account's own: guesses elsewhere do not slow the password there", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     await enrol(passkey);
     const passwordFrom = (address: string, password: string) =>
       controlPlane.app.inject({
@@ -154,7 +220,7 @@ describe("passkeys", () => {
   });
 
   it("names one its password manager doesn't name after the browser, and lets you rename and remove it", async () => {
-    const added = (await enrol(new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL))).json<PasskeyView>();
+    const added = (await enrol(new SoftwarePasskey(controlPlane.publicOrigin))).json<PasskeyView>();
     expect(added.name).toBe("Chrome on Linux");
     const path = apiPath(API_ROUTES.accountPasskey, { passkeyId: added.id });
 
@@ -165,7 +231,7 @@ describe("passkeys", () => {
   });
 
   it("refuses an answer that doesn't check out: replayed, late, from elsewhere, or unknown", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     await enrol(passkey);
     const visitor = controlPlane.client();
     const options = (await visitor.post(API_ROUTES.passkeySignInOptions)).json<PublicKeyCredentialRequestOptionsJSON>();
@@ -180,11 +246,14 @@ describe("passkeys", () => {
 
     passkey.traits.origin = "https://autoheal.example.net";
     expect((await signIn(passkey)).statusCode).toBe(401);
-    expect((await signIn(new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL))).statusCode).toBe(401);
+    expect((await signIn(new SoftwarePasskey(controlPlane.publicOrigin))).statusCode).toBe(401);
   });
 
   it.each<[string, FirstAnswer]>([
-    ["from a passkey made elsewhere", (_known, options) => new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL).signIn(options)],
+    [
+      "from a passkey made elsewhere",
+      (_known, options) => new SoftwarePasskey(controlPlane.publicOrigin).signIn(options),
+    ],
     [
       "naming another account",
       (known, options) => {
@@ -194,10 +263,10 @@ describe("passkeys", () => {
     ],
     [
       "the WebAuthn library refuses unread",
-      (known, options) => ({ ...known.signIn(options), rawId: new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL).id }),
+      (known, options) => ({ ...known.signIn(options), rawId: new SoftwarePasskey(controlPlane.publicOrigin).id }),
     ],
   ])("ends a sign-in's challenge with its first answer, even one %s", async (_case, firstAnswer) => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     await enrol(passkey);
     const visitor = controlPlane.client();
     const options = (await visitor.post(API_ROUTES.passkeySignInOptions)).json<PublicKeyCredentialRequestOptionsJSON>();
@@ -210,7 +279,7 @@ describe("passkeys", () => {
   });
 
   it("lets a flood of sign-in starts from one address end only its own, not someone else's sign-in under way", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     await enrol(passkey);
     const visitor = controlPlane.client();
     const options = (await visitor.post(API_ROUTES.passkeySignInOptions)).json<PublicKeyCredentialRequestOptionsJSON>();
@@ -223,12 +292,12 @@ describe("passkeys", () => {
   });
 
   it("ends an enrolment's challenge with its first answer, even one the WebAuthn library refuses unread", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     const options = (
       await admin.post(API_ROUTES.accountPasskeyOptions, { code: freshCode() })
     ).json<PublicKeyCredentialCreationOptionsJSON>();
     const answer = passkey.register(options);
-    const garbled = { ...answer, rawId: new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL).id };
+    const garbled = { ...answer, rawId: new SoftwarePasskey(controlPlane.publicOrigin).id };
     expect((await admin.post(API_ROUTES.accountPasskeys, { response: garbled })).json()).toMatchObject({
       error: "passkey_not_added",
     });
@@ -239,23 +308,25 @@ describe("passkeys", () => {
   });
 
   it("adds none that doesn't check the person, or that answers for another page", async () => {
-    expect((await enrol(new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL, { userVerified: false }))).json()).toMatchObject({
-      error: "passkey_not_added",
-    });
-    const elsewhere = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL, { origin: "https://autoheal.example.net" });
+    expect((await enrol(new SoftwarePasskey(controlPlane.publicOrigin, { userVerified: false }))).json()).toMatchObject(
+      {
+        error: "passkey_not_added",
+      },
+    );
+    const elsewhere = new SoftwarePasskey(controlPlane.publicOrigin, { origin: "https://autoheal.example.net" });
     expect((await enrol(elsewhere)).statusCode).toBe(422);
     expect((await admin.get(API_ROUTES.accountPasskeys)).json()).toEqual([]);
   });
 
   it("keeps the same passkey once, though a device offers it again", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     expect((await enrol(passkey)).statusCode).toBe(200);
     expect((await enrol(passkey)).json()).toMatchObject({ error: "passkey_not_added" });
     expect((await admin.get(API_ROUTES.accountPasskeys)).json<PasskeyView[]>()).toHaveLength(1);
   });
 
   it("stops working while its account may not sign in, and the host's reset-admin removes them", async () => {
-    const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+    const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
     expect((await enrol(passkey)).statusCode).toBe(200);
     const { databaseHandle: handle, auditLog } = controlPlane.services;
     const setStatus = (status: "active" | "deactivated") => handle.database.update(users).set({ status }).run();
@@ -271,14 +342,14 @@ describe("passkeys", () => {
   });
 
   it("keeps passkeys to the address they were made for, and to a name: none at an IP address", async () => {
-    await enrol(new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL));
+    await enrol(new SoftwarePasskey(controlPlane.publicOrigin));
     const { databaseHandle, auditLog, sessions } = controlPlane.services;
     const session = { user: { id: (await admin.get(API_ROUTES.session)).json<SessionView>().user.id } };
 
     const throttle = new LoginThrottle(databaseHandle);
     const moved = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://autoheal.home.lan");
     expect(moved.status()).toEqual({ usable: true });
-    expect(moved.list(session as never)[0]!.otherAddress).toBe("localhost");
+    expect(moved.list(session as never)[0]!.otherAddress).toBe(PUBLIC_HOST);
 
     const atAddress = new PasskeyService(databaseHandle, auditLog, sessions, throttle, "https://192.168.10.83:8443");
     expect(atAddress.status()).toEqual({ usable: false });
@@ -290,7 +361,7 @@ describe("passkeys", () => {
     const removal = (passkey: PasskeyView) => apiPath(API_ROUTES.accountPasskey, { passkeyId: passkey.id });
 
     it("signs no one in with a passkey removed meanwhile, though removing one after leaves its sign-in open", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
       const added = (await enrol(passkey)).json<PasskeyView>();
       once(async () => {
         expect((await admin.delete(removal(added))).statusCode).toBe(204);
@@ -299,7 +370,7 @@ describe("passkeys", () => {
       expect((await signIn(passkey, visitor)).json()).toMatchObject({ error: "passkey_refused" });
       expect((await visitor.get(API_ROUTES.account)).statusCode).toBe(401);
 
-      const kept = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const kept = new SoftwarePasskey(controlPlane.publicOrigin);
       const keptView = (await enrol(kept)).json<PasskeyView>();
       const signedIn = controlPlane.client();
       expect((await signIn(kept, signedIn)).statusCode).toBe(200);
@@ -309,7 +380,7 @@ describe("passkeys", () => {
     });
 
     it("signs no one into an account deactivated meanwhile", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
       expect((await enrol(passkey)).statusCode).toBe(200);
       const { database } = controlPlane.services.databaseHandle;
       once(async () => {
@@ -325,7 +396,7 @@ describe("passkeys", () => {
     });
 
     it("keeps a passkey's count from going back when two of its answers are checked at once: the slower is refused", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
       await enrol(passkey);
       const faster = controlPlane.client();
       once(async () => {
@@ -337,7 +408,7 @@ describe("passkeys", () => {
     });
 
     it("still signs in twice at once with a passkey whose count stays at 0, as many synced ones keep it", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL, { synced: true, countsSignIns: false });
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin, { synced: true, countsSignIns: false });
       await enrol(passkey);
       once(async () => {
         expect((await signIn(passkey)).statusCode).toBe(200);
@@ -347,7 +418,7 @@ describe("passkeys", () => {
     });
 
     it("adds no passkey for a session that ended meanwhile", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
       once(async () => {
         expect((await admin.post(API_ROUTES.logout)).statusCode).toBeLessThan(300);
       }, "enrol");
@@ -359,7 +430,7 @@ describe("passkeys", () => {
     });
 
     it("lets no other session of the account finish an enrolment it did not start", async () => {
-      const passkey = new SoftwarePasskey(LOCAL_PUBLIC_BASE_URL);
+      const passkey = new SoftwarePasskey(controlPlane.publicOrigin);
       const options = (
         await admin.post(API_ROUTES.accountPasskeyOptions, { code: freshCode() })
       ).json<PublicKeyCredentialCreationOptionsJSON>();

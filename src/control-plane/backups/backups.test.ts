@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -87,17 +87,69 @@ describe("backups", () => {
   const SLOW_TEST_MILLISECONDS = 120_000;
 
   it(
-    "keeps the newest local backups only",
+    "keeps the newest local backups only, counting no manifest whose file is gone, and never deleting one",
     async () => {
+      // The oldest of all: a manifest left with no backup file beside it.
+      const orphan = writeOrphan("autoheal-20200101-000000-0badf00d.sqlite.age", 1);
       for (let backup = 0; backup <= BACKUP_RETENTION_COUNT; backup += 1) {
         controlPlane.clock.now += 1_000;
         await backups().create("manual", null);
       }
-      expect(await backups().list()).toHaveLength(BACKUP_RETENTION_COUNT);
+      const listed = await backups().list();
+      expect(listed.filter(({ available }) => available)).toHaveLength(BACKUP_RETENTION_COUNT);
+      expect(listed.filter(({ available }) => !available).map(({ fileName }) => fileName)).toEqual([orphan]);
+      expect(existsSync(join(backups().backupsDirectory, `${orphan}.json`))).toBe(true);
       expect(readdirSync(offbox).filter((name) => name.endsWith(".age"))).toHaveLength(BACKUP_RETENTION_COUNT + 1);
     },
     SLOW_TEST_MILLISECONDS,
   );
+
+  // A manifest as Autoheal writes one, with no backup file beside it.
+  const writeOrphan = (fileName: string, createdAt: number, origin = "scheduled") => {
+    mkdirSync(backups().backupsDirectory, { recursive: true });
+    writeFileSync(
+      join(backups().backupsDirectory, `${fileName}.json`),
+      JSON.stringify({
+        fileName,
+        createdAt,
+        createdBy: "system",
+        origin,
+        schemaVersion: 1,
+        appVersion: "1",
+        sha256: "0".repeat(64),
+        sizeBytes: 1,
+        integrityCheck: "ok",
+        offboxCopied: false,
+      }),
+    );
+    return fileName;
+  };
+
+  it("lists a scheduled backup whose file is gone as not there, keeps it, and makes the backup it does not stand for", async () => {
+    expect(await backupIfDue(backups(), controlPlane.clock.now)).toBe(true);
+    const [made] = await backups().list();
+    rmSync(join(backups().backupsDirectory, made!.fileName));
+
+    expect((await backups().list())[0]).toMatchObject({ fileName: made!.fileName, available: false });
+    expect(await backupIfDue(backups(), controlPlane.clock.now + 60_000)).toBe(true);
+    const listed = await backups().list();
+    expect(listed.filter(({ available }) => available)).toHaveLength(1);
+    expect(listed.find(({ fileName }) => fileName === made!.fileName)?.available).toBe(false);
+    expect(existsSync(join(backups().backupsDirectory, `${made!.fileName}.json`))).toBe(true);
+  });
+
+  it("skips a manifest that does not read as a backup's, or names another file than its own", async () => {
+    const good = await create();
+    const directory = backups().backupsDirectory;
+    writeFileSync(
+      join(directory, "autoheal-20260101-000000-deadbeef.sqlite.age.json"),
+      JSON.stringify({ fileName: good.fileName, createdAt: 1, origin: "scheduled" }),
+    );
+    writeFileSync(join(directory, "autoheal-20260101-000001-feedface.sqlite.age.json"), JSON.stringify({ when: 1 }));
+
+    expect((await backups().list()).map(({ fileName }) => fileName)).toEqual([good.fileName]);
+    expect(existsSync(join(directory, "autoheal-20260101-000000-deadbeef.sqlite.age.json"))).toBe(true);
+  });
 
   it("makes a scheduled backup when the last one is a day old", async () => {
     expect(await backupIfDue(backups(), controlPlane.clock.now)).toBe(true);

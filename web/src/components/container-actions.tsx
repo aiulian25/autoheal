@@ -15,6 +15,7 @@ import {
   CONTAINER_STATE_PAUSED,
   CONTAINER_STATE_RUNNING,
   JOB_ACTION,
+  JOB_EXPIRED,
   JOB_STATUS,
   OLD_CONTAINER_SUFFIX,
   type ContainerAction as AnyContainerAction,
@@ -30,6 +31,50 @@ import { Icon, type IconName } from "./icons.js";
 type ContainerAction = Exclude<AnyContainerAction, typeof JOB_ACTION.checkUpdates>;
 
 export const isWaiting = (job: JobView) => job.status === JOB_STATUS.pending || job.status === JOB_STATUS.delivered;
+
+/**
+ * A job that was accepted, followed by its own id until it ends, however many jobs of its host come after it. `lost`
+ * is why it could not be looked at again, when it could not: what it came to is then not known.
+ */
+export function useFollowedJob(accepted: JobView | null | undefined) {
+  const query = useQuery({
+    queryKey: ["job", accepted?.id],
+    queryFn: () => api<JobView>("GET", apiPath(API_ROUTES.job, { jobId: accepted!.id })),
+    enabled: accepted != null,
+    staleTime: 0,
+    refetchInterval: (latest) =>
+      latest.state.data === undefined || isWaiting(latest.state.data) ? JOB_REFRESH_MILLISECONDS : false,
+  });
+  return { job: accepted == null ? null : (query.data ?? accepted), lost: query.error };
+}
+
+/**
+ * Why a job that was followed did not do what was asked: it failed, it was never taken, or it can no longer be looked
+ * at. Nothing while it is on its way, or once it has succeeded. Nothing here asks for it again.
+ */
+export function JobProblem({ job, lost }: { job: JobView | null; lost: unknown }) {
+  if (lost != null) {
+    return (
+      <div role="alert">
+        <ErrorNotice error={lost} />
+        <p className="small muted">{TEXT.actions.lost}</p>
+      </div>
+    );
+  }
+  if (job === null || isWaiting(job) || job.status === JOB_STATUS.succeeded) return null;
+  if (job.status === JOB_STATUS.expired) {
+    return (
+      <p className="text-danger small" role="alert">
+        {job.outcome ?? JOB_EXPIRED} {TEXT.actions.neverTaken}
+      </p>
+    );
+  }
+  return (
+    <p className="text-danger small" role="alert">
+      {job.outcome ?? TEXT.actions.failedUnsaid}
+    </p>
+  );
+}
 
 export const jobsQuery = (hostId: string, containerName: string) => ({
   queryKey: ["jobs", hostId, containerName],

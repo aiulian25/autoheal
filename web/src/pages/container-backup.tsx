@@ -200,6 +200,9 @@ export function BackupDialog({
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [chosen, setChosen] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  // The backup the restore under way was asked for, kept as it was then: the list is read again when it ends, and
+  // what leads it by then, a safety copy say, is another backup.
+  const [restored, setRestored] = useState<BackupEntry | null>(null);
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
@@ -225,9 +228,11 @@ export function BackupDialog({
     onSuccess: ({ id }) => setJobId(id),
   });
   const restore = useMutation({
-    mutationFn: (id: string) => api<JobView>("POST", apiPath(API_ROUTES.hostBackupRestore, { hostId }), { target, id }),
-    onSuccess: ({ id }) => {
+    mutationFn: ({ id }: BackupEntry) =>
+      api<JobView>("POST", apiPath(API_ROUTES.hostBackupRestore, { hostId }), { target, id }),
+    onSuccess: ({ id }, asked) => {
       setJobId(id);
+      setRestored(asked);
       setChosen(null);
     },
   });
@@ -246,7 +251,7 @@ export function BackupDialog({
   const canUndo = mode === BACKUP_DIALOG.restore && finished && undoTo !== undefined;
   // Three endings, not two: everything back, the data back with its settings deliberately left, and one that could
   // not finish. The middle one is a success, but never a plain tick: its stack still runs what it ran before.
-  const dataOnly = mode === BACKUP_DIALOG.restore && selected?.fromStack === true && selected.hasSettings;
+  const dataOnly = mode === BACKUP_DIALOG.restore && restored?.fromStack === true && restored.hasSettings;
   const toggle = (source: string) => {
     const next = new Set(ticked);
     if (!next.delete(source)) next.add(source);
@@ -329,13 +334,13 @@ export function BackupDialog({
             type="button"
             className="primary"
             disabled={restore.isPending}
-            onClick={() => restore.mutate(selected.id)}
+            onClick={() => restore.mutate(selected)}
           >
             {text.restoreThis}
           </button>
         )}
         {canUndo && (
-          <button type="button" disabled={restore.isPending} onClick={() => restore.mutate(undoTo.id)}>
+          <button type="button" disabled={restore.isPending} onClick={() => restore.mutate(undoTo)}>
             {text.undo}
           </button>
         )}

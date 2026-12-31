@@ -73,6 +73,7 @@ const FIREWALL = {
   logIgnored: null,
   logNameUnresolved: false,
   exposureReadable: true,
+  snapshotAt: 1_700_000_000_000,
 };
 const MAP: NetworkMapView = {
   infrastructure: [
@@ -308,6 +309,8 @@ describe("the network page", () => {
     expect(screen.getByText(text.firewall.checks.outside.not_tested)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: text.firewall.iMadeThis }));
     await waitFor(() => expect(sent[0]?.url).toBe(API_ROUTES.networkFirewallConfirm));
+    // The snapshot it showed, and no other, is what it confirms.
+    expect(sent[0]?.body).toEqual({ snapshotAt: FIREWALL.snapshotAt });
   });
 });
 
@@ -422,6 +425,55 @@ describe("the router's card", () => {
     fireEvent.click(screen.getByRole("button", { name: text.connection.trustConfirm }));
     await waitFor(() => expect(sent).toHaveLength(3));
     expect(sent[2]).toMatchObject({ url: API_ROUTES.routerProbe, body: { trustedCertificate: FINGERPRINT } });
+  });
+
+  describe("says how the router is, apart from whether one was saved", () => {
+    const answering = (url: string, answer: () => Response) => {
+      const fetched = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (asked, init) =>
+        asked === url && (init?.method ?? "GET") === "GET" ? answer() : fetched(asked, init),
+      );
+    };
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
+    const failed = () => new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+
+    it("a saved router that does not answer is not called connected, and says why", async () => {
+      routerConfigured = true;
+      answering(API_ROUTES.network, () => json({ ...OVERVIEW, connected: false, problem: "it did not answer" }));
+      shown(<RouterCard />);
+
+      expect(await screen.findByText(text.connection.notAnswering)).toBeTruthy();
+      expect(screen.queryByText(text.connection.connected)).toBeNull();
+      expect(screen.getByRole("alert").textContent).toBe(text.cannotRead("it did not answer"));
+      expect(screen.getByText("https://192.0.2.1", { selector: ".mono" })).toBeTruthy();
+    });
+
+    it("a saved router whose reading cannot be had is of unknown state, not connected", async () => {
+      routerConfigured = true;
+      answering(API_ROUTES.network, failed);
+      shown(<RouterCard />);
+
+      expect(await screen.findByText(text.connection.unknown)).toBeTruthy();
+      expect(screen.queryByText(text.connection.connected)).toBeNull();
+    });
+
+    it("keeps its card, with the failure and a way to try again, when its settings cannot be read", async () => {
+      let refused = true;
+      const fetched = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (asked, init) =>
+        asked === API_ROUTES.routerSettings && refused ? failed() : fetched(asked, init),
+      );
+      shown(<RouterCard />);
+
+      expect(await screen.findByText(text.connection.settingsUnread)).toBeTruthy();
+      expect(screen.getByRole("alert")).toBeTruthy();
+      expect(screen.queryByText(text.connection.notSetUp)).toBeNull();
+
+      refused = false;
+      fireEvent.click(screen.getByRole("button", { name: text.connection.readAgain }));
+      expect(await screen.findByText(text.connection.notSetUp)).toBeTruthy();
+    });
   });
 
   it("once connected shows no form, and leaves the password out", async () => {

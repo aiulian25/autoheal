@@ -1,8 +1,8 @@
 import { hosts } from "../database/schema.js";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -16,7 +16,13 @@ import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { heartbeatWith, containerSnapshot } from "../../../test/support/inventory.js";
 import { API_ERRORS, API_ROUTES, apiPath, type EnrolledHostView } from "../../shared/api.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
-import { APPLICATION_BACKUP_FILES, HTTP_STATUS, TAR, USER_STATUS_DEACTIVATED } from "../../shared/constants.js";
+import {
+  APPLICATION_BACKUP_FILES,
+  AUDIT_ACTIONS,
+  HTTP_STATUS,
+  TAR,
+  USER_STATUS_DEACTIVATED,
+} from "../../shared/constants.js";
 import { singleEntryArchive } from "../../runner/tar.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import {
@@ -32,6 +38,7 @@ import {
   type ApplicationBackupResult,
 } from "../../shared/application-backups.js";
 import { ApplicationPlansService } from "./application-plans-service.js";
+import { settleDispatchedWork } from "./settle-dispatched-work.js";
 const definition = {
   version: 1,
   name: "Shared fixture",
@@ -108,6 +115,19 @@ describe("durable application backup plans", () => {
   }
   async function captured() {
     return capturedBy(service(), await plan());
+  }
+  // An isolated drill of that very backup, answered by its runner: passed unless told otherwise.
+  async function drilled(planId: string, artifactId: string, ok = true) {
+    const drill = await service().run(person(), planId, { operation: "drill", artifactId, requestKey: randomUUID() });
+    await service().take(host());
+    await service().complete(host(), {
+      id: drill.id,
+      artifactId,
+      ok,
+      message: ok ? "drill passed" : "a file differs from the backup's record",
+      writers: ["app", "worker"],
+      stopped: [],
+    });
   }
   async function capturedBy(backups: ApplicationPlansService, id: string) {
     const run = await backups.run(person(), id, { operation: "capture", requestKey: randomUUID() }),
@@ -305,8 +325,278 @@ describe("durable application backup plans", () => {
     });
   });
 
+  describe("the safety backup a restore takes", () => {
+    const AT_CAPTURE = "a".repeat(64);
+    const AT_RESTORE = "b".repeat(64);
+    const safetyArchive = () =>
+      singleEntryArchive(
+        { name: "payload.age", type: TAR.types.file, mode: 0o600, uid: 0, gid: 0 },
+        Buffer.from("age-encryption.org/v1\nwhat was there before the restore"),
+      );
+    const receiptOf = (archive: Buffer) => ({
+      fingerprint: AT_RESTORE,
+      payloadBytes: archive.length,
+      payloadSha256: createHash("sha256").update(archive).digest("hex"),
+    });
+    // A restore reviewed and accepted, up to where its runner holds the task.
+    async function restoreTaken(planId: string, artifactId: string, fingerprint: string) {
+      await drilled(planId, artifactId);
+      const preview = await service().prepareRestore(person(), "session-a", planId, artifactId);
+      await service().take(host());
+      await service().complete(host(), {
+        id: preview.id,
+        artifactId,
+        ok: true,
+        message: "review",
+        writers: ["app", "worker"],
+        stopped: [],
+        fingerprint,
+      });
+      plane.clock.now += 500;
+      const restore = await service().restore(person(), "session-a", planId, {
+        artifactId,
+        previewRunId: preview.id,
+        requestKey: randomUUID(),
+      });
+      const task = (await service().take(host()))[0]!;
+      return { restore, task };
+    }
+    // The same restore, done by its runner: the safety copy sent, then the result with whatever it says of that copy.
+    async function restored(
+      planId: string,
+      artifactId: string,
+      over: Partial<ApplicationBackupResult> = {},
+      said: (archive: Buffer) => ApplicationBackupResult["safety"] = receiptOf,
+    ) {
+      const { restore, task } = await restoreTaken(planId, artifactId, AT_CAPTURE);
+      const archive = safetyArchive();
+      await service().upload(host(), restore.id, task.safetyArtifactId!, Readable.from([archive]));
+      const safety = said(archive);
+      await service().complete(host(), {
+        id: restore.id,
+        artifactId,
+        ok: true,
+        message: "restored",
+        writers: ["app", "worker"],
+        stopped: [],
+        fingerprint: AT_RESTORE,
+        restored: true,
+        ...(safety === undefined ? {} : { safety }),
+        ...over,
+      });
+      return task.safetyArtifactId!;
+    }
+    const artifactOf = (id: string) =>
+      service()
+        .view()
+        .artifacts.find((artifact) => artifact.id === id)!;
+    async function planKeeping(retain: number) {
+      const response = await admin.post(API_ROUTES.applicationBackups, {
+        hostId,
+        definition: { ...definition, retain },
+        enabled: true,
+      });
+      expect(response.statusCode).toBe(200);
+      return service().view().plans[0]!.id;
+    }
+
+    it("can be reviewed and restored like a capture, from what its runner said it copied", async () => {
+      const { id, task } = await captured();
+
+      const safetyId = await restored(id, task.artifactId);
+
+      expect(artifactOf(safetyId)).toMatchObject({ status: "ready", restorable: true, retained: false });
+      expect(artifactOf(safetyId).verifiedAt).not.toBeNull();
+      const back = await restoreTaken(id, safetyId, AT_RESTORE);
+      expect(back.task).toMatchObject({ operation: "restore", artifactId: safetyId, expectedFingerprint: AT_RESTORE });
+    });
+
+    it("is not restored against what the first backup was copied from", async () => {
+      const { id, task } = await captured();
+      const safetyId = await restored(id, task.artifactId);
+
+      await expect(restoreTaken(id, safetyId, AT_CAPTURE)).rejects.toThrow();
+    });
+
+    it("keeps its record when the restore fails after it was taken", async () => {
+      const { id, task } = await captured();
+
+      const safetyId = await restored(id, task.artifactId, { ok: false, recoveryRequired: true, restored: false });
+
+      expect(artifactOf(safetyId)).toMatchObject({ status: "ready", restorable: true, retained: true });
+    });
+
+    it.each([
+      ["says nothing of it, as one from before did not", () => undefined],
+      ["speaks of another file", (archive: Buffer) => ({ ...receiptOf(archive), payloadSha256: "c".repeat(64) })],
+    ])("is kept but offered for no restore when its runner %s", async (_what, said) => {
+      const { id, task } = await captured();
+
+      const safetyId = await restored(id, task.artifactId, {}, said);
+
+      expect(artifactOf(safetyId)).toMatchObject({ status: "ready", restorable: false });
+      await expect(restoreTaken(id, safetyId, AT_RESTORE)).rejects.toThrow();
+    });
+
+    it("takes the one slot of a plan that keeps one, being as good to restore as the backup before it", async () => {
+      const { task } = await capturedBy(service(), await planKeeping(1));
+
+      const safetyId = await restored(service().view().plans[0]!.id, task.artifactId);
+
+      expect(artifactOf(safetyId)).toMatchObject({ status: "ready", restorable: true });
+      expect(artifactOf(task.artifactId).status).toBe("failed");
+    });
+
+    it("does not cost a plan that keeps one its only backup that can be restored", async () => {
+      const { task } = await capturedBy(service(), await planKeeping(1));
+
+      const safetyId = await restored(service().view().plans[0]!.id, task.artifactId, {}, () => undefined);
+
+      expect(artifactOf(safetyId)).toMatchObject({ status: "ready", restorable: false });
+      expect(artifactOf(task.artifactId)).toMatchObject({ status: "ready", restorable: true });
+    });
+  });
+
+  describe("a copy retained for recovery after the database was put back", () => {
+    const sqlite = () => plane.services.databaseHandle.sqlite;
+    const settle = () => settleDispatchedWork(plane.services.databaseHandle, plane.clock.now, "Ended by a restore.");
+    const artifactOfRun = (runId: string) =>
+      service()
+        .view()
+        .artifacts.find(
+          ({ id }) =>
+            id ===
+            (
+              sqlite().prepare("SELECT artifact_id AS id FROM application_backup_runs WHERE id=?").get(runId) as {
+                id: string;
+              }
+            ).id,
+        )!;
+    const reservedArtifacts = () =>
+      (
+        sqlite().prepare("SELECT count(*) AS n FROM application_backup_artifacts WHERE status='pending'").get() as {
+          n: number;
+        }
+      ).n;
+    // A capture asked for and never taken, as a restored database finds it: its copy pinned, the run ended.
+    async function queuedThenRestored() {
+      const id = await plan();
+      const run = await service().run(person(), id, { operation: "capture", requestKey: randomUUID() });
+      settle();
+      return run.id;
+    }
+
+    it("keeps its reserved room until a person releases it, then gives the room back, and says who did", async () => {
+      const runId = await queuedThenRestored();
+      const pinned = artifactOfRun(runId);
+      expect(pinned).toMatchObject({ retained: true, releasable: true, payloadBytes: null });
+      expect(reservedArtifacts()).toBe(1);
+
+      await service().release(person(), pinned.id);
+
+      expect(artifactOfRun(runId)).toMatchObject({ retained: false, releasable: false, status: "failed" });
+      expect(reservedArtifacts()).toBe(0);
+      const said = sqlite()
+        .prepare("SELECT actor_label AS who, details_json AS details FROM audit_events WHERE action=?")
+        .get(AUDIT_ACTIONS.applicationBackupReleased) as { who: string; details: string };
+      expect(said.who).toBe("admin");
+      expect(JSON.parse(said.details)).toEqual({ artifactId: pinned.id, hadData: false });
+    });
+
+    it("is not released while the run it was kept for still needs recovery", async () => {
+      const { id, task } = await captured();
+      // A drill its runner had taken when the database was put back: what it did is not known here.
+      const drill = await service().run(person(), id, {
+        operation: "drill",
+        artifactId: task.artifactId,
+        requestKey: randomUUID(),
+      });
+      await service().take(host());
+      settle();
+      const kept = service()
+        .view()
+        .artifacts.filter(({ retained }) => retained);
+      expect(kept.map(({ id: keptId, releasable }) => [keptId, releasable])).toEqual([[task.artifactId, false]]);
+
+      await expect(service().release(person(), task.artifactId)).rejects.toMatchObject({
+        code: API_ERRORS.applicationBackupRecoveryRequired,
+      });
+      expect(
+        service()
+          .view()
+          .runs.find(({ id: runId }) => runId === drill.id)!.status,
+      ).toBe("recovery-required");
+    });
+
+    it("refuses to release a copy that is not retained", async () => {
+      const { task } = await captured();
+
+      await expect(service().release(person(), task.artifactId)).rejects.toMatchObject({
+        code: API_ERRORS.applicationBackupInvalid,
+      });
+    });
+  });
+
+  describe("a live restore, and its review, of a backup with no passed drill of its own", () => {
+    const refused = { code: API_ERRORS.applicationBackupNotDrilled };
+    const review = (planId: string, artifactId: string) =>
+      service().prepareRestore(person(), "session-a", planId, artifactId);
+
+    it("is refused before anything is handed to the runner, and goes ahead once that backup's drill has passed", async () => {
+      const { id, task } = await captured();
+
+      await expect(review(id, task.artifactId)).rejects.toMatchObject(refused);
+      expect(await service().take(host())).toEqual([]);
+
+      await drilled(id, task.artifactId);
+      const accepted = await review(id, task.artifactId);
+      expect(await service().take(host())).toMatchObject([{ id: accepted.id, operation: "preview" }]);
+    });
+
+    it("is refused after a drill that failed", async () => {
+      const { id, task } = await captured();
+      await drilled(id, task.artifactId, false);
+
+      await expect(review(id, task.artifactId)).rejects.toMatchObject(refused);
+    });
+
+    it("is refused on the strength of another backup's drill", async () => {
+      const { id, task: first } = await captured();
+      const { task: second } = await capturedBy(service(), id);
+      await drilled(id, first.artifactId);
+
+      await expect(review(id, second.artifactId)).rejects.toMatchObject(refused);
+    });
+
+    it("is refused at the last step too, should the mark be gone by then", async () => {
+      const { id, task } = await captured();
+      await drilled(id, task.artifactId);
+      const preview = await review(id, task.artifactId);
+      await service().take(host());
+      await service().complete(host(), {
+        id: preview.id,
+        artifactId: task.artifactId,
+        ok: true,
+        message: "review",
+        writers: ["app", "worker"],
+        stopped: [],
+        fingerprint: "a".repeat(64),
+      });
+      plane.services.databaseHandle.sqlite.prepare("UPDATE application_backup_artifacts SET last_drill_at=NULL").run();
+
+      await expect(
+        service().restore(person(), "session-a", id, {
+          artifactId: task.artifactId,
+          previewRunId: preview.id,
+          requestKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject(refused);
+    });
+  });
+
   it("requires one fresh session-bound app writer preview before queuing live restoration", async () => {
     const { id, task } = await captured();
+    await drilled(id, task.artifactId);
     const preview = await service().prepareRestore(person(), "session-a", id, task.artifactId);
     const delivered = (await service().take(host()))[0]!;
     expect(delivered.operation).toBe("preview");
@@ -351,6 +641,81 @@ describe("durable application backup plans", () => {
       Buffer.from("plaintext application file contents should never be accepted"),
     );
     await expect(service().upload(host(), run.id, task.artifactId, Readable.from([archive]))).rejects.toThrow();
+  });
+  it("ends a restore review whose answer never came, and takes a fresh one", async () => {
+    const { id, task } = await captured();
+    const sqlite = plane.services.databaseHandle.sqlite;
+    await drilled(id, task.artifactId);
+    const review = await service().prepareRestore(person(), "session-a", id, task.artifactId);
+    expect(await service().take(host())).toMatchObject([{ id: review.id, operation: "preview" }]);
+    plane.clock.now += APPLICATION_BACKUPS.taskMilliseconds + 1;
+
+    expect(
+      service()
+        .view()
+        .runs.find((run) => run.id === review.id),
+    ).toMatchObject({
+      status: APPLICATION_BACKUP_RUN_STATUS.failed,
+      result: null,
+      failure: APPLICATION_BACKUP_FAILURE.reviewUnanswered,
+    });
+    sqlite.prepare("UPDATE hosts SET last_heartbeat_at=? WHERE id=?").run(plane.clock.now, hostId);
+    await expect(
+      service().restore(person(), "session-a", id, {
+        artifactId: task.artifactId,
+        previewRunId: review.id,
+        requestKey: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    const again = await service().prepareRestore(person(), "session-a", id, task.artifactId);
+    expect(await service().take(host())).toMatchObject([{ id: again.id, operation: "preview" }]);
+
+    // One left waiting for a person, as a dashboard restore or an earlier version leaves a review, ends too.
+    sqlite
+      .prepare("UPDATE application_backup_runs SET status=? WHERE id=?")
+      .run(APPLICATION_BACKUP_RUN_STATUS.recoveryRequired, again.id);
+    expect(
+      service()
+        .view()
+        .runs.find((run) => run.id === again.id),
+    ).toMatchObject({
+      status: APPLICATION_BACKUP_RUN_STATUS.failed,
+      failure: APPLICATION_BACKUP_FAILURE.reviewUnanswered,
+    });
+  });
+  it("lists a run that waits for a person however many runs came after it, on any host", async () => {
+    const id = await plan();
+    const run = await service().run(person(), id, { operation: "capture", requestKey: randomUUID() });
+    await service().take(host());
+    plane.clock.now += APPLICATION_BACKUPS.taskMilliseconds + 1;
+    const other = (await admin.post(API_ROUTES.hosts, { label: "Birch" })).json<EnrolledHostView>().host.id;
+    const sqlite = plane.services.databaseHandle.sqlite;
+    const otherPlan = randomUUID();
+    sqlite
+      .prepare(
+        "INSERT INTO application_backup_plans(id,host_id,revision,definition_json,enabled,next_due_at,created_at,updated_at) VALUES(?,?,1,?,0,NULL,?,?)",
+      )
+      .run(otherPlan, other, JSON.stringify(definition), plane.clock.now, plane.clock.now);
+    const finished = sqlite.prepare(
+      "INSERT INTO application_backup_runs(id,plan_id,host_id,operation,status,task_json,request_key,created_at,finished_at) VALUES(?,?,?,?,?,'{}',?,?,?)",
+    );
+    for (let newer = 1; newer <= APPLICATION_BACKUPS.runsListed + 1; newer += 1) {
+      const at = plane.clock.now + newer;
+      finished.run(
+        randomUUID(),
+        otherPlan,
+        other,
+        APPLICATION_BACKUP_OPERATION.capture,
+        APPLICATION_BACKUP_RUN_STATUS.succeeded,
+        randomUUID(),
+        at,
+        at,
+      );
+    }
+
+    const runs = service().view().runs;
+    expect(runs).toHaveLength(APPLICATION_BACKUPS.runsListed + 1);
+    expect(runs.at(-1)).toMatchObject({ id: run.id, status: APPLICATION_BACKUP_RUN_STATUS.recoveryRequired });
   });
   it("turns a lost claim into explicit recovery and rejects a late result from the previous attempt", async () => {
     const id = await plan();
@@ -455,6 +820,80 @@ describe("durable application backup plans", () => {
     const run = await preparing;
     expect(await service().take(host())).toMatchObject([{ id: run.id, operation: "capture" }]);
   });
+  it("ends at start a run the dashboard was still preparing when it stopped, frees its host, and lets its unused key go", async () => {
+    const id = await plan();
+    const settings = {
+      dataDirectory: mkdtempSync(join(tmpdir(), "autoheal-data-")),
+      offboxBackupDirectory: null,
+      backupPassphrase: TEST_BACKUP_PASSPHRASE,
+    };
+    const sqlite = plane.services.databaseHandle.sqlite;
+    // Two runs as a stop between a run's row and its task leaves them: one before its key was made, one after.
+    const placeholder = (createdAt: number) => {
+      const runId = randomUUID();
+      sqlite
+        .prepare(
+          "INSERT INTO application_backup_runs(id,plan_id,host_id,operation,status,task_json,request_key,created_at) VALUES(?,?,?,'capture','queued','{}',?,?)",
+        )
+        .run(runId, id, hostId, randomUUID(), createdAt);
+      return runId;
+    };
+    const keyless = placeholder(plane.clock.now - 2000);
+    const keyed = placeholder(plane.clock.now - 1000);
+    const artifactId = randomUUID();
+    sqlite
+      .prepare(
+        "INSERT INTO application_backup_artifacts(id,plan_id,host_id,capture_run_id,key_ciphertext,recipient,status,created_at) VALUES(?,?,?,?,'c2VhbGVk','age1recipient','pending',?)",
+      )
+      .run(artifactId, id, hostId, keyed, plane.clock.now - 1000);
+    const keyFile = join(
+      settings.dataDirectory,
+      APPLICATION_BACKUP_FILES.directory,
+      `${artifactId}${APPLICATION_BACKUP_FILES.keySuffix}`,
+    );
+    mkdirSync(dirname(keyFile), { recursive: true });
+    writeFileSync(keyFile, "sealed");
+    await expect(service().run(person(), id, { operation: "capture", requestKey: randomUUID() })).rejects.toThrow(
+      API_ERRORS.applicationBackupBusy,
+    );
+
+    // The dashboard starts again on the same database.
+    const reopened = new ApplicationPlansService(
+      plane.services.databaseHandle,
+      settings,
+      { wake: () => {} },
+      plane.services.auditLog,
+      () => plane.clock.now,
+    );
+    reopened.endInterrupted();
+
+    const runs = reopened.view().runs;
+    for (const runId of [keyless, keyed]) {
+      expect(runs.find((each) => each.id === runId)).toMatchObject({
+        status: "failed",
+        result: null,
+        failure: APPLICATION_BACKUP_FAILURE.interrupted,
+      });
+    }
+    await expect(reopened.take(host())).resolves.toEqual([]);
+    // The usual clean-up lets go the key no runner was ever given.
+    await reopened.schedule();
+    expect(
+      sqlite
+        .prepare("SELECT status, key_ciphertext AS key FROM application_backup_artifacts WHERE id=?")
+        .get(artifactId),
+    ).toEqual({ status: "failed", key: "" });
+    expect(existsSync(keyFile)).toBe(false);
+    const fresh = await reopened.run(person(), id, { operation: "capture", requestKey: randomUUID() });
+    expect(await reopened.take(host())).toMatchObject([{ id: fresh.id, operation: "capture" }]);
+  });
+  it("leaves a run this dashboard is preparing now to finish", async () => {
+    const id = await plan();
+    const preparing = service().run(person(), id, { operation: "capture", requestKey: randomUUID() });
+    service().endInterrupted();
+    const run = await preparing;
+    expect(await service().take(host())).toMatchObject([{ id: run.id, operation: "capture" }]);
+  });
   it("ends a run nobody collected once its window has passed, poll or none, and lets its key go", async () => {
     const id = await plan();
     const run = await service().run(person(), id, { operation: "capture", requestKey: randomUUID() });
@@ -548,6 +987,7 @@ describe("durable application backup plans", () => {
       definition: { ...definition, containerName: "other" },
       enabled: true,
     });
+    await drilled(id, task.artifactId);
     const preview = await service().prepareRestore(person(), "same-session", id, task.artifactId);
     await service().take(host());
     await service().complete(host(), {
@@ -569,6 +1009,7 @@ describe("durable application backup plans", () => {
   });
   it("keeps a failed restore resumable even when no writer was originally running", async () => {
     const { id, task } = await captured();
+    await drilled(id, task.artifactId);
     const preview = await service().prepareRestore(person(), "empty-running-set", id, task.artifactId);
     await service().take(host());
     await service().complete(host(), {

@@ -52,7 +52,14 @@ export type DeliveryResource = (typeof DELIVERY_RESOURCE)[keyof typeof DELIVERY_
 export interface DeliveryContext {
   resolved?: boolean;
   key: string;
-  kind: "task_opened" | "task_reopened" | "task_resolved" | "incident_handled" | "incident_cleared";
+  kind:
+    | "task_opened"
+    | "task_reopened"
+    | "task_resolved"
+    | "incident_handled"
+    | "incident_cleared"
+    // The weekly network report: no alert, but routed, held through quiet hours and tried again like one.
+    | "network_report";
   resourceKind: DeliveryResource;
   resourceId: string | null;
   hostId?: string | null;

@@ -16,6 +16,7 @@ import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import {
   API_ROUTES,
   apiPath,
+  TIMELINE_ENTRY,
   type ContainerUsageView,
   type ContainerView,
   type EnrolledHostView,
@@ -217,6 +218,43 @@ describe("the inventory", () => {
     await report("Alder", heartbeatWith({ containers: [database("bbbbbbbbbbbb", "postgres:17")] }));
     const kept = controlPlane.services.inventoryService.changes(hostId, { limit: 10 });
     expect(kept.map((change) => [change.kind, change.containerName])).toEqual([["removed", "paperless"]]);
+  });
+
+  it("stops showing a silent or revoked host's changes after two weeks, and the clean-up removes them", async () => {
+    const { inventoryService, containerTimeline, search, retentionSweep, databaseHandle } = controlPlane.services;
+    const ids: string[] = [];
+    for (const label of ["Alder", "Mini"]) {
+      await report(label, heartbeatWith({ containers: [] }));
+      ids.push((await host(label)).id);
+    }
+    controlPlane.clock.now += METRICS_INTERVAL_MILLISECONDS;
+    for (const label of ["Alder", "Mini"]) await report(label, heartbeatWith({ containers: [containerSnapshot()] }));
+    await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: ids[1]! }));
+    const shown = () =>
+      ids.map((hostId) => ({
+        journal: inventoryService.changes(hostId, { limit: 10 }).length,
+        timeline: containerTimeline.of(hostId, "paperless").filter((entry) => entry.kind === TIMELINE_ENTRY.change)
+          .length,
+        search: search.search({ q: "paperless", hostId }).results.filter((result) => result.kind === "change").length,
+      }));
+    const stored = () =>
+      (databaseHandle.sqlite.prepare("SELECT count(*) AS rows FROM host_changes").get() as { rows: number }).rows;
+    const each = { journal: 1, timeline: 1, search: 1 };
+    expect(shown()).toEqual([each, each]);
+
+    // Neither host reports again: one fell silent, the other was revoked.
+    controlPlane.clock.now += HOST_CHANGE_RETENTION_MILLISECONDS + 1;
+    const none = { journal: 0, timeline: 0, search: 0 };
+    expect(shown()).toEqual([none, none]);
+    expect(stored()).toBe(2);
+
+    expect(retentionSweep.sweep()).toMatchObject({ hostChanges: 2 });
+    expect(stored()).toBe(0);
+    // What each host last reported is not part of the journal, and stays.
+    const reported = databaseHandle.sqlite.prepare(
+      "SELECT count(*) AS hosts FROM hosts WHERE containers_json LIKE '%paperless%'",
+    );
+    expect(reported.get()).toEqual({ hosts: 2 });
   });
 
   it("keeps the last health when a report could not read it", async () => {

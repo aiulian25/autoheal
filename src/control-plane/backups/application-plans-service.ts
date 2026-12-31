@@ -115,6 +115,15 @@ interface ArtifactRow {
   retained_by_run_id: string | null;
 }
 const invalid = () => new DomainError(API_ERRORS.applicationBackupInvalid);
+const NEEDS_PASSED_DRILL: readonly ApplicationBackupOperation[] = [
+  APPLICATION_BACKUP_OPERATION.preview,
+  APPLICATION_BACKUP_OPERATION.restore,
+];
+/** The writers a backup was copied from, as its runner said then: null where none is on record. */
+function captureFingerprintOf(artifact: Pick<ArtifactRow, "metadata_json">): string | null {
+  const recorded = JSON.parse(artifact.metadata_json ?? "{}") as { result?: { fingerprint?: string } };
+  return recorded.result?.fingerprint ?? null;
+}
 // A run's task until its key is made and the task written: never handed to a runner.
 const UNWRITTEN_TASK = "{}";
 // Where an artifact's files live under a backup folder: its encrypted payload and its sealed key.
@@ -173,19 +182,50 @@ export class ApplicationPlansService {
   }
   private expireClaims() {
     const now = this.clock();
+    const claimedBefore = now - APPLICATION_BACKUPS.taskMilliseconds;
+    // A restore review only reads: one whose answer never came, or one left waiting for a person, ends, and the restore
+    // is reviewed again. Any other may have been cut off in the middle of a write, so it waits for a person.
     this.db
-      .prepare("UPDATE application_backup_runs SET status=? WHERE status=? AND claimed_at<=?")
+      .prepare(
+        "UPDATE application_backup_runs SET status=?,failure=?,finished_at=? WHERE operation=? AND (status=? OR (status=? AND claimed_at<=?))",
+      )
       .run(
+        APPLICATION_BACKUP_RUN_STATUS.failed,
+        APPLICATION_BACKUP_FAILURE.reviewUnanswered,
+        now,
+        APPLICATION_BACKUP_OPERATION.preview,
         APPLICATION_BACKUP_RUN_STATUS.recoveryRequired,
         APPLICATION_BACKUP_RUN_STATUS.running,
-        now - APPLICATION_BACKUPS.taskMilliseconds,
+        claimedBefore,
       );
+    this.db
+      .prepare("UPDATE application_backup_runs SET status=? WHERE status=? AND claimed_at<=?")
+      .run(APPLICATION_BACKUP_RUN_STATUS.recoveryRequired, APPLICATION_BACKUP_RUN_STATUS.running, claimedBefore);
     // A queued run its runner did not collect in time ends here too, whether or not that runner ever asks again. One
     // still being prepared has no task, so no window, yet: the comparison leaves it alone.
     const uncollected = this.db
       .prepare("SELECT id FROM application_backup_runs WHERE status=? AND json_extract(task_json,'$.expiresAt')<=?")
       .all(APPLICATION_BACKUP_RUN_STATUS.queued, now) as { id: string }[];
     for (const { id } of uncollected) this.fail(id, APPLICATION_BACKUP_FAILURE.expired);
+  }
+  /**
+   * At start: a run the dashboard was still preparing when it stopped has no writer any more. It never had a task, so no
+   * runner can have it: it ends, freeing its host, and the next clean-up lets its unused key go. One this dashboard is
+   * preparing now is left to finish.
+   */
+  endInterrupted() {
+    this.db
+      .prepare(
+        "UPDATE application_backup_runs SET status=?,failure=?,finished_at=? WHERE status=? AND task_json=? AND plan_id NOT IN (SELECT value FROM json_each(?))",
+      )
+      .run(
+        APPLICATION_BACKUP_RUN_STATUS.failed,
+        APPLICATION_BACKUP_FAILURE.interrupted,
+        this.clock(),
+        APPLICATION_BACKUP_RUN_STATUS.queued,
+        UNWRITTEN_TASK,
+        JSON.stringify([...this.writing]),
+      );
   }
   /** Ends a run its runner never got, keeping why: no report from the runner will say. */
   private fail(runId: string, failure: ApplicationBackupFailure) {
@@ -205,8 +245,13 @@ export class ApplicationPlansService {
       enabled: !!p.enabled,
       nextDueAt: p.next_due_at,
     }));
+    // The newest, and every one still open however many came after it: one that waits for a person stays in reach.
     const runs = (
-      this.db.prepare("SELECT * FROM application_backup_runs ORDER BY created_at DESC LIMIT 100").all() as RunRow[]
+      this.db
+        .prepare(
+          "SELECT * FROM application_backup_runs WHERE status IN (SELECT value FROM json_each(?)) OR id IN (SELECT id FROM application_backup_runs ORDER BY created_at DESC LIMIT ?) ORDER BY created_at DESC",
+        )
+        .all(OPEN_RUNS, APPLICATION_BACKUPS.runsListed) as RunRow[]
     ).map((r) => ({
       id: r.id,
       planId: r.plan_id,
@@ -235,6 +280,8 @@ export class ApplicationPlansService {
       bootVerifiedAt: a.boot_verified_at,
       imageId: a.image_id,
       retained: !!a.retained_by_run_id,
+      releasable: !!a.retained_by_run_id && !this.stillNeeded(a),
+      restorable: captureFingerprintOf(a) !== null,
     }));
     return {
       plans,
@@ -387,6 +434,11 @@ export class ApplicationPlansService {
       )
         throw invalid();
       if (input.operation !== APPLICATION_BACKUP_OPERATION.capture && !artifact) throw invalid();
+      // A live restore, and the review that leads to one, only of a backup whose own isolated drill passed: another
+      // backup's drill, or one that failed, is no proof of this one. The runner checks it again before it stops
+      // anything, whatever is on record here.
+      if (NEEDS_PASSED_DRILL.includes(input.operation) && artifact?.last_drill_at == null)
+        throw new DomainError(API_ERRORS.applicationBackupNotDrilled);
       // Only for a plan that asked for it, as starting an application is not safe for every application.
       if (input.operation === APPLICATION_BACKUP_OPERATION.bootDrill && (!definition.bootDrill || !artifact?.image_id))
         throw invalid();
@@ -745,16 +797,79 @@ export class ApplicationPlansService {
       const bootedHealthy = result.boot?.readiness === APPLICATION_BOOT_READINESS.healthy;
       if (result.ok && run.operation === APPLICATION_BACKUP_OPERATION.bootDrill && bootedHealthy)
         this.db.prepare("UPDATE application_backup_artifacts SET boot_verified_at=? WHERE id=?").run(now, artifact.id);
-      if (run.safety_artifact_id)
+      if (run.safety_artifact_id) {
         this.db
           .prepare(
             "UPDATE application_backup_artifacts SET status=CASE WHEN payload_bytes IS NULL THEN status ELSE ? END,retained_by_run_id=? WHERE id=?",
           )
           .run(APPLICATION_BACKUP_ARTIFACT_STATUS.ready, result.ok ? null : run.id, run.safety_artifact_id);
+        this.recordSafetyCapture(this.artifact(run.safety_artifact_id), expectedTask, result, now);
+      }
     })();
     await this.retention(run.plan_id);
     await this.cleanupFailed();
     return { ok: true };
+  }
+  /**
+   * What the runner says its safety copy was taken from, kept with the copy as a capture's is, so that it can be
+   * reviewed and restored like one. Only what the runner said, and only where it is of the very file received: a
+   * copy with no such word, as from a runner of before, stays a file to recover by hand.
+   */
+  private recordSafetyCapture(
+    safety: ArtifactRow,
+    task: ApplicationBackupTask,
+    result: ApplicationBackupResult,
+    now: number,
+  ) {
+    const receipt = result.safety;
+    const ofTheFileReceived =
+      receipt !== undefined &&
+      safety.payload_bytes === receipt.payloadBytes &&
+      safety.payload_sha256 === receipt.payloadSha256;
+    if (!ofTheFileReceived || safety.metadata_json !== null) return;
+    const capture = { artifactId: safety.id, ok: true, writers: result.writers, ...receipt };
+    this.db
+      .prepare("UPDATE application_backup_artifacts SET verified_at=?,metadata_json=?,image_id=? WHERE id=?")
+      .run(
+        now,
+        JSON.stringify({ definition: task.definition, result: capture, safetyOfRun: result.id }),
+        receipt.imageId ?? null,
+        safety.id,
+      );
+  }
+  // Kept for a run that is not over, or named by one: a restore to resume, say, may still need exactly this copy.
+  private stillNeeded(artifact: ArtifactRow): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM application_backup_runs WHERE (id=? OR artifact_id=? OR safety_artifact_id=?) AND status IN (SELECT value FROM json_each(?))",
+        )
+        .get(artifact.retained_by_run_id, artifact.id, artifact.id, OPEN_RUNS) !== undefined
+    );
+  }
+  /**
+   * Lets go of a copy that was retained for recovery, at a person's word and never by itself: after a database
+   * restore, such a copy may be newer than anything the database knows of it, so only a person who has looked can say
+   * it is no longer needed. Released, it is a copy like any other: one that never received its data gives its
+   * reserved room back at once, and one that holds data falls under its plan's own count of copies to keep. Refused
+   * while a run still needs it.
+   */
+  async release(actor: Actor, artifactId: string) {
+    const artifact = this.artifact(artifactId);
+    if (!artifact.retained_by_run_id) throw invalid();
+    if (this.stillNeeded(artifact)) throw new DomainError(API_ERRORS.applicationBackupRecoveryRequired);
+    this.db.prepare("UPDATE application_backup_artifacts SET retained_by_run_id=NULL WHERE id=?").run(artifact.id);
+    this.audit.record({
+      actorKind: ACTOR_USER,
+      actorId: actor.userId,
+      actorLabel: actor.username,
+      action: AUDIT_ACTIONS.applicationBackupReleased,
+      targetKind: TARGET_APPLICATION_BACKUP_PLAN,
+      targetId: artifact.plan_id,
+      details: { artifactId: artifact.id, hadData: artifact.payload_bytes !== null },
+    });
+    await this.cleanupFailed();
+    return this.view();
   }
   private async cleanupFailed() {
     const rows = this.db
@@ -787,8 +902,12 @@ export class ApplicationPlansService {
     const rows = this.db
       .prepare("SELECT * FROM application_backup_artifacts WHERE plan_id=? AND status=? ORDER BY created_at DESC")
       .all(planId, APPLICATION_BACKUP_ARTIFACT_STATUS.ready) as ArtifactRow[];
+    // The newest that a restore can be reviewed of stays, however many newer ones cannot be: a slot is no use filled
+    // by a copy nothing can put back.
+    const newestRestorable = rows.find((artifact) => captureFingerprintOf(artifact) !== null);
     for (const artifact of rows.slice(retain)) {
       if (
+        artifact.id === newestRestorable?.id ||
         artifact.retained_by_run_id ||
         this.db
           .prepare(

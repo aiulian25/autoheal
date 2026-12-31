@@ -103,6 +103,20 @@ describe("reading names from an archive", () => {
       expect(partial).toBe(true);
     });
 
+    it("says the list is not whole when the very first size cannot be read, with nothing to show for it", async () => {
+      const archive = Buffer.concat([
+        folder,
+        ustarHeader("autoheal-look/broken.bin", TAR.types.file, { raw: "not a size" }),
+        content(look),
+        END_OF_ARCHIVE,
+      ]);
+
+      const { entries, partial } = await listArchive(Readable.from([archive]));
+
+      expect(entries).toEqual([]);
+      expect(partial).toBe(true);
+    });
+
     it("takes the path only from a record that is one, whatever another record's value holds", async () => {
       const archive = Buffer.concat([
         folder,

@@ -19,7 +19,7 @@ export const COMMON_TEXT = {
   no: "No",
   // A name asked for in place, where a dialog used to ask.
   askInPlace: { save: "Save", cancel: "Cancel" },
-  // A page's cards, pinned first or hidden by a person, in this browser alone.
+  // A page's cards, pinned first or hidden by a person: in this browser alone, or with the account on a host's page.
   arrange: {
     start: "Arrange cards",
     done: "Done arranging",
@@ -27,6 +27,8 @@ export const COMMON_TEXT = {
     hostHint: (host: string) =>
       `Pinned cards come first in their part of the page; hidden ones wait on this line. Your choice is kept with your account, and only for ${host}.`,
     hidden: "Hidden cards:",
+    notSaved: "This arrangement was not saved, so it is not kept yet.",
+    saveAgain: "Save it again",
     show: (card: string) => `Show ${card}`,
     pin: "Pin to top",
     unpin: "Unpin",

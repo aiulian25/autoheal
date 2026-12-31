@@ -22,12 +22,15 @@ import type { DatabaseHandle } from "../database/connection.js";
 import { hosts } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import type { HostRow } from "../hosts/hosts-service.js";
+import type { MembershipSeen } from "./availability-groups-service.js";
 import type { InventoryService } from "./inventory-service.js";
 
 interface Prepared {
   session: string;
   createdAt: number;
   view: OperationImpactView;
+  // The availability groups the container is in, as this review saw them: what an operation it approves is held to.
+  groups: MembershipSeen;
 }
 /** Last reported links for browsing; fresh runner-coordinated scope for mutation review. */
 export class TopologyService {
@@ -35,6 +38,8 @@ export class TopologyService {
   private readonly prepared = new Map<string, Prepared>();
   private readonly cached = new Map<string, { raw: string; snapshot: TopologySnapshot; revision: string }>();
   private pending = 0;
+  // The availability groups a container is in, by revision; none where no group is set up.
+  availabilityOf: (hostId: string, containerName: string) => MembershipSeen = () => ({});
   constructor(
     private readonly handle: DatabaseHandle,
     private readonly inventory: Pick<InventoryService, "containers">,
@@ -126,7 +131,8 @@ export class TopologyService {
         action,
         answer,
       };
-      if (answer.ok && answer.refusals.length === 0) this.prepared.set(id, { session, createdAt: at, view });
+      if (answer.ok && answer.refusals.length === 0)
+        this.prepared.set(id, { session, createdAt: at, view, groups: this.availabilityOf(hostId, containerName) });
       return structuredClone(view);
     } finally {
       this.pending--;
@@ -158,7 +164,7 @@ export class TopologyService {
     containerName: string,
     action: string,
     previewId: string,
-  ): OperationImpactView & { answer: Extract<OperationPreviewAnswer, { ok: true }> } {
+  ): OperationImpactView & { answer: Extract<OperationPreviewAnswer, { ok: true }>; groups: MembershipSeen } {
     this.expire();
     if (!this.host(hostId).operationPreviews) throw new DomainError(API_ERRORS.topologyUnavailable);
     const prepared = this.prepared.get(previewId);
@@ -173,8 +179,11 @@ export class TopologyService {
     )
       throw new DomainError(API_ERRORS.topologyPreviewExpired);
     this.prepared.delete(previewId);
-    return structuredClone(prepared.view) as OperationImpactView & {
-      answer: Extract<OperationPreviewAnswer, { ok: true }>;
+    return {
+      ...(structuredClone(prepared.view) as OperationImpactView & {
+        answer: Extract<OperationPreviewAnswer, { ok: true }>;
+      }),
+      groups: prepared.groups,
     };
   }
   take(host: HostRow) {

@@ -18,7 +18,7 @@ import {
   type IntegrationTestView,
   type IntegrationView,
 } from "../../shared/api.js";
-import { SETTING_KEYS } from "../../shared/constants.js";
+import { NOTIFY_TEXT, SETTING_KEYS } from "../../shared/constants.js";
 import type { NotificationInbox } from "../../shared/notification-deliveries.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { settings } from "../database/schema.js";
@@ -134,11 +134,23 @@ describe("notification channels and Home Assistant, set in the dashboard", () =>
       tokenSet: false,
     });
     expect(controlPlane.services.integrationsService.gotify()).toBeNull();
+    // Its test sends nothing, and says so, rather than taking an empty try for one that worked.
+    const sentBefore = gotify.messages.length;
+    const untried = await admin.post(apiPath(API_ROUTES.integrationTest, { kind: "gotify" }));
+    expect(untried.json<IntegrationTestView>()).toMatchObject({
+      problem: NOTIFY_TEXT.testUnusable,
+      delivery: { status: "unknown" },
+    });
+    expect(gotify.messages).toHaveLength(sentBefore);
     expect((await admin.put(integration("gotify"), { url: gotify.settings.url })).json()).toEqual({
       error: "integration_token_required",
     });
     expect((await admin.put(integration("gotify"), gotify.settings)).statusCode).toBe(204);
     expect(controlPlane.services.integrationsService.gotify()).toEqual(gotify.settings);
+    // Entered again, its test is one real try.
+    const tried = await admin.post(apiPath(API_ROUTES.integrationTest, { kind: "gotify" }));
+    expect(tried.json<IntegrationTestView>()).toMatchObject({ problem: null });
+    expect(gotify.messages).toHaveLength(sentBefore + 1);
   });
 
   it("shows where things point, and leaves .env settings fixed", async () => {

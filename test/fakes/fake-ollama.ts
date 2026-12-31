@@ -74,6 +74,10 @@ export class FakeOllama {
   // When set, every read (its version, its models, what is loaded, what a model says of itself) answers with this,
   // sent without end.
   endlessReads: string | null = null;
+  // When set, every read waits for it before it answers, as a slow server makes a check wait.
+  readsHeldUntil: Promise<void> | null = null;
+  // How many reads it was asked for.
+  reads = 0;
   private server: Server | ReturnType<typeof createPlainServer> | null = null;
   private port = 0;
   private scheme = "https";
@@ -88,6 +92,8 @@ export class FakeOllama {
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
       request.on("end", async () => {
         const reading = request.url === TAGS_PATH || request.url === SHOW_PATH || READS[request.url!] !== undefined;
+        if (reading) fake.reads += 1;
+        if (reading && fake.readsHeldUntil !== null) await fake.readsHeldUntil;
         if (reading && fake.endlessReads !== null) {
           response.writeHead(200, { "content-type": "application/json" });
           sendWithoutEnd(response, fake.endlessReads);
@@ -148,6 +154,12 @@ export class FakeOllama {
 
   get listeningPort() {
     return this.port;
+  }
+
+  /** Stops answering, as a machine that went away: its connections dropped, and none taken from now on. */
+  goAway() {
+    this.server!.close();
+    this.server!.closeAllConnections();
   }
 
   close() {

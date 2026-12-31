@@ -336,6 +336,12 @@ export function simulateRecovery(input: RecoveryScenario): RecoveryRehearsal {
       emit(event, "escalate", "protected", target);
       continue;
     }
+    // Ask me first is the failed container's answer for whatever is done about its failure, as its runner keeps it: a
+    // dependency restarted for it waits for a person too, whatever the dependency's own answer allows.
+    if (target !== event.name && choice(event.name) === "ask") {
+      emit(event, "escalate", "policy-ask", target);
+      continue;
+    }
     if (choice(target) !== "restart") {
       emit(event, "escalate", "policy-ask", target);
       continue;

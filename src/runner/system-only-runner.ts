@@ -123,11 +123,14 @@ export function startSystemOnlyRunner(
       await reportResults();
     });
   let polling = false;
+  // Once stopping, no work is taken: what a poll already out brings is still run, and waited for.
+  let closing = false;
   const takeWork = async () => {
-    if (polling) return;
+    if (polling || closing) return;
     polling = true;
     try {
       await reportResults();
+      if (closing) return;
       const { jobs } = await controlPlane.takeWork();
       for (const job of jobs) {
         if (isHostJob(job)) {
@@ -168,11 +171,16 @@ export function startSystemOnlyRunner(
   }, METRICS_INTERVAL_MILLISECONDS);
   const work = setInterval(() => tracked(takeWork), WORK_POLL_INTERVAL_MILLISECONDS);
   return async () => {
+    closing = true;
     clearInterval(heartbeats);
     clearInterval(reports);
     clearInterval(work);
     terminals.stop();
     stopping.abort();
-    await Promise.all([...running, accessing, terminals.settled()]);
+    await Promise.all([accessing, terminals.settled()]);
+    // A poll or a look for runs still going may follow a job after any one look at what runs: looked at until none.
+    while (running.size > 0) await Promise.all([...running]);
+    // A refusal is reported at the next poll, of which there is none now.
+    await reportResults();
   };
 }

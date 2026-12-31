@@ -44,7 +44,6 @@ const OOM_LOOP_PREFIX = `${DETECTOR_KEYS.oomLoop}${DETECTOR_KEY_SEPARATOR}`;
 const cpuLimitKey = (hostId: string, containerName: string) =>
   [DETECTOR_KEYS.cpuLimit, hostId, containerName].join(DETECTOR_KEY_SEPARATOR);
 const CPU_LIMIT_PREFIX = `${DETECTOR_KEYS.cpuLimit}${DETECTOR_KEY_SEPARATOR}`;
-const HOST_PART = 1;
 const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 
 /**
@@ -53,18 +52,26 @@ const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + 
  * it wanted, so the suggestion is a step up from the limit, not a measurement.
  */
 export function throttleAdvice(points: readonly ContainerUsageView[], now: number): ResourceAdviceView["cpu"] {
-  const { percent, windowMilliseconds, coverage, headroom, roundingCores } = RESOURCE_ADVICE.throttle;
-  const recent = points.filter((point) => point.at >= now - windowMilliseconds && point.at <= now);
-  const [first] = recent;
+  const { percent, headroom, roundingCores } = RESOURCE_ADVICE.throttle;
+  const recent = inThrottleWindow(points, now);
   const limitCores = recent.at(-1)?.cpuLimitCores ?? null;
-  if (first === undefined || limitCores === null) return null;
-  if (first.at > now - coverage * windowMilliseconds) return null;
+  if (!coversThrottleWindow(points, now) || limitCores === null) return null;
   const throttled = recent.flatMap((point) => (point.cpuLimitCores === null ? [] : [point.throttledPercent ?? 0]));
   if (throttled.length < recent.length) return null;
   const throttledPercent = Math.round(mean(throttled));
   if (throttledPercent < percent) return null;
   const suggestedCores = Math.ceil((limitCores * headroom) / roundingCores) * roundingCores;
   return { limitCores, throttledPercent, suggestedCores };
+}
+
+const inThrottleWindow = (points: readonly ContainerUsageView[], now: number) =>
+  points.filter((point) => point.at >= now - RESOURCE_ADVICE.throttle.windowMilliseconds && point.at <= now);
+
+/** Whether a container's readings reach back far enough into the window to say whether its CPU limit held it back. */
+export function coversThrottleWindow(points: readonly ContainerUsageView[], now: number): boolean {
+  const { windowMilliseconds, coverage } = RESOURCE_ADVICE.throttle;
+  const [first] = inThrottleWindow(points, now);
+  return first !== undefined && first.at <= now - coverage * windowMilliseconds;
 }
 
 /** A limit with room above what the container used: the p99 of its five-minute means, with headroom, rounded up. */
@@ -89,7 +96,7 @@ export class ResourceAdvisor {
   constructor(
     private readonly dependencies: {
       databaseHandle: DatabaseHandle;
-      metricsStore: Pick<MetricsStore, "latestContainers" | "containerHistory" | "reportedAt">;
+      metricsStore: Pick<MetricsStore, "latestContainers" | "containerHistory" | "standsForNow">;
       owner: () => AssigneeChoice | null;
       clock?: () => number;
     },
@@ -148,11 +155,18 @@ export class ResourceAdvisor {
     );
   }
 
-  // A host that sent no readings lately says nothing of its containers: its tasks wait for it.
+  /**
+   * Judged only on readings that stand for now: fresh ones without the container, which is gone or not running, or
+   * ones reaching back far enough to say its limit no longer holds it back. A gap in them, short or long, says neither:
+   * its task waits.
+   */
   private judgesCpuLimit(key: string): boolean {
     if (!key.startsWith(CPU_LIMIT_PREFIX)) return false;
-    const reportedAt = this.dependencies.metricsStore.reportedAt(key.split(DETECTOR_KEY_SEPARATOR)[HOST_PART] ?? "");
-    return reportedAt !== null && this.clock() - reportedAt <= RESOURCE_ADVICE.throttle.windowMilliseconds;
+    const [, hostId = "", containerName = ""] = key.split(DETECTOR_KEY_SEPARATOR);
+    const { metricsStore } = this.dependencies;
+    if (!metricsStore.standsForNow(hostId)) return false;
+    if (!metricsStore.latestContainers(hostId).has(containerName)) return true;
+    return coversThrottleWindow(metricsStore.containerHistory(hostId, containerName), this.clock());
   }
 
   /**

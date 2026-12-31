@@ -11,10 +11,10 @@ import {
 } from "../../shared/constants.js";
 import type { InventoryService } from "../inventory/inventory-service.js";
 import { logAlertNotQueued, type Notifier } from "../notifications/notifier.js";
-import type { IncidentsService } from "./incidents-service.js";
+import { IncidentTurns, type IncidentsService } from "./incidents-service.js";
 
 export interface IncidentReconcilerDependencies {
-  incidents: Pick<IncidentsService, "list" | "settleUnneeded" | "askAfterLostOutcome" | "foldRepeat">;
+  incidents: Pick<IncidentsService, "pageAfter" | "idsWith" | "settleUnneeded" | "askAfterLostOutcome" | "foldRepeat">;
   inventory: Pick<InventoryService, "hosts" | "containers">;
   notifier: Pick<Notifier, "incidentCleared">;
   clock?: () => number;
@@ -38,7 +38,12 @@ const reportedSince = (host: HostView | undefined, incident: IncidentSummaryView
 export class IncidentReconciler {
   private readonly fineSince = new Map<string, number>();
 
-  constructor(private readonly dependencies: IncidentReconcilerDependencies) {}
+  // A page of each status a pass, the rest in turn: older ones come up however many newer ones wait.
+  private readonly turns: IncidentTurns;
+
+  constructor(private readonly dependencies: IncidentReconcilerDependencies) {
+    this.turns = new IncidentTurns(dependencies.incidents);
+  }
 
   reset() {
     this.fineSince.clear();
@@ -49,8 +54,8 @@ export class IncidentReconciler {
     const now = (this.dependencies.clock ?? Date.now)();
     const hosts = new Map(inventory.hosts().map((host) => [host.id, host]));
     // ponytail: only time tells a lost outcome from a slow repair; a runner's restart count would say it sooner.
-    const lost = incidents
-      .list({ status: INCIDENT_STATUS.decided })
+    const lost = this.turns
+      .next(INCIDENT_STATUS.decided)
       .filter(
         (incident) =>
           now - incident.updatedAt >= INCIDENT_OUTCOME_LOST_MILLISECONDS &&
@@ -58,13 +63,14 @@ export class IncidentReconciler {
       );
     for (const incident of lost) incidents.askAfterLostOutcome(incident.id);
     // Whatever way two came to wait for one container, the one that waited first stays the question.
-    const waiting = incidents
-      .list({ status: INCIDENT_STATUS.awaitingApproval })
+    const waiting = this.turns
+      .next(INCIDENT_STATUS.awaitingApproval)
       .filter((incident) => incidents.foldRepeat(incident.id) === null);
     for (const incident of waiting) {
       await this.reconcile(incident, hosts.get(incident.hostId), now);
     }
-    const stillWaiting = new Set(waiting.map((incident) => incident.id));
+    // When each was first seen fine is kept for every one still waiting, in this pass's page or not.
+    const stillWaiting = incidents.idsWith(INCIDENT_STATUS.awaitingApproval);
     for (const incidentId of [...this.fineSince.keys()].filter((candidate) => !stillWaiting.has(candidate))) {
       this.fineSince.delete(incidentId);
     }

@@ -11,7 +11,7 @@ A plan names one container. Before every run, the host's runner finds every cont
 - At most 64 containers and 16 data mounts.
 - Local Docker volumes only, with no driver options. Bind mounts, remote volumes and plugin volumes are refused: nothing could show that the group alone writes to them. **Create application plan** also asks you to confirm that no host process or outside export writes to them.
 - Each container's stop timeout at most 30 seconds, and the running ones' at most five minutes together.
-- At most 32 MiB of data and 100,000 files and folders per backup. Sockets, pipes, device files and a volume whose root is a symbolic link are refused, and so is a hard link shared with a file outside its volume.
+- At most 32 MiB of data and 100,000 files and folders per backup, both counted across all its volumes together (each volume's own folder counts as one). A backup made when the count was each volume's alone still restores. Sockets, pipes, device files and a volume whose root is a symbolic link are refused, and so is a hard link shared with a file outside its volume.
 - A protected container in the group refuses every run, and a host in dry-run refuses captures and restores.
 
 A dashboard holds at most 32 plans and 512 MiB of application backups. A capture or a restore that could pass that is refused.
@@ -24,7 +24,7 @@ A dashboard holds at most 32 plans and 512 MiB of application backups. A capture
 
 The copy keeps numeric owners, permissions, timestamps, hard links, symbolic links, ACLs and extended attributes. It is made by a short-lived helper container from the runner's own image, with no network, a read-only root, every capability dropped and 128 MiB of memory. The unencrypted copy only exists in the helper's own memory-backed scratch folder: the helper encrypts the files and their manifest with age before anything leaves the host.
 
-A run that its host's runner has not collected within 15 minutes is not run, and a host runs one application backup task at a time. A scheduled capture is refused while a maintenance window covers a container of the group, and one whose plan was paused or edited since is not run. A run asked for by someone who has lost admin access since is not run either.
+A run that its host's runner has not collected within 15 minutes is not run, and a host runs one application backup task at a time. A scheduled capture is refused while a maintenance window covers a container of the group, and one whose plan was paused or edited since is not run. A run asked for by someone who has lost admin access since is not run either, nor one the dashboard was still preparing when it stopped: it ends when the dashboard starts again, and frees its host.
 
 ## Where backups are kept
 
@@ -50,11 +50,15 @@ The restore then:
 4. replaces all the data in the covered volumes with the backup's, and checks every file against the backup's record;
 5. puts the restart policies back and starts the containers that were running.
 
-Once the restore has succeeded, the safety backup is the plan's newest backup.
+Once the restore has succeeded, the safety backup is the plan's newest backup. The runner says what it copied it from, so it can be drilled, reviewed and restored like any other, which puts back the data as it was before the restore. A safety backup whose runner did not say so, as one made before version 1.7.4 did not, is kept and shows **No record of what it was copied from: recover it by hand**: it is offered for no live restore, and it never takes the place of the plan's newest backup that can be restored.
 
 ## When a run needs recovery
 
 A restore that stops after the data was touched needs recovery: the group's containers stay stopped with their restart policies off, so nothing starts on half-restored data. So does a capture or a restore after which a container would not start again. Until the run is resumed, Autoheal does not heal the group, the host refuses other actions on it, and no other application task runs on it. A restore's safety backup is kept until then, marked **Retained for recovery**.
+
+A backup is also marked **Retained for recovery** when the dashboard's own database is put back from a backup while a run was open: the files on disk may then be newer than anything the restored database knows of them, so Autoheal keeps them and removes none by itself. Such a backup stays out of the plan's count of backups to keep, and one that never received its data still holds the room that was reserved for it. Once its run is over, and you have looked at the application's live data, **Release** lets it go: it asks first and says what releasing means. A released backup that holds data is a backup like the others and goes when the plan's count is passed; one that never received its data gives its room back at once. While its run still waits to be resumed there is no **Release**: resume the run first. Each release is in the audit log, with who did it.
+
+A run that needs recovery stays in the dashboard's list with its button, however many runs came after it. A restore review only reads, so one whose answer never reaches the dashboard does not need recovery: it ends, and the restore is reviewed again.
 
 **Resume interrupted recovery** finishes a restore: it checks the backup again in isolated copies, replaces the data from it again and starts the containers. For a capture, it only starts the containers again; the backup is not taken again.
 

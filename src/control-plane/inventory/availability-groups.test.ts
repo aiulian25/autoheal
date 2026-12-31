@@ -12,7 +12,12 @@ import {
   type MemberStanding,
 } from "../../shared/availability-groups.js";
 import { hosts } from "../database/schema.js";
-import { AvailabilityGroupsService, type AffectedReplicas, type ReplicaFacts } from "./availability-groups-service.js";
+import {
+  AvailabilityGroupsService,
+  membershipChanged,
+  type AffectedReplicas,
+  type ReplicaFacts,
+} from "./availability-groups-service.js";
 
 const ACTOR: Actor = { userId: "u1", username: "admin", ip: "127.0.0.1", requestId: "r1" };
 const HOST = { alder: "6f1c9a1e-0000-4000-8000-000000000001", birch: "6f1c9a1e-0000-4000-8000-000000000002" };
@@ -168,6 +173,21 @@ describe("a group guarding what the fleet is asked to do", () => {
     expect(service.problemFor({ containers: [{ hostId: HOST.alder, containerName: "nothing-of-ours" }] })).toBeNull();
   });
 
+  it("lets work that touches none of a group go on though the group is short by what is already under way", () => {
+    const { service, setUnderWay, facts } = fleet();
+    service.add(ACTOR, bodyWith({ name: "Wiki", minimumAvailable: 1 }));
+    service.add(ACTOR, bodyWith({ name: "Files", members: [replicaOn(HOST.birch, "files")] }));
+    // Alder is down for its reboot, and the Wiki group's other replica has no fresh word: Wiki has none left.
+    setUnderWay([{ hostIds: [HOST.alder] }]);
+    facts.set(`${HOST.birch}/wiki`, { hostLabel: "birch", reportedAt: NOW - 600_000, running: true });
+    expect(service.views().find(({ name }) => name === "Wiki")!.remainingDomains).toBe(0);
+
+    expect(service.problemFor({ containers: [{ hostId: HOST.birch, containerName: "nothing-of-ours" }] })).toBeNull();
+    expect(service.problemFor({ containers: [{ hostId: HOST.birch, containerName: "wiki" }] })).toContain(
+      "would be left with 0",
+    );
+  });
+
   it("blocks a required gate when a host has not reported recently enough", () => {
     const { service, facts } = fleet();
     service.add(ACTOR, bodyWith());
@@ -205,6 +225,101 @@ describe("a group guarding what the fleet is asked to do", () => {
     expect(standings.find(({ hostId }) => hostId === HOST.birch)).toMatchObject({
       evidence: MEMBER_EVIDENCE.unavailable,
       problem: "wiki is not running.",
+    });
+  });
+
+  describe("a replica with a check of its own that passes", () => {
+    const CHECKED = "6f1c9a1e-0000-4000-8000-00000000000c";
+    const withCheck = () => {
+      const made = fleet();
+      made.service.add(ACTOR, {
+        ...bodyWith(),
+        members: [replicaOn(HOST.alder, "wiki"), { ...replicaOn(HOST.birch, "wiki"), probeId: CHECKED }],
+      });
+      made.setProbeProblem(() => null);
+      const birch = () =>
+        made.service
+          .views()
+          .flatMap(({ standings: each }) => each)
+          .find(({ hostId }) => hostId === HOST.birch)!;
+      return { ...made, birch };
+    };
+
+    it("counts while its container runs", () => {
+      const { birch, service } = withCheck();
+
+      expect(birch()).toMatchObject({ evidence: MEMBER_EVIDENCE.available, problem: null });
+      expect(service.problemFor({ hostIds: [HOST.alder] })).toBeNull();
+    });
+
+    it("does not count once its container is stopped, and the last serving replica may not go down", () => {
+      const { birch, service, facts } = withCheck();
+      facts.set(`${HOST.birch}/wiki`, { hostLabel: "birch", reportedAt: NOW, running: false });
+
+      expect(birch()).toMatchObject({ evidence: MEMBER_EVIDENCE.unavailable, problem: "wiki is not running." });
+      expect(service.problemFor({ hostIds: [HOST.alder] })).toContain("would be left with 0");
+    });
+
+    it("does not count once its container is not there", () => {
+      const { birch, facts } = withCheck();
+      facts.set(`${HOST.birch}/wiki`, { hostLabel: "birch", reportedAt: NOW, running: null });
+
+      expect(birch().evidence).toBe(MEMBER_EVIDENCE.unknown);
+    });
+  });
+
+  describe("what a review of an operation saw of the groups it touches", () => {
+    const onAlder: AffectedReplicas = { hostIds: [HOST.alder] };
+    const files = bodyWith({ name: "Files", members: [replicaOn(HOST.birch, "files")] });
+
+    it("holds the groups it touches alone, each by its membership", () => {
+      const { service } = fleet();
+      const { id } = service.add(ACTOR, bodyWith());
+      service.add(ACTOR, files);
+
+      expect(Object.keys(service.membershipOf(onAlder))).toEqual([id]);
+      expect(service.membershipOf({ containers: [{ hostId: HOST.alder, containerName: "other" }] })).toEqual({});
+    });
+
+    it("is changed by a member replaced with an equally healthy one, as by one added or taken out", () => {
+      const { service } = fleet();
+      const { id } = service.add(ACTOR, bodyWith());
+      const seen = service.membershipOf(onAlder);
+
+      service.change(
+        ACTOR,
+        id,
+        bodyWith({ members: [replicaOn(HOST.alder, "wiki"), replicaOn(HOST.birch, "wiki-2")] }),
+      );
+
+      expect(membershipChanged(seen, service.membershipOf(onAlder))).toBe(true);
+    });
+
+    it("is changed by a group set up since that touches it, and by one taken away", () => {
+      const { service } = fleet();
+      const before = service.membershipOf(onAlder);
+      const { id } = service.add(ACTOR, bodyWith());
+      expect(membershipChanged(before, service.membershipOf(onAlder))).toBe(true);
+
+      const seen = service.membershipOf(onAlder);
+      service.remove(ACTOR, id);
+      expect(membershipChanged(seen, service.membershipOf(onAlder))).toBe(true);
+    });
+
+    it("is not changed by an edit to a group it does not touch", () => {
+      const { service } = fleet();
+      service.add(ACTOR, bodyWith());
+      const { id } = service.add(ACTOR, files);
+      const seen = service.membershipOf(onAlder);
+
+      service.change(ACTOR, id, { ...files, members: [replicaOn(HOST.birch, "files-2")] });
+
+      expect(membershipChanged(seen, service.membershipOf(onAlder))).toBe(false);
+    });
+
+    it("takes a review that kept no record as changed only where a group touches the operation now", () => {
+      expect(membershipChanged(undefined, {})).toBe(false);
+      expect(membershipChanged(undefined, { group: "revision" })).toBe(true);
     });
   });
 

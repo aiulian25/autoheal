@@ -15,9 +15,10 @@ import {
   type TaskSummaryView,
   type UpdateRunView,
 } from "../../shared/api.js";
-import { HTTP_HEADERS, JOB_ANSWER_MILLISECONDS } from "../../shared/constants.js";
+import { HTTP_HEADERS, JOB_ANSWER_MILLISECONDS, UPDATE_RUN_INTERRUPTED } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type ContainerSnapshot, type WorkResponse } from "../../shared/protocol.js";
-import { hosts, users } from "../database/schema.js";
+import { hosts, jobs, users } from "../database/schema.js";
+import { UpdateRunsService } from "./update-runs-service.js";
 
 const update = { status: "available" as const, checkedAt: 1, remoteDigest: `sha256:${"c".repeat(64)}` };
 const healthy = (name: string) => ({ succeeded: true, outcome: `Updated ${name}, and it is healthy.`, output: null });
@@ -85,6 +86,17 @@ describe("updating several containers one at a time", () => {
     });
   const openTitles = async () =>
     (await admin.get(API_ROUTES.tasks)).json<TaskSummaryView[]>().map((task) => task.title);
+  // What a start of the control plane makes of the runs it finds: the service anew, over the same database.
+  const restart = () =>
+    new UpdateRunsService({
+      databaseHandle: controlPlane.services.databaseHandle,
+      auditLog: controlPlane.services.auditLog,
+      jobs: controlPlane.services.jobsService,
+      inventory: controlPlane.services.inventoryService,
+      tasks: controlPlane.services.tasksService,
+      topology: controlPlane.services.topology,
+      clock: () => controlPlane.clock.now,
+    });
 
   it("says there is no run before the first", async () => {
     const response = await admin.get(runs());
@@ -167,6 +179,45 @@ describe("updating several containers one at a time", () => {
       expect(refreshed).toEqual(["quantum"]);
     });
 
+    it.each([
+      { review: "answers", ending: () => touching("radicale", "quantum") },
+      {
+        review: "fails",
+        ending: () => {
+          throw new Error("The host did not answer.");
+        },
+      },
+    ])(
+      "moves once when a start hears of a step whose first hearing still waits on a review that then $review",
+      async ({ ending }) => {
+        let release!: () => void;
+        let asked = 0;
+        controlPlane.services.topology.refresh = async () => {
+          asked += 1;
+          if (asked === 1) {
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            return ending();
+          }
+          return touching("radicale", "quantum");
+        };
+        startReviewed();
+        await answer((await nextJob()).id, healthy("radicale"));
+        await vi.waitFor(() => expect(asked).toBe(1));
+
+        // The control plane starts again while the first hearing waits; that one comes back once all is done.
+        restart();
+        const second = await nextJob();
+        expect(second).toMatchObject({ containerName: "quantum", expectedResourcesFingerprint: sha("b") });
+        await answer(second.id, healthy("quantum"));
+        release();
+
+        expect(await takeWork(EVERY_RUNNER_CAPABILITY)).toEqual([]);
+        expect(await latest()).toMatchObject({ status: "finished", done: ["radicale", "quantum"] });
+      },
+    );
+
     it("keeps what was reviewed when the fresh review names other containers, so the update refuses as before", async () => {
       controlPlane.services.topology.refresh = async () => touching("quantum", "radicale", "caddy");
       startReviewed();
@@ -176,6 +227,68 @@ describe("updating several containers one at a time", () => {
       expect((await nextJob()) as { expectedResourcesFingerprint?: string }).toMatchObject({
         expectedResourcesFingerprint: sha("c"),
       });
+    });
+  });
+
+  describe("ended while nobody was left to hear of it", () => {
+    // How a job ended, written with nobody listening, as when the control plane stopped just after it.
+    const endedUnheard = (jobId: string, status: "succeeded" | "failed", outcome: string) =>
+      controlPlane.services.databaseHandle.database
+        .update(jobs)
+        .set({ status, outcome, completedAt: controlPlane.clock.now })
+        .where(eq(jobs.id, jobId))
+        .run();
+
+    it("goes on to the next one at a start, once however often it starts, and the run after it can start", async () => {
+      await start(["radicale", "quantum"]);
+      const [first] = await takeWork();
+      endedUnheard(first!.id, "succeeded", healthy("radicale").outcome);
+      expect(await latest()).toMatchObject({ status: "running", current: "radicale" });
+
+      restart();
+      await vi.waitFor(async () =>
+        expect(await latest()).toMatchObject({ status: "running", current: "quantum", done: ["radicale"] }),
+      );
+      restart();
+      const work = await takeWork();
+      expect(work).toEqual([expect.objectContaining({ containerName: "quantum", requestedBy: "Autoheal" })]);
+
+      await answer(work[0]!.id, healthy("quantum"));
+      expect(await latest()).toMatchObject({ status: "finished", done: ["radicale", "quantum"] });
+      expect((await start(["whoami"])).statusCode).toBe(200);
+    });
+
+    it("stops at a start, saying what its runner said, after a step that did not come back healthy", async () => {
+      await start(["radicale", "quantum"]);
+      const [first] = await takeWork();
+      endedUnheard(first!.id, "failed", "radicale did not settle: it keeps restarting.");
+
+      restart();
+      expect(await latest()).toMatchObject({
+        status: "stopped",
+        failed: "radicale",
+        failedOutcome: "radicale did not settle: it keeps restarting.",
+      });
+      expect(await takeWork()).toEqual([]);
+      expect((await start(["quantum"])).statusCode).toBe(200);
+    });
+
+    it("stops at a start, saying it was interrupted, when the job it waited on is gone", async () => {
+      await start(["radicale", "quantum"]);
+      const [first] = await takeWork();
+      // As a database whose jobs were not yet tied to their runs might hold.
+      const { sqlite } = controlPlane.services.databaseHandle;
+      sqlite.pragma("foreign_keys = OFF");
+      sqlite.prepare("DELETE FROM jobs WHERE id = ?").run(first!.id);
+      sqlite.pragma("foreign_keys = ON");
+
+      restart();
+      expect(await latest()).toMatchObject({
+        status: "stopped",
+        failed: "radicale",
+        failedOutcome: UPDATE_RUN_INTERRUPTED,
+      });
+      expect((await start(["quantum"])).statusCode).toBe(200);
     });
   });
 

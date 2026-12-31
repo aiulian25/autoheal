@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync, type KeyObject } from "node:crypto";
+import { X509Certificate, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,7 +15,8 @@ import {
 import { heartbeatWith } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type EnrolledHostView } from "../../shared/api.js";
-import { RUNNER_ROUTES, probeReportSchema } from "../../shared/protocol.js";
+import { ServiceProbes } from "../../runner/service-probes.js";
+import { RUNNER_ROUTES, heartbeatSchema, probeReportSchema } from "../../shared/protocol.js";
 import {
   CERTIFICATE_STATUS,
   PROBE_SCOPE,
@@ -88,6 +89,75 @@ describe("what a certificate means now", () => {
     expect(probeReportSchema.safeParse({ ...report, certificate: { ...seen, validTo: UNREPRESENTABLE } }).success).toBe(
       false,
     );
+  });
+});
+
+describe("what a host's runner reports of a certificate it saw", () => {
+  const now = Date.now();
+  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
+  // A real certificate's own fingerprint, as Node writes it.
+  const fingerprint = new X509Certificate(selfSignedCertificate(key, ["wiki.example.test"], now)).fingerprint256;
+  const seen = {
+    fingerprint,
+    subject: "CN=wiki.example.test",
+    issuer: "CN=wiki.example.test",
+    validFrom: now,
+    validTo: now + 86_400_000,
+    name: "wiki.example.test",
+    nameMatches: true,
+    chainError: null,
+  };
+  const remote = { id: "probe", generation: "1", attempt: "a1", body: {} as ProbeBody };
+  const reported = (certificate: typeof seen) =>
+    new ServiceProbes(async () => ({ ok: true, latencyMilliseconds: 3, problem: null, certificate })).run(
+      [remote],
+      AbortSignal.timeout(5000),
+    );
+
+  it("carries an ordinary fingerprint through a host's report as it was seen", async () => {
+    expect(fingerprint).toHaveLength(95);
+    const probeResults = await reported(seen);
+
+    const parsed = heartbeatSchema.parse({ ...heartbeatWith(), probeResults });
+
+    expect(parsed.probeResults).toEqual([
+      {
+        id: "probe",
+        generation: "1",
+        attempt: "a1",
+        ok: true,
+        latencyMilliseconds: 3,
+        problem: null,
+        certificate: seen,
+      },
+    ]);
+  });
+
+  it("sends the answer without what does not fit a report, rather than a report its host would have refused whole", async () => {
+    const tooLong = { ...seen, fingerprint: "ab:".repeat(200) };
+
+    const [report] = await reported(tooLong);
+
+    expect(report).toEqual({
+      id: "probe",
+      generation: "1",
+      attempt: "a1",
+      ok: true,
+      latencyMilliseconds: 3,
+      problem: null,
+    });
+    expect(probeReportSchema.safeParse(report).success).toBe(true);
+  });
+
+  it("leaves out a result that does not read, and keeps the rest of the report and its other results", () => {
+    const good = { id: "probe", generation: "1", attempt: "a1", ok: true, latencyMilliseconds: 3, problem: null };
+    const malformed = { ...good, id: "other", certificate: { ...seen, fingerprint: "ab:".repeat(200) } };
+
+    const parsed = heartbeatSchema.safeParse({ ...heartbeatWith(), probeResults: [malformed, good] });
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.probeResults).toEqual([good]);
+    expect(parsed.data?.containers).toEqual(heartbeatWith().containers);
   });
 });
 
@@ -167,6 +237,31 @@ describe("a certificate check of a local endpoint", () => {
     await stopAll();
     await plane.app.close();
     await plane.runnerApp.close();
+  });
+
+  it("takes a host's report whole though one of its results does not read, so the host does not go stale", async () => {
+    const before = plane.services.inventoryService.hosts().find(({ id }) => id === hostId)!.lastHeartbeatAt;
+    plane.clock.now += 60_000;
+    const malformed = {
+      id: "probe",
+      generation: "1",
+      attempt: "a1",
+      ok: true,
+      latencyMilliseconds: 3,
+      problem: null,
+      certificate: { fingerprint: "ab:".repeat(200) },
+    };
+
+    const response = await plane.runnerApp.inject({
+      method: "POST",
+      url: RUNNER_ROUTES.heartbeat,
+      payload: { ...heartbeatWith({ dryRun: false, containers: [] }), probeResults: [malformed] },
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    const after = plane.services.inventoryService.hosts().find(({ id }) => id === hostId)!.lastHeartbeatAt;
+    expect(after).toBeGreaterThan(before ?? 0);
   });
 
   it("reports a good certificate trusted by name, with its dates, and opens nothing", async () => {

@@ -6,8 +6,9 @@ import type { TopologyService } from "../inventory/topology-service.js";
 import { DomainError } from "../domain-error.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { API_ERRORS, API_ROUTES, JOB_QUERY } from "../../shared/api.js";
+import { API_ERRORS, API_ROUTES, JOB_IDS_SEPARATOR, JOB_QUERY } from "../../shared/api.js";
 import {
+  JOB_IDS_PER_ASK,
   COMPOSE_PROJECT_PATTERN,
   DIGEST_PATTERN,
   HOST_PACKAGE_ACTIONS,
@@ -86,6 +87,11 @@ const jobParameters = z.object({ jobId: z.uuid() });
 const jobsQuery = z.object({
   [JOB_QUERY.hostId]: z.uuid(),
   [JOB_QUERY.containerName]: z.string().min(1).max(REPORT_LIMITS.nameCharacters).optional(),
+  [JOB_QUERY.ids]: z
+    .string()
+    .transform((ids) => ids.split(JOB_IDS_SEPARATOR))
+    .pipe(z.array(z.uuid()).min(1).max(JOB_IDS_PER_ASK))
+    .optional(),
 });
 
 export function registerJobsRoutes(
@@ -191,6 +197,8 @@ export function registerJobsRoutes(
 
   app.get(API_ROUTES.jobs, async (request) => {
     const query = parseBody(jobsQuery, request.query);
+    const ids = query[JOB_QUERY.ids];
+    if (ids !== undefined) return jobsService.byIds(query[JOB_QUERY.hostId], ids);
     return jobsService.list(query[JOB_QUERY.hostId], query[JOB_QUERY.containerName]);
   });
 

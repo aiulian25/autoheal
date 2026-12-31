@@ -13,15 +13,18 @@ import {
   apiPath,
   type AssignableView,
   type BoardCardView,
+  type BoardColumnPageView,
   type BoardView,
   type EnrolledHostView,
   type TaskDetailView,
 } from "../../shared/api.js";
 import {
   AGENT_AUTOHEAL,
+  BOARD_COLUMN_LIMIT,
   BOARD_DONE_WINDOW_MILLISECONDS,
   HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_SILENT_AFTER_MILLISECONDS,
+  TASK_LIMITS,
   TASK_SNOOZE,
   TASK_SNOOZE_MILLISECONDS,
   type IncidentStatus,
@@ -97,6 +100,44 @@ describe("the board", () => {
       noticed: ["Ordinary medium observation"],
       autoheal: [],
     });
+  });
+
+  it("counts every card a column holds, and gives the rest a page at a time, past the 500 a task list reads", async () => {
+    const sqlite = controlPlane.services.databaseHandle.sqlite;
+    const insert = sqlite.prepare(
+      "INSERT INTO tasks (id, number, title, status, priority, source, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, 'todo', 'low', 'manual', ?, ?, ?)",
+    );
+    const opened = TASK_LIMITS.listItems + 1;
+    for (let number = 1; number <= opened; number += 1) {
+      const at = controlPlane.clock.now - number;
+      insert.run(
+        `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`,
+        10_000 + number,
+        `Look ${number}`,
+        at,
+        at,
+        at,
+      );
+    }
+    const view = await board();
+    expect(view.noticed).toHaveLength(BOARD_COLUMN_LIMIT);
+    expect(view.totals).toMatchObject({ noticed: opened, needsYou: 0 });
+
+    const seen = new Set(view.noticed.map(nameOf));
+    for (let offset = BOARD_COLUMN_LIMIT; offset < opened; offset += BOARD_COLUMN_LIMIT) {
+      const page = (
+        await admin.get(`${apiPath(API_ROUTES.boardColumn, { column: "noticed" })}?offset=${offset}`)
+      ).json<BoardColumnPageView>();
+      expect(page.total).toBe(opened);
+      for (const card of page.cards) seen.add(nameOf(card));
+    }
+    expect(seen.size).toBe(opened);
+    expect((await admin.get(`${apiPath(API_ROUTES.boardColumn, { column: "sideways" })}?offset=0`)).statusCode).toBe(
+      400,
+    );
+    expect((await admin.get(`${apiPath(API_ROUTES.boardColumn, { column: "noticed" })}?offset=-1`)).statusCode).toBe(
+      400,
+    );
   });
 
   it("puts each problem in the column of who has it now", async () => {

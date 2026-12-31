@@ -268,10 +268,14 @@ export class NetworkStore {
       .run(at, NetworkStore.exposureHash(snapshot), JSON.stringify(snapshot), confirmed ? 1 : 0);
   }
 
-  confirmLatestExposure() {
-    this.sqlite
-      .prepare("UPDATE exposure_snapshots SET confirmed = 1 WHERE at = (SELECT MAX(at) FROM exposure_snapshots)")
-      .run();
+  /** Confirms the snapshot taken at `at`, only while it is the latest; false when it is not, or is not there. */
+  confirmExposure(at: number): boolean {
+    const { changes } = this.sqlite
+      .prepare(
+        "UPDATE exposure_snapshots SET confirmed = 1 WHERE at = ? AND at = (SELECT MAX(at) FROM exposure_snapshots)",
+      )
+      .run(at);
+    return changes > 0;
   }
 
   /**

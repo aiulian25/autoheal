@@ -102,19 +102,20 @@ test.describe.serial("a host over SSH, in the sandbox", () => {
 
   test("adds the host with the user's own key, after the host key is compared", async () => {
     await rail(page, "Fleet").click();
-    const add = page.locator("section.add-host");
-    await add.getByRole("textbox", { name: "Name" }).fill(LABEL);
-    await add.getByRole("textbox", { name: "Address" }).fill(SSH_ADDRESS);
-    await add.getByRole("textbox", { name: "User" }).fill(SSH_USER);
-    await add.getByRole("button", { name: "Next" }).click();
-    await add.getByRole("textbox", { name: "Private key" }).fill(key.private);
-    await add.getByRole("button", { name: "Use this key" }).last().click();
-    await add.getByRole("button", { name: "Connect" }).click();
+    await page.getByRole("button", { name: "Connect a new host" }).click();
+    const add = page.getByRole("dialog", { name: "Connect a new host" });
+    await add.getByRole("textbox", { name: /^Name/ }).fill(LABEL);
+    await add.getByRole("textbox", { name: /^Address/ }).fill(SSH_ADDRESS);
+    await add.getByRole("textbox", { name: /^User/ }).fill(SSH_USER);
+    await add.getByRole("combobox", { name: /^Key/ }).selectOption({ label: "Paste a private key…" });
+    await add.getByRole("textbox", { name: /^Private key/ }).fill(key.private);
+    await add.getByRole("button", { name: "Test connection" }).click();
     // The fingerprint offered is the one the host itself prints.
     await expect(add.getByText(fingerprint)).toBeVisible({ timeout: SLOW });
     await expect(add).toContainText("Docker is there");
-    await add.getByRole("button", { name: "Trust and add" }).click();
-    await expect(add).toContainText(`${LABEL} is added.`);
+    // Added, the dialog closes: the host is on the Fleet page.
+    await add.getByRole("button", { name: "Trust and add host" }).click();
+    await expect(add).toBeHidden();
 
     await page.getByRole("article", { name: LABEL, exact: true }).click({ timeout: SLOW });
     await expect(page.getByRole("heading", { name: LABEL, exact: true, level: 1 })).toBeVisible();
@@ -125,11 +126,14 @@ test.describe.serial("a host over SSH, in the sandbox", () => {
 
   test("saves the sudo password for root commands, and goes live with its own containers protected", async () => {
     const card = page.getByRole("region", { name: "Over SSH" });
+    // Each part of the card is folded to its line until opened.
     // The password first: it is checked over the host's session, which saving the settings starts again.
+    await card.getByRole("heading", { name: "Root commands", exact: true }).click();
     await card.getByLabel("Root or sudo password").fill(sudoPassword);
     await card.getByRole("button", { name: "Check and save" }).click();
     await expect(card).toContainText("Saved: Autoheal runs root commands through sudo.", { timeout: SLOW });
 
+    await card.getByRole("heading", { name: "Settings", exact: true }).click();
     const settings = card.getByRole("form", { name: "Settings" });
     await settings
       .getByRole("textbox", { name: "Protected containers" })
@@ -164,7 +168,12 @@ test.describe.serial("a host over SSH, in the sandbox", () => {
     for (const tick of await card.getByRole("checkbox").all()) {
       await tick.setChecked((await tick.getAttribute("aria-label")) === "Select autoheal-security");
     }
-    await card.getByRole("button", { name: "Install now" }).click();
+    // Asked first, in a band that says how many go in.
+    await card.getByRole("button", { name: "Review 1 package" }).click();
+    await card
+      .getByRole("group", { name: /^Install 1 of the \d+ listed packages on / })
+      .getByRole("button", { name: "Install 1", exact: true })
+      .click();
     const terminal = card.getByRole("group", { name: "What the host is doing" });
     await expect(terminal).toContainText(".. install complete Upgraded autoheal-security.", { timeout: SLOW });
     expect(docker("exec", SSH_HOST, "dpkg-query", "-W", "-f", "${Version}", "autoheal-security")).toBe("1.1");
@@ -178,7 +187,8 @@ test.describe.serial("a host over SSH, in the sandbox", () => {
     await page.setViewportSize(PHONE);
     await page.reload();
     await expect(page.getByRole("heading", { name: LABEL, exact: true, level: 1 })).toBeVisible();
-    await expect(page.getByText(TARGET, { exact: true }).first()).toBeVisible({ timeout: SLOW });
+    // Its row among the containers: the folded Networks list names it too, out of sight.
+    await expect(page.getByRole("cell", { name: TARGET, exact: true })).toBeVisible({ timeout: SLOW });
     const { overflow, past } = await sidewaysOverflow(page);
     expect(overflow, past.join(", ")).toBeLessThanOrEqual(0);
   });

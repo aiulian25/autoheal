@@ -179,6 +179,7 @@ export class InventoryService {
       containersJson: JSON.stringify(heartbeat.containers),
       containerAccess: heartbeat.containerAccess ?? false,
       hostTerminal: heartbeat.hostTerminal ?? null,
+      hostTerminalUser: heartbeat.hostTerminalUser ?? null,
       hostDeploy: heartbeat.hostDeploy ?? null,
       docker: hasDocker,
       dockerLostAt: dockerLostSince(host, hasDocker, at),
@@ -257,12 +258,15 @@ export class InventoryService {
     return this.changesWhere(and(eq(hostChanges.hostId, hostId), gte(hostChanges.at, since), concerned), limit);
   }
 
+  // Only what the journal still keeps: a host that stopped reporting clears nothing itself, and the daily clean-up
+  // may not have run since a change went past the two weeks.
   private changesWhere(condition: SQL | undefined, limit: number): HostChangeView[] {
+    const kept = gte(hostChanges.at, this.clock() - HOST_CHANGE_RETENTION_MILLISECONDS);
     return (
       this.databaseHandle.database
         .select()
         .from(hostChanges)
-        .where(condition)
+        .where(and(condition, kept))
         // Newest report first; within one, as it was recorded: the host's own changes, then its containers'.
         .orderBy(desc(hostChanges.at), asc(hostChanges.id))
         .limit(limit)

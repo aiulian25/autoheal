@@ -1,5 +1,5 @@
 import { JARVIS_STATUSES, type JarvisStatus } from "../../shared/jarvis.js";
-import { integer, primaryKey, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, sqliteTable, text, unique, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import {
   ACTION_RESTART,
   ACTION_RESTART_DEPENDENCY,
@@ -54,7 +54,8 @@ import {
   type WorkItemStatus,
 } from "../../shared/constants.js";
 
-// Mirrors the SQL in ./migrations; migrations.test.ts fails if the two drift apart.
+// Mirrors the SQL in ./migrations; migrations.test.ts fails if the two drift apart: tables, columns, primary keys,
+// whether a column may be empty, and each reference with what a delete does to it.
 
 export const users = sqliteTable("users", {
   id: text("id").primaryKey(),
@@ -194,8 +195,12 @@ export const availabilityGroups = sqliteTable("availability_groups", {
 export const availabilityGroupMembers = sqliteTable(
   "availability_group_members",
   {
-    groupId: text("group_id").notNull(),
-    hostId: text("host_id").notNull(),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => availabilityGroups.id, { onDelete: "cascade" }),
+    hostId: text("host_id")
+      .notNull()
+      .references(() => hosts.id, { onDelete: "cascade" }),
     containerName: text("container_name").notNull(),
     failureDomain: text("failure_domain"),
     probeId: text("probe_id"),
@@ -261,6 +266,8 @@ export const hosts = sqliteTable("hosts", {
   containerAccess: integer("container_access", { mode: "boolean" }),
   // Its .env's HOST_TERMINAL, as its runner last said; null from a runner that cannot open a shell on its host.
   hostTerminal: integer("host_terminal", { mode: "boolean" }),
+  // Whom that shell logs in as, as its runner last said; null where it does not say, as one from before this.
+  hostTerminalUser: text("host_terminal_user"),
   // Its .env's HOST_DEPLOY, as its runner last said; null from a runner that cannot install.
   hostDeploy: integer("host_deploy", { mode: "boolean" }),
   // Added without a name: it takes the one its runner reports first.
@@ -513,6 +520,9 @@ export const replayResults = sqliteTable("replay_results", {
   replayDiagnosis: text("replay_diagnosis"),
   changed: integer("changed", { mode: "boolean" }).notNull(),
   error: text("error"),
+  // The model that answered, and its server (null: the default); null model when that was not kept.
+  answeredModel: text("answered_model"),
+  answeredServerId: text("answered_server_id"),
 });
 
 export const tasks = sqliteTable("tasks", {
@@ -528,7 +538,7 @@ export const tasks = sqliteTable("tasks", {
   assigneeUserId: text("assignee_user_id").references(() => users.id, { onDelete: "set null" }),
   assigneeAgent: text("assignee_agent", { enum: AGENTS }),
   createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
-  parentId: text("parent_id"),
+  parentId: text("parent_id").references((): AnySQLiteColumn => tasks.id, { onDelete: "set null" }),
   hostId: text("host_id").references(() => hosts.id),
   resourceKind: text("resource_kind", { enum: TASK_RESOURCES as [TaskResourceKind, ...TaskResourceKind[]] }),
   resourceId: text("resource_id"),

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, lte } from "drizzle-orm";
+import { and, desc, eq, inArray, lte, sql } from "drizzle-orm";
 import { API_ERRORS, type ApprovalView } from "../../shared/api.js";
 import {
   ACTION_RESTART,
@@ -142,38 +142,54 @@ export class ApprovalsService {
     }));
   }
 
+  /**
+   * What the host did with an approved action. A result for one that expired first is kept with that action and in
+   * the trace, and decides the incident only while nothing came after: the approval it carried out is still the
+   * latest decision, and the incident still waits for a person as the expiry left it. A dismissal, a newer approval or
+   * a settlement since stands. Read and written in one transaction, so a decision made meanwhile is seen or comes after.
+   */
   completeWork(host: HostRow, workItemId: string, result: Outcome) {
-    const database = this.databaseHandle.database;
-    const item = database.select().from(workItems).where(eq(workItems.id, workItemId)).get();
-    const awaitingLateResult = item?.deliveredAt != null && item.status === WORK_ITEM_STATUS.expired;
-    if (
-      item === undefined ||
-      item.hostId !== host.id ||
-      (item.status !== WORK_ITEM_STATUS.delivered && !awaitingLateResult)
-    ) {
-      throw new DomainError(API_ERRORS.workItemNotFound);
-    }
-    database
-      .update(workItems)
-      .set({ status: WORK_ITEM_STATUS.done, completedAt: this.clock(), resultJson: JSON.stringify(result) })
-      .where(eq(workItems.id, workItemId))
-      .run();
-    this.incidents.addEvent(item.incidentId, TRACE.workCompleted, { workItemId, ...result });
-    // A late report is evidence for its original action, not permission to overwrite a newer approval.
-    const superseded =
-      awaitingLateResult &&
+    this.databaseHandle.atomically(() => {
+      const database = this.databaseHandle.database;
+      const item = database.select().from(workItems).where(eq(workItems.id, workItemId)).get();
+      const awaitingLateResult = item?.deliveredAt != null && item.status === WORK_ITEM_STATUS.expired;
+      if (
+        item === undefined ||
+        item.hostId !== host.id ||
+        (item.status !== WORK_ITEM_STATUS.delivered && !awaitingLateResult)
+      ) {
+        throw new DomainError(API_ERRORS.workItemNotFound);
+      }
       database
-        .select()
-        .from(workItems)
-        .where(eq(workItems.incidentId, item.incidentId))
-        .all()
-        .some((other) => other.id !== item.id && other.createdAt >= item.createdAt);
-    if (superseded) return;
-    this.incidents.update(item.incidentId, {
-      status: result.verdict === VERDICT_ESCALATED ? INCIDENT_STATUS.awaitingApproval : INCIDENT_STATUS.resolved,
-      verdict: result.verdict,
-      outcome: result.outcome,
+        .update(workItems)
+        .set({ status: WORK_ITEM_STATUS.done, completedAt: this.clock(), resultJson: JSON.stringify(result) })
+        .where(eq(workItems.id, workItemId))
+        .run();
+      this.incidents.addEvent(item.incidentId, TRACE.workCompleted, { workItemId, ...result });
+      if (awaitingLateResult && !this.stillTheDecision(item.incidentId, item.approvalId)) return;
+      this.incidents.update(item.incidentId, {
+        status: result.verdict === VERDICT_ESCALATED ? INCIDENT_STATUS.awaitingApproval : INCIDENT_STATUS.resolved,
+        verdict: result.verdict,
+        outcome: result.outcome,
+      });
     });
+  }
+
+  // Whether this approval is still the incident's latest decision, and the incident still waits for a person.
+  private stillTheDecision(incidentId: string, approvalId: string): boolean {
+    const database = this.databaseHandle.database;
+    const latest = database
+      .select({ id: approvals.id })
+      .from(approvals)
+      .where(eq(approvals.incidentId, incidentId))
+      .orderBy(desc(approvals.decidedAt), desc(sql`rowid`))
+      .get();
+    const incident = database
+      .select({ status: incidents.status })
+      .from(incidents)
+      .where(eq(incidents.id, incidentId))
+      .get();
+    return latest?.id === approvalId && incident?.status === INCIDENT_STATUS.awaitingApproval;
   }
 
   // Work for a revoked host would never be collected; a person would approve into the void.

@@ -78,6 +78,22 @@ describe("replay", () => {
     return (await admin.get(apiPath(API_ROUTES.replay, { replayId: started.id }))).json<ReplayRunView>();
   };
 
+  // Another Ollama decides for the incidents' host, with its own model.
+  const watchedBy = async (watching: FakeOllama) => {
+    const added = await admin.post(API_ROUTES.ollamaServers, {
+      name: "Rowan",
+      url: watching.url(),
+      model: "qwen3:30b-a3b",
+      contextTokens: 32_768,
+    });
+    const hostId = (await admin.get(API_ROUTES.hosts)).json<{ id: string }[]>()[0]!.id;
+    const assigned = await admin.put(
+      apiPath(API_ROUTES.ollamaServerHosts, { serverId: added.json<{ id: string }>().id }),
+      { hostIds: [hostId] },
+    );
+    expect(assigned.statusCode, assigned.body).toBeLessThan(300);
+  };
+
   it("shows how a draft runbook would change past decisions, without publishing it", async () => {
     const draft = await draftRunbook();
     const run = await startReplay([draft.versions[0]!.id]);
@@ -86,6 +102,7 @@ describe("replay", () => {
       incidentCount: 3,
       changedCount: 3,
       modelName: "qwen3:4b-instruct",
+      answeredModels: ["qwen3:4b-instruct"],
     });
     expect(run.results.map((result) => [result.containerName, result.originalAction, result.replayAction])).toEqual([
       ["redis", "escalate", "restart"],
@@ -150,30 +167,61 @@ describe("replay", () => {
     watching.models = { "qwen3:30b-a3b": {} };
     watching.handler = () => answer({ action: "restart", target: "x", diagnosis: "the host's own Ollama" });
     try {
-      const added = await admin.post(API_ROUTES.ollamaServers, {
-        name: "Rowan",
-        url: watching.url(),
-        model: "qwen3:30b-a3b",
-        contextTokens: 32_768,
-      });
-      const hostId = (await admin.get(API_ROUTES.hosts)).json<{ id: string }[]>()[0]!.id;
-      const assigned = await admin.put(
-        apiPath(API_ROUTES.ollamaServerHosts, { serverId: added.json<{ id: string }>().id }),
-        {
-          hostIds: [hostId],
-        },
-      );
-      expect(assigned.statusCode, assigned.body).toBeLessThan(300);
+      await watchedBy(watching);
       const asked = ollama.requests.length;
 
       const run = await startReplay([]);
-      expect(run).toMatchObject({ status: "finished", incidentCount: 3, modelName: "qwen3:30b-a3b" });
+      expect(run).toMatchObject({
+        status: "finished",
+        incidentCount: 3,
+        modelName: "qwen3:30b-a3b",
+        answeredModels: ["qwen3:30b-a3b"],
+      });
       expect(run.results.map((result) => result.replayDiagnosis)).toEqual(Array(3).fill("the host's own Ollama"));
       expect(watching.requests).toHaveLength(3);
       expect(ollama.requests).toHaveLength(asked);
     } finally {
       await watching.close();
     }
+  });
+
+  it("keeps which model answered each incident when the host's own Ollama stops answering part-way", async () => {
+    const watching = await FakeOllama.start();
+    watching.models = { "qwen3:30b-a3b": {} };
+    let asked = 0;
+    watching.handler = async () => {
+      asked += 1;
+      if (asked === 1) return answer({ action: "restart", target: "x", diagnosis: "the host's own Ollama" });
+      // Gone between one incident and the next: the default answers the rest.
+      watching.goAway();
+      return new Promise(() => undefined);
+    };
+    try {
+      await watchedBy(watching);
+      const before = (await admin.get(API_ROUTES.incidents)).json<IncidentSummaryView[]>();
+
+      const run = await startReplay([]);
+
+      expect(run).toMatchObject({ modelName: "qwen3:30b-a3b", answeredModels: ["qwen3:30b-a3b", "qwen3:4b-instruct"] });
+      expect(run.results.map(({ containerName, answeredModel }) => [containerName, answeredModel])).toEqual([
+        ["redis", "qwen3:30b-a3b"],
+        ["tika", "qwen3:4b-instruct"],
+        ["paperless", "qwen3:4b-instruct"],
+      ]);
+      expect((await admin.get(API_ROUTES.incidents)).json()).toEqual(before);
+      expect(controlPlane.services.databaseHandle.database.select().from(workItems).all()).toEqual([]);
+    } finally {
+      await watching.close();
+    }
+  });
+
+  it("knows a run from before the answering model was kept only by the one it was to ask", async () => {
+    const run = await startReplay([]);
+    controlPlane.services.databaseHandle.sqlite.prepare("UPDATE replay_results SET answered_model = NULL").run();
+
+    const kept = (await admin.get(apiPath(API_ROUTES.replay, { replayId: run.id }))).json<ReplayRunView>();
+    expect(kept).toMatchObject({ modelName: "qwen3:4b-instruct", answeredModels: null });
+    expect(kept.results.map(({ answeredModel }) => answeredModel)).toEqual([null, null, null]);
   });
 
   it("asks another model the same Ollama has, over as many recent incidents as asked, and refuses one it lacks", async () => {

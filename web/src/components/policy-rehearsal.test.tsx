@@ -226,3 +226,33 @@ it("refuses applying a stale review when the live host default changed", async (
   );
   expect(fetch.mock.calls.some(([, options]) => options.method === "PUT")).toBe(false);
 });
+it("asks for a fresh review of every rerun, the form unchanged or not, and applies nothing until then", async () => {
+  const { fetch, changeLiveDefault } = show();
+  await screen.findByRole("button", { name: "Run policy rehearsal" });
+  fireEvent.change(screen.getByRole("combobox", { name: "Proposed failure policy" }), { target: { value: "restart" } });
+  fireEvent.click(screen.getByRole("button", { name: "Run policy rehearsal" }));
+  await screen.findByRole("region", { name: "Policy rehearsal result" });
+  const reviewBox = () =>
+    screen.getByRole<HTMLInputElement>("checkbox", {
+      name: "I reviewed the default change and the rehearsal assumptions.",
+    });
+  fireEvent.click(reviewBox());
+  expect(reviewBox().checked).toBe(true);
+
+  // The host's default changed elsewhere; the same form is run again.
+  changeLiveDefault("tell");
+  fireEvent.click(screen.getByRole("button", { name: "Run policy rehearsal" }));
+  await waitFor(() => expect(reviewBox().checked).toBe(false));
+  const apply = screen.getByRole<HTMLButtonElement>("button", { name: "Apply reviewed host default" });
+  expect(apply.disabled).toBe(true);
+  expect(fetch.mock.calls.some(([, options]) => options.method === "PUT")).toBe(false);
+
+  fireEvent.click(reviewBox());
+  fireEvent.click(apply);
+  await screen.findByRole("status");
+  expect(
+    fetch.mock.calls
+      .filter(([, options]) => options.method === "PUT")
+      .map(([, options]) => JSON.parse(options.body as string)),
+  ).toEqual([{ restartDefault: "restart" }]);
+});

@@ -322,7 +322,7 @@ export const HOSTS_TEXT = {
     noFacts: "Its runner has not said anything about its packages yet: an older runner, or no host root mounted.",
     unattended: {
       apt: "unattended-upgrades installs the security fixes here; Autoheal only reports what it did.",
-      dnf: "dnf-automatic installs updates here by itself; Autoheal only reports.",
+      dnf: "dnf-automatic installs updates here by itself; Autoheal only reports. Autoheal does not read which updates it is set to install: it counts the security fixes as dnf-automatic's and lists the rest as waiting for you, also where dnf-automatic is set to install everything.",
     } satisfies Record<HostPackageManager, string>,
     alwaysAsks: "Every update here waits for you.",
     notChecked: "Not checked yet.",
@@ -429,6 +429,12 @@ export const HOSTS_TEXT = {
       failed: (outcome: string) => `.. ${outcome}`,
       refetching: "Re-fetching available packages ..",
       refetched: "Re-fetching available packages .. done",
+      // A check made after the job that did not end well: the job's own result above stands.
+      refetchFailed: (reason: string) => `A check of the available packages after this did not finish: ${reason}`,
+      refetchExpired:
+        "A check of the available packages after this never ran: the host's runner did not take it in time.",
+      lastConfirmed: "The list is as it was last confirmed,",
+      neverConfirmed: "The list has not been confirmed yet.",
       back: "Return to package list",
     },
     recentJobs: "Package jobs",

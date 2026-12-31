@@ -26,7 +26,9 @@ export const BEFORE_ONE_PERSON = onePersonMigration.version - 1;
 // What schemas since then added to tables that file already had: bringing it up to date adds each again.
 const ADDED_SINCE =
   "ALTER TABLE login_attempts DROP COLUMN step; DROP INDEX network_flows_by_pair; DROP TABLE checkpoint_exceptions; " +
-  "ALTER TABLE jobs DROP COLUMN tag_ending;";
+  "ALTER TABLE jobs DROP COLUMN tag_ending; ALTER TABLE service_probes DROP COLUMN last_asked_at; " +
+  "ALTER TABLE replay_results DROP COLUMN answered_model; ALTER TABLE replay_results DROP COLUMN answered_server_id; " +
+  "ALTER TABLE hosts DROP COLUMN host_terminal_user;";
 
 /** A file made now, put back as that schema left it: no rule against a second person, grants and delegated jobs kept. */
 export function asBeforeOnePerson(handle: DatabaseHandle) {

@@ -1,5 +1,6 @@
 import type { ShutdownJournal } from "./shutdown-journal.js";
 import { join } from "node:path";
+import { z } from "zod";
 import { helperReportSchema, type HelperReport } from "../host-helper/helper-report.js";
 import {
   COMMAND_HOST_HELPER,
@@ -17,6 +18,7 @@ import {
   HOST_PACKAGE_LOG_READ_BYTES,
   HOST_PACKAGE_MANAGER,
   HOST_PACKAGE_OUTCOMES,
+  HOST_PACKAGE_RUNNING,
   JOB_OUTCOMES,
   HOST_PACKAGE_RUN_PATTERN,
   HOST_PACKAGE_STATUS_FILE,
@@ -42,7 +44,7 @@ import type { HostJob, JobResult } from "../shared/protocol.js";
 import { redactSecrets } from "../shared/redaction.js";
 import type { DockerClient } from "./docker-client.js";
 import { LOCAL_HOST_FILES, type HostFiles } from "./host-files.js";
-import { parseCheck, problemIn } from "./package-check.js";
+import { incompleteCheck, parseCheck, problemIn } from "./package-check.js";
 import { packageSupport } from "./package-facts.js";
 import type { RemedyGuard } from "./remedy-guard.js";
 
@@ -58,7 +60,9 @@ export interface HostPackageJobsDependencies {
   applicationRecoveryPending?: () => boolean;
   journal?: Pick<ShutdownJournal, "run" | "delegate">;
   // Absent on a host without Docker: there are no containers to watch come back after an upgrade.
-  docker?: Pick<DockerClient, "inspect" | "create" | "start" | "remove" | "logs" | "containerSummaries">;
+  docker?: Pick<DockerClient, "inspect" | "create" | "start" | "remove" | "logs" | "containerSummaries"> &
+    // Where what ran before a run is kept; absent in a caller from before it, which then keeps it in memory alone.
+    Partial<Pick<DockerClient, "volumes" | "createVolume" | "removeVolume">>;
   // How the unit is started: by this runner's helper container unless given (over SSH, as root).
   startUnit?: PackageUnitStarter;
   // How the host's files are read; its mount here unless given.
@@ -113,6 +117,20 @@ function reportIn(printed: string): HelperReport {
     // Not JSON: reported below with what it printed.
   }
   return { outcome: HOST_HELPER_OUTCOME.failed, reason: printed.trim().slice(0, ERROR_TEXT_LIMIT) };
+}
+
+// The names of the containers that ran before a run, each with the container it named then.
+type RunningBefore = ReadonlyMap<string, string>;
+const NONE_RUNNING: RunningBefore = new Map();
+const rememberedSchema = z.array(z.tuple([z.string(), z.string()])).max(HOST_PACKAGE_RUNNING.containersLimit);
+// A reboot takes every container down with the host, and a check changes nothing: neither leaves one missing.
+const watchesContainers = (verb: HostPackageVerb) => verb !== HOST_PACKAGE_VERB.check && !isPowerVerb(verb);
+function safeJson(text: string | undefined): unknown {
+  try {
+    return JSON.parse(text ?? "");
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -191,7 +209,7 @@ export class HostPackageJobs {
       const modifiedAt = (await this.files.modifiedAt(join(directory, file))) ?? 0;
       const recent = this.now() - modifiedAt < HOST_RUN_FOLLOW_WINDOW_MILLISECONDS;
       if (manager !== null && recent) {
-        runs.push({ jobId, result: this.follow(jobId, verb as HostPackageVerb, manager, [], true) });
+        runs.push({ jobId, result: this.follow(jobId, verb as HostPackageVerb, manager, [], true, null) });
       }
     }
     return runs;
@@ -214,15 +232,21 @@ export class HostPackageJobs {
     }
     if (verb !== HOST_PACKAGE_VERB.check && this.dependencies.applicationRecoveryPending?.())
       return failure(APPLICATION_RECOVERY_PENDING);
+    // Looked at and written down before the unit starts: it may stop containers within moments, and a runner that
+    // starts again midway finds them down with nothing else to say they ran.
+    const before = watchesContainers(verb) ? await this.runningContainers() : NONE_RUNNING;
+    if (before.size > 0) await this.remember(job.id, before);
     const report = await this.startUnit(permission.manager, verb, job.id, job.packages);
     if (report.outcome === HOST_HELPER_OUTCOME.busy) {
+      await this.forget(job.id);
       return failure(HOST_PACKAGE_OUTCOMES.busy);
     }
     if (report.outcome === HOST_HELPER_OUTCOME.failed) {
+      await this.forget(job.id);
       return failure(HOST_PACKAGE_OUTCOMES.helperFailed(report.reason ?? ""));
     }
     await this.dependencies.journal?.delegate(job.id);
-    return this.follow(job.id, verb, permission.manager, job.packages, false);
+    return this.follow(job.id, verb, permission.manager, job.packages, false, before);
   }
 
   // Only the host's own .env lets a package job through (any setting but off: the control plane keeps the jobs
@@ -315,17 +339,41 @@ export class HostPackageJobs {
     throw new Error(HOST_HELPER_MESSAGES.didNotFinish);
   }
 
-  private async runningContainers(): Promise<Set<string>> {
+  // Each running container's names, with the container they name.
+  private async runningContainers(): Promise<RunningBefore> {
     const containers = (await this.dependencies.docker?.containerSummaries()) ?? [];
     const running = containers.filter(({ State }) => State === CONTAINER_STATE_RUNNING);
-    return new Set(running.flatMap(({ Names }) => Names.map((name) => name.replace(/^\//, ""))));
+    return new Map(running.flatMap(({ Id, Names }) => Names.map((name) => [name.replace(/^\//, ""), Id] as const)));
+  }
+
+  private volumeOf = (jobId: string) => `${HOST_PACKAGE_RUNNING.volumePrefix}${jobId}`;
+
+  // Written before the run starts, where a later runner can read it. One that cannot be written stops the run before
+  // it begins: without it a restart midway would leave what the run stopped down, unnamed.
+  private async remember(jobId: string, before: RunningBefore) {
+    const kept = [...before].slice(0, HOST_PACKAGE_RUNNING.containersLimit);
+    await this.dependencies.docker?.createVolume?.(this.volumeOf(jobId), {
+      [HOST_PACKAGE_RUNNING.label]: JSON.stringify(kept),
+    });
+  }
+
+  // What was written down for this run; null where nothing was, as for a run a runner from before this started.
+  private async remembered(jobId: string): Promise<RunningBefore | null> {
+    const volumes = (await this.dependencies.docker?.volumes?.(HOST_PACKAGE_RUNNING.label)) ?? [];
+    const label = volumes.find(({ Name }) => Name === this.volumeOf(jobId))?.Labels?.[HOST_PACKAGE_RUNNING.label];
+    const parsed = rememberedSchema.safeParse(safeJson(label));
+    return parsed.success ? new Map(parsed.data) : null;
+  }
+
+  private async forget(jobId: string) {
+    await this.dependencies.docker?.removeVolume?.(this.volumeOf(jobId)).catch(() => undefined);
   }
 
   // What ran before and isn't running now, after Docker's restart policies had their chance.
-  private async notBack(before: ReadonlySet<string>): Promise<string[]> {
+  private async notBack(before: RunningBefore): Promise<string[]> {
     const missing = async () => {
       const running = await this.runningContainers();
-      return [...before].filter((name) => !running.has(name));
+      return [...before.keys()].filter((name) => !running.has(name));
     };
     if ((await missing()).length === 0) {
       return [];
@@ -339,7 +387,7 @@ export class HostPackageJobs {
    * an update of Docker stops every container, and a policy on failure brings back none that stopped cleanly. Started
    * again, as the host was; never one set never to restart, a protected one, or the runner itself.
    */
-  private async startAgain(names: readonly string[]): Promise<string[]> {
+  private async startAgain(names: readonly string[], before: RunningBefore): Promise<string[]> {
     const { docker, settings } = this.dependencies;
     if (docker === undefined) return [];
     const startedAgain: string[] = [];
@@ -347,6 +395,8 @@ export class HostPackageJobs {
       if (name === settings.selfContainerName || settings.protectedContainers.has(name)) continue;
       const details = await docker.inspect(name).catch(() => null);
       if (details === null || restartPolicyOf(details) === RESTART_POLICY_NONE) continue;
+      // The very container that ran before: one made since under its name is someone's own doing.
+      if (details.Id !== undefined && details.Id !== before.get(name)) continue;
       const startedNow = await docker.start(name).then(
         () => true,
         () => false,
@@ -388,8 +438,14 @@ export class HostPackageJobs {
     manager: HostPackageManager,
     packages: readonly string[],
     resumed: boolean,
+    // What ran before the run began; null for a run taken up again, which reads what was written down for it.
+    before: RunningBefore | null,
   ): Promise<JobResult> {
-    const work = () => this.followRun(jobId, verb, manager, packages, resumed);
+    const work = async () => {
+      const result = await this.followRun(jobId, verb, manager, packages, resumed, before);
+      await this.forget(jobId);
+      return result;
+    };
     return resumed ? this.dependencies.guard.operations.host(work) : work();
   }
 
@@ -399,13 +455,17 @@ export class HostPackageJobs {
     manager: HostPackageManager,
     packages: readonly string[],
     resumed: boolean,
+    seenBefore: RunningBefore | null,
   ): Promise<JobResult> {
     const { guard, settings } = this.dependencies;
     const started = this.now();
     const changing = verb !== HOST_PACKAGE_VERB.check;
-    // A reboot takes every container down with the host: none of them is missing afterwards.
-    const watching = changing && !isPowerVerb(verb);
-    const before = watching ? await this.runningContainers() : new Set<string>();
+    const watching = watchesContainers(verb);
+    // A run taken up again reads what was written down before it began. Where nothing was, as for one a runner from
+    // before this started, only what runs now is known to have been running: nothing else is started on a guess.
+    const before = watching
+      ? (seenBefore ?? (await this.remembered(jobId)) ?? (await this.runningContainers()))
+      : NONE_RUNNING;
     if (changing) {
       guard.holdHost();
     }
@@ -432,7 +492,7 @@ export class HostPackageJobs {
         .catch(wentAway(null))) ?? "";
     const output = redactSecrets(log, []).slice(-JOB_OUTPUT_CHARACTERS) || null;
     const missing = watching ? await this.notBack(before) : [];
-    const startedAgain = await this.startAgain(missing);
+    const startedAgain = await this.startAgain(missing, before);
     const stillDown = missing.filter((name) => !startedAgain.includes(name));
     const suffix =
       (startedAgain.length > 0 ? HOST_PACKAGE_OUTCOMES.startedAgain(startedAgain) : "") +
@@ -452,7 +512,8 @@ export class HostPackageJobs {
     }
     const done = this.success(verb, manager, packages, log, resumed);
     // A check that went well is all in its result; the package manager's own words are kept for the rest.
-    return { ...done, outcome: done.outcome + suffix, output: verb === HOST_PACKAGE_VERB.check ? null : output };
+    const checked = verb === HOST_PACKAGE_VERB.check && done.succeeded;
+    return { ...done, outcome: done.outcome + suffix, output: checked ? null : output };
   }
 
   private success(
@@ -463,6 +524,9 @@ export class HostPackageJobs {
     resumed: boolean,
   ): Omit<JobResult, "output"> {
     if (verb === HOST_PACKAGE_VERB.check) {
+      // Its unit ended well, but a list it needs did not answer in full: no packages are said, so the last check stands.
+      const incomplete = incompleteCheck(manager, log);
+      if (incomplete !== null) return { succeeded: false, outcome: incomplete };
       const check = parseCheck(manager, log);
       const notes = [
         check.refreshProblem === null ? "" : HOST_PACKAGE_OUTCOMES.notRefreshed(check.refreshProblem),

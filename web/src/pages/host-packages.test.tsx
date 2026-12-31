@@ -421,6 +421,53 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(await screen.findByText("All installed packages are up to date.")).toBeTruthy();
   });
 
+  describe("a check after a finished package job that did not end well", () => {
+    const CONFIRMED = Date.now() - 2 * 60 * 60 * 1000;
+    const started = job({ status: "delivered", packages: ["openssl"] });
+    const finished = {
+      ...started,
+      status: "succeeded" as const,
+      completedAt: Date.now(),
+      outcome: "Upgraded openssl.",
+    };
+    const after = (over: Partial<JobView>) =>
+      job({
+        id: "j2",
+        action: "check_packages",
+        requestedBy: "Autoheal",
+        packages: [],
+        createdAt: Date.now() + 1,
+        ...over,
+      });
+    // The run is followed from when it is seen running, and the check comes once it has ended.
+    const shownWith = async (check: JobView) => {
+      const { refresh } = show(view({ running: started, recent: [started] }));
+      await screen.findByRole("group", { name: TEXT.hostPackages.run.title });
+      await refresh(view({ checkedAt: CONFIRMED, recent: [check, finished] }));
+      return within(screen.getByRole("group", { name: TEXT.hostPackages.run.title }));
+    };
+
+    it.each([
+      ["failed", after({ status: "failed", outcome: "It failed: apt-get update exited with 100." })],
+      ["was never taken", after({ status: "expired" })],
+    ])(
+      "is not called done when it %s, says why and how old the list is, and leaves the job's own result",
+      async (_how, check) => {
+        const run = await shownWith(check);
+        const said = (await run.findByText(/^A check of the available packages after this/)).textContent!;
+
+        expect(run.queryByText("Re-fetching available packages .. done")).toBeNull();
+        expect(said).toContain(
+          check.status === "expired"
+            ? TEXT.hostPackages.run.refetchExpired
+            : TEXT.hostPackages.run.refetchFailed("It failed: apt-get update exited with 100."),
+        );
+        expect(said).toContain(`${TEXT.hostPackages.run.lastConfirmed} 2 hours ago.`);
+        expect(run.getByText(".. install complete Upgraded openssl.")).toBeTruthy();
+      },
+    );
+  });
+
   it("follows an update Autoheal started, and says how one failed", async () => {
     const nightly = job({ status: "delivered", requestedBy: "Autoheal", output: "Unpacking openssl ..." });
     const { refresh } = show(view({ running: nightly, recent: [nightly] }));

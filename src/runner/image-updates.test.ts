@@ -357,6 +357,68 @@ describe("a tag whose digest moved with nothing new for this machine", () => {
   });
 });
 
+describe("a tag whose index moved for another architecture than the host's", () => {
+  const id = imageId("a");
+  const reference = "redis:latest";
+  // One index for every host: its arm64 image is the one an arm64 host runs, its amd64 image is new.
+  const configs: Record<string, string> = { arm64: id, amd64: imageId("b") };
+  const checkerOn = (architecture: string | undefined) => {
+    const asked: (string | null | undefined)[] = [];
+    const checker = new ImageUpdateChecker(
+      {
+        containerSummaries: async () => [summary("cache", reference, id)],
+        inspect: async () => null,
+        inspectImage: async () => ({
+          Id: id,
+          RepoDigests: [`redis@${digest("1")}`],
+          ...(architecture === undefined ? {} : { Architecture: architecture }),
+        }),
+      },
+      {
+        tags: async () => [],
+        digest: async ({ tag }) => (tag === "latest" ? digest("2") : tag),
+        labels: async (_reference, _digest, read) => {
+          asked.push(read);
+          return { ...labelled(`8.2-${read ?? "own"}`), configDigest: configs[read ?? "amd64"] };
+        },
+      },
+    );
+    return { checker, asked };
+  };
+
+  it("is no update on a host of the architecture whose image did not change, read as that architecture", async () => {
+    const { checker, asked } = checkerOn("arm64");
+    expect((await checker.checkAll()).available).toBe(0);
+    expect(checker.resultFor(id, reference)).toMatchObject({ status: "current", remote: null });
+    expect(asked).toEqual(["arm64"]);
+  });
+
+  it("is one on a host of the architecture whose image changed, with that image's labels", async () => {
+    configs.arm64 = imageId("c");
+    try {
+      const { checker } = checkerOn("arm64");
+      await checker.checkAll();
+      expect(checker.resultFor(id, reference)).toMatchObject({ status: "available", remote: { version: "8.2-arm64" } });
+    } finally {
+      configs.arm64 = id;
+    }
+  });
+
+  it("is one on a host of the other architecture, whose image is new, with its own labels", async () => {
+    const { checker, asked } = checkerOn("amd64");
+    await checker.checkAll();
+    expect(checker.resultFor(id, reference)).toMatchObject({ status: "available", remote: { version: "8.2-amd64" } });
+    expect(asked).toEqual(["amd64"]);
+  });
+
+  it("is read as the runner's own architecture for an image Docker gives none for", async () => {
+    const { checker, asked } = checkerOn(undefined);
+    await checker.checkAll();
+    expect(asked).toEqual([null]);
+    expect(checker.resultFor(id, reference)).toMatchObject({ status: "available", remote: { version: "8.2-own" } });
+  });
+});
+
 describe("a newer version than the tag a container runs", () => {
   const id = imageId("a");
   // `pointsTo`: a tag's image, or null for one whose image cannot be read.

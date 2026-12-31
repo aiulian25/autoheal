@@ -19,6 +19,8 @@ import { NETWORK_PERIODS, type NetworkPeriod } from "./network-watch.js";
 // Device names, addresses and who talks to whom are a home's private details: for admins.
 const macParameters = z.object({ mac: z.string().regex(/^[0-9a-f:]{17}$/) });
 const periodQuery = z.object({ period: z.enum(Object.keys(NETWORK_PERIODS) as [NetworkPeriod]).optional() });
+// The snapshot the page showed; none from a page older than this.
+const firewallConfirmBody = z.object({ snapshotAt: z.number().int().nonnegative().nullable().optional() });
 const REPORT_FILE = "network-report.csv";
 
 export function registerNetworkRoutes(app: FastifyInstance, services: ControlPlaneServices) {
@@ -94,11 +96,16 @@ export function registerNetworkRoutes(app: FastifyInstance, services: ControlPla
   );
   app.get(API_ROUTES.networkFirewall, async () => networkWatch.firewall());
   app.post(API_ROUTES.networkFirewallConfirm, async (request, reply) => {
-    networkWatch.confirmExposure();
-    auditLog.recordUserAction(actorOf(request), AUDIT_ACTIONS.networkExposureConfirmed, {
-      kind: TARGET_INTEGRATION,
-      id: "router",
-    });
+    // A page from before it said which snapshot it showed is asked to look again, not taken as confirming the latest.
+    const { snapshotAt } = parseBody(firewallConfirmBody, request.body ?? {});
+    if (snapshotAt === undefined || snapshotAt === null) throw new DomainError(API_ERRORS.networkSnapshotChanged);
+    networkWatch.confirmExposure(snapshotAt);
+    auditLog.recordUserAction(
+      actorOf(request),
+      AUDIT_ACTIONS.networkExposureConfirmed,
+      { kind: TARGET_INTEGRATION, id: "router" },
+      { snapshotAt },
+    );
     return reply.code(HTTP_STATUS.noContent).send();
   });
   app.get(API_ROUTES.networkMap, async () => networkWatch.map());

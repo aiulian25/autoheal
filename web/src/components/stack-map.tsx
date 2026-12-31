@@ -64,7 +64,9 @@ export function pathOf(from: Point, to: Point, bend: number) {
 export function StackMap({ snapshot }: { snapshot: TopologySnapshot }) {
   const named = snapshot.edges.some((edge) => edge.via !== undefined);
   const [grouped, setGrouped] = useState(false);
-  const graph = useMemo(() => mapGraph(snapshot, grouped && named), [snapshot, grouped, named]);
+  // Laid out again only when what is on the host, or how it is linked, has changed: a report that differs in nothing
+  // but when it was taken brings the same lists, and the map stays as it is.
+  const graph = useMemo(() => mapGraph(snapshot, grouped && named), [snapshot.nodes, snapshot.edges, grouped, named]);
   const laidOut = useMemo(() => layoutMap(graph), [graph]);
   const [moved, setMoved] = useState(new Map<string, Point>());
   const [lit, setLit] = useState<string | null>(null);

@@ -1,7 +1,32 @@
 import { describe, expect, it } from "vitest";
+import { OLLAMA_MODEL_LIST_LIMIT } from "../../shared/constants.js";
 import { OllamaMonitor } from "./ollama-monitor.js";
 
 describe("OllamaMonitor", () => {
+  it.each([
+    ["listed past the most the page shows", "qwen3:4b-instruct", { name: "qwen3:4b-instruct" }, true],
+    ["listed past it under its default tag, by its model field alone", "qwen3", { model: "qwen3:latest" }, true],
+    ["not there at all", "qwen3:4b-instruct", { name: "mistral:7b" }, false],
+  ])("finds the configured model %s, and shows no more than its limit", async (_case, model, last, present) => {
+    const before = Array.from({ length: OLLAMA_MODEL_LIST_LIMIT }, (_, index) => ({ name: `filler-${index}:1b` }));
+    const facts = { answers: true, thinks: false, contextLength: 32_768 };
+    const monitor = new OllamaMonitor(
+      {
+        model,
+        version: async () => "0.12.6",
+        models: async () => ({ models: [...before, last] }),
+        running: async () => ({ models: [] }),
+        modelFacts: async () => facts,
+      },
+      () => 1_000,
+    );
+
+    await monitor.check();
+
+    expect(monitor.status()).toMatchObject({ modelPresent: present, facts: present ? facts : null });
+    expect(monitor.status().models).toHaveLength(OLLAMA_MODEL_LIST_LIMIT);
+  });
+
   it("reports the version, the models and what is loaded, whether the model is there, and what it says of itself", async () => {
     let up = true;
     const monitor = new OllamaMonitor(

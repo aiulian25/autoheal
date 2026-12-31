@@ -101,6 +101,9 @@ describe("what Jarvis is told", () => {
       counted: true,
     }));
     expect(planJarvis([...many, silent], full, NOW).map(({ kind }) => kind)).toEqual(["host_silent"]);
+    // Ten already sent today, said or still waiting to be said again, leave no room for another that is not urgent,
+    // however much it weighs.
+    expect(planJarvis([high, silent], full, NOW).map(({ kind }) => kind)).toEqual(["host_silent"]);
   });
 
   it("leaves out anything there to build things, by name or image", () => {

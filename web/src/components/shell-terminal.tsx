@@ -170,7 +170,7 @@ export function ContainerTerminal({
   );
 }
 
-/** A shell on the host itself, under its page's header: the SSH user's over SSH, root's elsewhere; full window too. */
+/** A shell on the host itself, under its page's header: the SSH user's over SSH, its runner's login elsewhere. */
 export function HostTerminal({ host, onClose }: { host: HostView; onClose: () => void }) {
   const [full, setFull] = useState(false);
   const overSsh = host.kind === HOST_KIND.ssh;
@@ -180,7 +180,7 @@ export function HostTerminal({ host, onClose }: { host: HostView; onClose: () =>
     <ShellPanel
       openPath={apiPath(API_ROUTES.hostTerminals, { hostId: host.id })}
       title={text.title(host.label)}
-      noteOf={(user) => (overSsh ? text.note.ssh(host.label, user) : text.note.helper(host.label))}
+      noteOf={(user) => (overSsh ? text.note.ssh(host.label, user) : text.note.helper(host.label, user))}
       whoOf={overSsh ? text.who.ssh : text.who.helper}
       onClose={onClose}
       className={full ? "host-terminal terminal-full" : "host-terminal"}

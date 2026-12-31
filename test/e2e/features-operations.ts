@@ -14,6 +14,8 @@ import { E2E_IMAGE, E2E_LABEL, E2E_NETWORK, VICTIM } from "./global-setup.js";
 import type { FeatureUIContext } from "./feature-context.js";
 
 const LONG = 150_000;
+// How long one press of the search shortcut is given to take.
+const SHORTCUT_WAIT = 1_000;
 const PROVIDER = "autoheal-e2e-notification-provider";
 const REHEARSAL = "autoheal-e2e-rehearsal";
 async function hostOf(page: Page) {
@@ -110,10 +112,9 @@ export async function verifyNotifications({ page, docker }: FeatureUIContext) {
     const rule = routing.locator("section.section").last();
     const host = await hostOf(page);
     await rule.getByRole("combobox").selectOption(host.id);
-    await rule
-      .getByRole("group", { name: "Primary channels (none suppresses primary sends)" })
-      .getByLabel("ntfy", { exact: true })
-      .uncheck();
+    // Every channel starts ticked: only Gotify stays.
+    const primary = rule.getByRole("group", { name: "Primary channels (none suppresses primary sends)" });
+    for (const other of ["ntfy", "webhook"]) await primary.getByLabel(other, { exact: true }).uncheck();
     await rule.getByLabel("Quiet hours (UTC)", { exact: true }).check();
     const future = (new Date().getUTCHours() + 6) % 24;
     await rule.getByLabel("Quiet from", { exact: true }).fill(`${String(future).padStart(2, "0")}:00`);
@@ -182,8 +183,11 @@ export async function verifyNotifications({ page, docker }: FeatureUIContext) {
     if (configured) {
       await page.goto("/settings#notifications");
       const channel = page.locator("li.channel").filter({ has: page.getByText("Gotify", { exact: true }) });
-      page.once("dialog", (dialog) => void dialog.accept());
       await channel.getByRole("button", { name: "Remove", exact: true }).click();
+      await channel
+        .getByRole("group", { name: "Stop using Gotify?", exact: true })
+        .getByRole("button", { name: "Stop using Gotify", exact: true })
+        .click();
       await expect(channel.getByRole("button", { name: "Set up Gotify" })).toBeVisible();
     }
     docker("rm", "-f", PROVIDER);
@@ -193,8 +197,11 @@ export async function verifyNotifications({ page, docker }: FeatureUIContext) {
 export async function verifySearch({ page, openHost }: FeatureUIContext) {
   await page.goto("/incidents");
   const search = page.getByRole("combobox", { name: "Search infrastructure" });
-  await page.keyboard.press("Control+k");
-  await expect(search).toBeFocused();
+  // The shortcut is heard once the dashboard has drawn itself: pressed again until it is.
+  await expect(async () => {
+    await page.keyboard.press("Control+k");
+    await expect(search).toBeFocused({ timeout: SHORTCUT_WAIT });
+  }).toPass();
   await search.fill("e2e-host");
   const results = page.getByRole("listbox", { name: "Infrastructure search results" });
   await expect(results.getByRole("group", { name: "Hosts" }).getByRole("option")).toContainText("e2e-host");

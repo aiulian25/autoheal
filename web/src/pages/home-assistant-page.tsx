@@ -93,7 +93,11 @@ function SafetySection({ view }: { view: HomeAssistantView }) {
                   </td>
                   <td>{device.area ?? <Missing />}</td>
                   <td>
-                    <Flag value={device.alarm} bad={SAFETY_PROBLEMS.alarm} />
+                    {device.alarm === null ? (
+                      <Badge value={SAFETY_PROBLEMS.alarmUnread} />
+                    ) : (
+                      <Flag value={device.alarm} bad={SAFETY_PROBLEMS.alarm} />
+                    )}
                   </td>
                   <td>
                     <Availability available={device.online} offlineLabel={SAFETY_PROBLEMS.offline} />

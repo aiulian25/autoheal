@@ -124,8 +124,9 @@ export function CopyCoverage({
   const queryClient = useQueryClient();
   const { path, queryKey } = exceptionsQuery(container);
   const exceptions = useQuery({ queryKey, queryFn: () => api<CheckpointExceptionView[]>("GET", path) });
-  // The review that waits for a yes: of which mount, by where it is mounted, and of what in it.
-  const [asking, setAsking] = useState<{ target: string; kind: CheckpointExceptionKind } | null>(null);
+  // The review that waits for a yes: of which mount, by where it is mounted and what is mounted there, and of what in
+  // it. Another source mounted there since is another mount: its yes is asked anew.
+  const [asking, setAsking] = useState<{ target: string; source: string; kind: CheckpointExceptionKind } | null>(null);
   const keep = (reviewed: CheckpointExceptionView[]) => {
     queryClient.setQueryData(queryKey, reviewed);
     // Its runner hears of it with its next report: what it then covers is read again.
@@ -142,11 +143,14 @@ export function CopyCoverage({
     onSuccess: keep,
   });
   if (coverage.length === 0) return null;
+  // A review is of one mount: its place, and what is mounted there, as the runner holds it to.
   const reviewedAs = (mount: MountCoverage, wanted: CheckpointExceptionKind) =>
-    exceptions.data?.find(({ target, kind }) => target === mount.target && kind === wanted);
+    exceptions.data?.find(
+      ({ target, source, kind }) => target === mount.target && source === mount.source && kind === wanted,
+    );
   const reviewedOf = (mount: MountCoverage) => reviewedAs(mount, CHECKPOINT_EXCEPTION.sharedDirectory);
   const isAsked = (mount: MountCoverage, kind: CheckpointExceptionKind) =>
-    asking?.target === mount.target && asking.kind === kind;
+    asking?.target === mount.target && asking.source === mount.source && asking.kind === kind;
   return (
     <section className="copy-coverage stack" aria-label={text.title}>
       <h4>{text.title}</h4>
@@ -163,7 +167,13 @@ export function CopyCoverage({
                   <button
                     type="button"
                     disabled={review.isPending}
-                    onClick={() => setAsking({ target: mount.target, kind: CHECKPOINT_EXCEPTION.sharedDirectory })}
+                    onClick={() =>
+                      setAsking({
+                        target: mount.target,
+                        source: mount.source,
+                        kind: CHECKPOINT_EXCEPTION.sharedDirectory,
+                      })
+                    }
                   >
                     {text.review}
                   </button>
@@ -211,7 +221,11 @@ export function CopyCoverage({
                   asked={isAsked(mount, CHECKPOINT_EXCEPTION.runtimeObjects)}
                   busy={review.isPending || withdraw.isPending}
                   onAsk={(asked) =>
-                    setAsking(asked ? { target: mount.target, kind: CHECKPOINT_EXCEPTION.runtimeObjects } : null)
+                    setAsking(
+                      asked
+                        ? { target: mount.target, source: mount.source, kind: CHECKPOINT_EXCEPTION.runtimeObjects }
+                        : null,
+                    )
                   }
                   onReview={() => review.mutate({ mount, kind: CHECKPOINT_EXCEPTION.runtimeObjects })}
                   onWithdraw={() =>

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { applicationBackupResultSchema, type ApplicationBackupResult } from "../shared/application-backups.js";
+import {
+  applicationBackupResultSchema,
+  applicationSafetyReceiptSchema,
+  type ApplicationBackupResult,
+} from "../shared/application-backups.js";
 import type { DockerClient } from "./docker-client.js";
 const LABEL = "autoheal.application-backup.journal",
   RECORD = "autoheal.application-backup.record";
@@ -28,6 +32,8 @@ const schema = z
     blocked: z.boolean(),
     acknowledged: z.boolean().default(false),
     result: applicationBackupResultSchema.nullable(),
+    // A restore's safety copy, once taken: kept here so a result written after an interruption still names it.
+    safety: applicationSafetyReceiptSchema.optional(),
   })
   .strict();
 export type ApplicationJournalRecord = z.infer<typeof schema>;

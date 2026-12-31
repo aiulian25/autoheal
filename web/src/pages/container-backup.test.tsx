@@ -285,6 +285,41 @@ describe("restoring", () => {
       expect(await ended({ fromStack: true }, {})).toBe("notice");
     });
 
+    describe("with several backups listed, as the one that was asked for", () => {
+      const ALONE = backup("20261102T000000Z");
+      const OF_STACK = backup("20261101T000000Z", { fromStack: true });
+      const restoredAs = async (listed: BackupEntry[], asked: BackupEntry, arriving: BackupEntry[] = []) => {
+        answer = { refusal: null, backups: listed };
+        job = { ...job, status: JOB_STATUS.succeeded, outcome: "Restored." };
+        show(BACKUP_DIALOG.restore);
+        fireEvent.click((await screen.findAllByRole("radio"))[listed.indexOf(asked)]!);
+        // What the list holds when it is read again, once the restore has ended.
+        answer = { refusal: null, backups: [...arriving, ...listed] };
+        fireEvent.click(screen.getByRole("button", { name: text.restoreThis }));
+        const style = (await screen.findByText("Restored.")).className;
+        expect(sent.map(({ body }) => body)).toEqual([{ target: TARGET, id: asked.id }]);
+        return style;
+      };
+
+      it("a stack's copy under a newer one of the container alone still says only the data came back", async () => {
+        expect(await restoredAs([ALONE, OF_STACK], OF_STACK)).toBe("notice");
+      });
+
+      it("the container's own copy under a newer one of its stack reads as done", async () => {
+        const newerOfStack = { ...OF_STACK, id: "20261103T000000Z" };
+        expect(await restoredAs([newerOfStack, ALONE], ALONE)).toBe("text-good");
+      });
+
+      it("keeps its reading when the copy made before the restore arrives at the head of the list", async () => {
+        const safety = backup("20261104T000000Z", { why: "safety" });
+        expect(await restoredAs([OF_STACK], OF_STACK, [safety])).toBe("notice");
+        await waitFor(() =>
+          expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("ask"))).not.toHaveLength(1),
+        );
+        expect(screen.getByText("Restored.").className).toBe("notice");
+      });
+    });
+
     it("reads as unfinished when a part of it could not be put back", async () => {
       const style = await ended({}, { status: JOB_STATUS.failed, outcome: "The data is back, but it did not finish." });
       expect(style).toBe("notice warning");

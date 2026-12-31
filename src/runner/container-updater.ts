@@ -1,5 +1,6 @@
 import { isolatedContainer } from "./container-isolation.js";
 import { canonicalRepository, rolloutJobSchema, type RolloutJob } from "../shared/rollouts.js";
+import { GroupCommits } from "./group-commits.js";
 import { OperationJournal, type RollbackOperation, type RollbackMember } from "./operation-journal.js";
 import { sharesRollbackData } from "./rollback-data.js";
 import { UPDATE_GROUP_LABEL, updateGroupOf, type UpdateGroup } from "./update-group.js";
@@ -350,7 +351,24 @@ export class ContainerUpdater {
     private readonly confirmCurrent: (imageId: string, reference: string) => void = () => undefined,
     // Who published an image, for the scopes an admin asks proof of; null where nothing does.
     private readonly provenance: ProvenanceSource | null = null,
+    private readonly commits = new GroupCommits(docker),
   ) {}
+
+  /**
+   * The update group a container's update keeps for a roll back, where one can still bring the whole group back: null
+   * where it keeps none, where its update was recorded done (an original still there is what its clean-up left, to
+   * remove), and where any original of it is gone, as an older version's clean-up cut short leaves one.
+   */
+  async retainedGroupOf(replacement: ContainerDetails): Promise<UpdateGroup | null> {
+    const group = updateGroupOf(replacement);
+    if (group === null) return null;
+    for (const member of [group.provider, ...group.dependents]) {
+      if ((await this.docker.inspect(member.id)) === null) return null;
+    }
+    // Not known to be done is taken as not done: it waits for a roll back, as before such records were kept.
+    const committed = await this.commits.committed(replacement.Id!).catch(() => false);
+    return committed ? null : group;
+  }
 
   /**
    * The containers that run inside this one's network. An update recreates them inside the new one's: the
@@ -1095,6 +1113,8 @@ export class ContainerUpdater {
     );
     if (!gone) return JOB_OUTCOMES.originalKept(parkedNameOf(name));
     await this.checkpoints?.discard(name);
+    // Where it was the new provider of a group update, the record of that update goes with it.
+    await this.commits.settle(originalId).catch(() => undefined);
     return "";
   }
 
@@ -1250,11 +1270,30 @@ export class ContainerUpdater {
         output: JSON.stringify(group, null, 2),
       };
     }
-    // Group commit: no original or checkpoint is discarded until every dependent verifies.
+    // Group commit: no original or checkpoint is discarded until every dependent verifies, and it is recorded before
+    // any goes. Unrecorded, every original and copy stays, and the whole group can still be rolled back.
+    const recreatedText = recreated.length === 0 ? "" : JOB_OUTCOMES.groupRecreated(recreated);
+    const recorded = await this.commits.record(swapped.newId).then(
+      () => true,
+      () => false,
+    );
+    if (!recorded) {
+      const unrecorded = JOB_OUTCOMES.groupCommitUnrecorded(name);
+      const finished = await wording.finished(swapped.healthy);
+      return {
+        succeeded: true,
+        outcome: `${finished}${recreatedText}${unrecorded}${swapped.warning}${copyWarnings()}`,
+      };
+    }
     const kept: string[] = [];
     for (const dependent of dependents) kept.push(await this.removeOriginal(nameOf(dependent), dependent.Id!));
-    const finished = await this.finish(name, details, swapped.healthy, wording, steps);
-    const recreatedText = recreated.length === 0 ? "" : JOB_OUTCOMES.groupRecreated(recreated);
+    steps.enter(UPDATE_PHASE.finishing);
+    const providerKept = await this.removeOriginal(name, details.Id!);
+    // Every original gone: the record has nothing left to speak for.
+    if ([providerKept, ...kept].every((text) => text === "")) {
+      await this.commits.settle(swapped.newId).catch(() => undefined);
+    }
+    const finished = `${await wording.finished(swapped.healthy)}${providerKept}`;
     return {
       succeeded: true,
       outcome: `${finished}${recreatedText}${kept.join("")}${swapped.warning}${copyWarnings()}`,

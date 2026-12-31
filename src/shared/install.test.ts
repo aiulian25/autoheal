@@ -153,6 +153,39 @@ describe("a new app's first proposal", () => {
     expect(compose).toContain("condition: service_healthy");
   });
 
+  describe("each of its data folders", () => {
+    const sourcesOf = (spec: InstallSpec) => spec.mounts.map(({ source }) => source);
+
+    it("is one of its own for each place the image keeps data, though two places end in the same name", () => {
+      const { spec } = draftOf("a/b", facts({ volumes: ["/srv/data", "/app/data"] }), profile);
+      expect(spec.mounts).toEqual([
+        { source: "./data", target: "/srv/data" },
+        { source: "./app-data", target: "/app/data" },
+      ]);
+      expect(() => installSpecSchema.parse(spec)).not.toThrow();
+    });
+
+    it("is numbered where even the last two names are taken", () => {
+      const { spec } = draftOf("a/b", facts({ volumes: ["/data", "/x/data", "/y/x/data"] }), profile);
+      expect(sourcesOf(spec)).toEqual(["./data", "./x-data", "./data-2"]);
+    });
+
+    it("never takes the folder a recipe already mounts somewhere else", () => {
+      const { spec } = draftOf(mealie.image, facts({ volumes: ["/data", "/app/data"] }), profile, mealie);
+      expect(spec.mounts).toEqual([
+        { source: "./data", target: "/app/data" },
+        { source: "./data-2", target: "/data" },
+      ]);
+    });
+
+    it("is named as before where nothing else wants that name", () => {
+      expect(sourcesOf(draftOf("a/b", facts({ volumes: ["/config", "/media"] }), profile).spec)).toEqual([
+        "./config",
+        "./media",
+      ]);
+    });
+  });
+
   it("does not mount a recipe's data twice when its image declares it too", () => {
     const { spec } = draftOf(mealie.image, facts({ volumes: ["/app/data"] }), profile, mealie);
     expect(spec.mounts).toEqual([{ source: "./data", target: "/app/data" }]);

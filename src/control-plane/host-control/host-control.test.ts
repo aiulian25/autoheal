@@ -192,6 +192,52 @@ describe("when unused images are removed", () => {
     expect(lastClosedCleanupWindow("off", LONDON, WINDOW, THURSDAY)).toBeNull();
   });
 
+  describe("with a clock change inside the window", () => {
+    const NIGHT = { securityInWindow: true, windowStart: "00:00", windowEnd: "03:00" };
+
+    it("keeps its local times as the clocks go back: four hours, still open at half past two", () => {
+      // Sunday 25 October 2026: midnight is summer time, 23:00 UTC on Saturday; 03:00 is winter time.
+      const halfPastTwo = Date.UTC(2026, 9, 25, 2, 30);
+      expect(cleanupWindowAt("weekly", null, LONDON, NIGHT, halfPastTwo)).toEqual({
+        opensAt: Date.UTC(2026, 9, 24, 23, 0),
+        closesAt: Date.UTC(2026, 9, 25, 3, 0),
+      });
+      expect(nextCleanupAt("weekly", null, LONDON, NIGHT, halfPastTwo)).toBe(halfPastTwo);
+    });
+
+    it("keeps its local times as the clocks go forward: two hours, then the next Sunday's", () => {
+      // Sunday 28 March 2027: midnight is winter time; 03:00 is summer time, 02:00 UTC.
+      expect(cleanupWindowAt("weekly", null, LONDON, NIGHT, Date.UTC(2027, 2, 27, 12, 0))).toEqual({
+        opensAt: Date.UTC(2027, 2, 28, 0, 0),
+        closesAt: Date.UTC(2027, 2, 28, 2, 0),
+      });
+      expect(cleanupWindowAt("weekly", null, LONDON, NIGHT, Date.UTC(2027, 2, 28, 2, 0))?.opensAt).toBe(
+        Date.UTC(2027, 3, 3, 23, 0),
+      );
+    });
+
+    it("ends on the next day where it runs past midnight, an hour later than its length would say", () => {
+      const ALL_DAY = { securityInWindow: true, windowStart: "00:30", windowEnd: "00:15" };
+      // Sunday's opens at 00:30 summer time; the clocks go back; it ends at 00:15 on Monday, winter time.
+      expect(cleanupWindowAt("weekly", null, LONDON, ALL_DAY, Date.UTC(2026, 9, 25, 23, 45))).toEqual({
+        opensAt: Date.UTC(2026, 9, 24, 23, 30),
+        closesAt: Date.UTC(2026, 9, 26, 0, 15),
+      });
+    });
+
+    it("opens at the first of a time the clocks show twice, and at the jump for one they skip", () => {
+      const FROM_HALF_PAST_ONE = { securityInWindow: true, windowStart: "01:30", windowEnd: "03:00" };
+      expect(cleanupWindowAt("weekly", null, LONDON, FROM_HALF_PAST_ONE, Date.UTC(2026, 9, 24, 12, 0))).toEqual({
+        opensAt: Date.UTC(2026, 9, 25, 0, 30),
+        closesAt: Date.UTC(2026, 9, 25, 3, 0),
+      });
+      expect(cleanupWindowAt("weekly", null, LONDON, FROM_HALF_PAST_ONE, Date.UTC(2027, 2, 27, 12, 0))).toEqual({
+        opensAt: Date.UTC(2027, 2, 28, 1, 0),
+        closesAt: Date.UTC(2027, 2, 28, 2, 0),
+      });
+    });
+  });
+
   it("does not let a clean-up that never finished use up the week: only one done does", () => {
     const duringWindow = SUNDAY_OPENS + 30 * 60 * 1000;
     // An attempt that failed leaves the last one done where it was, a week back: the window is still this one.

@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -16,6 +26,7 @@ import {
   SELF_UPDATE,
   SHUTDOWN_DEADLINE_MILLISECONDS,
 } from "./constants.js";
+import { COMPOSE_FILE } from "./install.js";
 import { imageCanBePulled, imageCopyCommand, installCommand, nasInstallCommand } from "./runner-install.js";
 
 const EXECUTABLE = 0o755;
@@ -35,7 +46,15 @@ interface Machine {
   dockerRefusesGpu?: boolean;
   // An override its owner wrote already.
   override?: string;
+  // A file where the runner's folder would go, beside a Compose file and a .env of the caller's own.
+  folderTaken?: boolean;
+  // The runner's folder there, and not to be written in.
+  readOnlyFolder?: boolean;
 }
+const THEIRS = "the caller's own, of another app\n";
+const CALLERS_FILES = [COMPOSE_FILE, ".env"];
+const READ_AND_ENTER = 0o555;
+const OWNER_ONLY = 0o700;
 
 const made: string[] = [];
 
@@ -67,6 +86,14 @@ function install(shell: string, machine: Machine) {
   if (machine.chassis !== undefined) {
     writeFileSync(chassis, `${machine.chassis}\n`);
   }
+  if (machine.folderTaken) {
+    writeFileSync(folder, "not a folder");
+    for (const name of CALLERS_FILES) writeFileSync(join(root, name), THEIRS);
+  }
+  if (machine.readOnlyFolder) {
+    mkdirSync(folder);
+    chmodSync(folder, READ_AND_ENTER);
+  }
   if (machine.override !== undefined) {
     mkdirSync(folder);
     writeFileSync(join(folder, RUNNER_GPU_OVERRIDE_FILE), machine.override);
@@ -81,10 +108,13 @@ function install(shell: string, machine: Machine) {
     encoding: "utf8",
   });
   const override = join(folder, RUNNER_GPU_OVERRIDE_FILE);
+  if (machine.readOnlyFolder) chmodSync(folder, OWNER_ONLY);
   return {
     status: result.status,
     override: existsSync(override) ? readFileSync(override, "utf8") : null,
     calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [],
+    ...(machine.folderTaken ? { callers: CALLERS_FILES.map((name) => readFileSync(join(root, name), "utf8")) } : {}),
+    ...(machine.readOnlyFolder ? { written: readdirSync(folder) } : {}),
   };
 }
 
@@ -95,6 +125,24 @@ afterEach(() => {
 });
 
 describe.each(["bash", "sh"])("the install command, pasted into %s", (shell) => {
+  it("writes nothing where it was pasted, and starts nothing, when the runner's folder cannot be entered", () => {
+    const outcome = install(shell, { chassis: DESKTOP, card: true, toolkit: true, folderTaken: true });
+
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.callers).toEqual(CALLERS_FILES.map(() => THEIRS));
+    expect(outcome.calls).toEqual([]);
+  });
+
+  it("starts nothing when it cannot write the runner's files", () => {
+    // Root writes anywhere: a folder's own permissions say nothing to it.
+    if (process.getuid?.() === 0) return;
+    const outcome = install(shell, { chassis: DESKTOP, readOnlyFolder: true });
+
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.written).toEqual([]);
+    expect(outcome.calls).toEqual([]);
+  });
+
   it("gives the runner the GPU on a desktop with an NVIDIA card and the toolkit, or one naming no chassis", () => {
     expect(install(shell, { chassis: DESKTOP, card: true, toolkit: true })).toEqual({
       status: 0,

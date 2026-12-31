@@ -1,6 +1,6 @@
 import { ApplicationBackupPlans } from "../components/application-backup-plan.js";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef } from "react";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import {
   API_ROUTES,
   apiPath,
@@ -16,18 +16,30 @@ import { SESSION_QUERY_KEY, SETTINGS_SECTIONS, TEXT } from "../constants.js";
 import { bytes } from "../format.js";
 import { backupsQuery } from "../queries.js";
 
+// Every step of a restore, a review asked for, confirmed or cancelled: one at a time.
+const RESTORE_STEP = ["restore-step"] as const;
+
 function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDone: () => void }) {
   const queryClient = useQueryClient();
+  const [expired, setExpired] = useState(() => Date.now() >= preview.expiresAt);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setExpired(true), Math.max(0, preview.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [preview.expiresAt]);
   const confirm = useMutation({
+    mutationKey: RESTORE_STEP,
     mutationFn: () =>
       api<RestoreResultView>("POST", apiPath(API_ROUTES.restoreConfirm, { restoreId: preview.restoreId })),
     // Every session ends with a restore, including this one: back to sign-in.
     onSuccess: () => queryClient.invalidateQueries({ queryKey: SESSION_QUERY_KEY }),
   });
+  // Gone only once the dashboard let it go: a cancel that fails stays, saying why, to try again.
   const cancel = useMutation({
+    mutationKey: RESTORE_STEP,
     mutationFn: () => api("DELETE", apiPath(API_ROUTES.restore, { restoreId: preview.restoreId })),
-    onSettled: onDone,
+    onSuccess: onDone,
   });
+  const acting = confirm.isPending || cancel.isPending;
   const warnings = [
     preview.ownerChanges && TEXT.backups.owner(preview.owner),
     preview.hostsRestored.length > 0 && TEXT.backups.hosts(preview.hostsRestored),
@@ -55,12 +67,17 @@ function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDo
           {TEXT.backups.restoring}
         </p>
       )}
+      {expired && (
+        <p className="notice warning" role="status">
+          {TEXT.backups.reviewExpired}
+        </p>
+      )}
       <ErrorNotice error={confirm.error ?? cancel.error} />
       <div className="row">
-        <button type="button" className="primary" onClick={() => confirm.mutate()} disabled={confirm.isPending}>
+        <button type="button" className="primary" onClick={() => confirm.mutate()} disabled={acting || expired}>
           {TEXT.backups.confirm}
         </button>
-        <button type="button" onClick={() => cancel.mutate()} disabled={confirm.isPending}>
+        <button type="button" onClick={() => cancel.mutate()} disabled={acting}>
           {TEXT.backups.cancel}
         </button>
       </div>
@@ -77,11 +94,20 @@ export function BackupsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: backupsQuery.queryKey }),
   });
   const prepareStored = useMutation({
+    mutationKey: RESTORE_STEP,
     mutationFn: (fileName: string) => api<RestorePreviewView>("POST", apiPath(API_ROUTES.backupRestore, { fileName })),
   });
   const prepareUpload = useMutation({
+    mutationKey: RESTORE_STEP,
     mutationFn: (file: File) => upload<RestorePreviewView>(API_ROUTES.restoreUpload, file),
   });
+  // A review asked for, or one being confirmed or cancelled: no other is asked for meanwhile.
+  const restoring = useIsMutating({ mutationKey: RESTORE_STEP }) > 0;
+  // A new review hides the one before: the dashboard keeps only the newest a person asked for.
+  const reviewStored = (fileName: string) => {
+    prepareUpload.reset();
+    prepareStored.mutate(fileName);
+  };
   const preview = prepareStored.data ?? prepareUpload.data;
   const clearPreview = () => {
     prepareStored.reset();
@@ -139,14 +165,17 @@ export function BackupsPage() {
                   </td>
                   <td>{backup.offboxCopied ? TEXT.yes : TEXT.no}</td>
                   <td>
-                    <div className="row-actions">
-                      <a href={apiPath(API_ROUTES.backupDownload, { fileName: backup.fileName })} download>
-                        {TEXT.backups.download}
-                      </a>
-                      <button type="button" onClick={() => prepareStored.mutate(backup.fileName)}>
-                        {TEXT.backups.restore}
-                      </button>
-                    </div>
+                    {!backup.available && <Badge value={TEXT.backups.fileMissing} tone="danger" />}
+                    {backup.available && (
+                      <div className="row-actions">
+                        <a href={apiPath(API_ROUTES.backupDownload, { fileName: backup.fileName })} download>
+                          {TEXT.backups.download}
+                        </a>
+                        <button type="button" disabled={restoring} onClick={() => reviewStored(backup.fileName)}>
+                          {TEXT.backups.restore}
+                        </button>
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -159,7 +188,7 @@ export function BackupsPage() {
           {TEXT.backups.uploadLabel}
           <input ref={fileInput} type="file" accept={BACKUP_EXTENSION} />
         </label>
-        <button type="button" onClick={checkFile} disabled={prepareUpload.isPending}>
+        <button type="button" onClick={checkFile} disabled={restoring}>
           {TEXT.backups.uploadButton}
         </button>
       </section>

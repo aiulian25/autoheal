@@ -117,6 +117,20 @@ function VolumeFiles({ hostId, name }: { hostId: string; name: string }) {
   }
   const { error, entries, partial } = look.data;
   if (error !== null) return <p className="small text-danger">{error}</p>;
+  const lookAgain = (
+    <button type="button" className="link" disabled={look.isFetching} onClick={() => void look.refetch()}>
+      {text.lookAgain}
+    </button>
+  );
+  // Nothing listed is only "empty" when all of it was read: a read cut short before its first entry lists nothing
+  // of a volume that may be full.
+  if (entries.length === 0 && partial) {
+    return (
+      <p className="small text-warning" role="status">
+        {text.lookNotRead} {lookAgain}
+      </p>
+    );
+  }
   if (entries.length === 0) return <p className="small muted">{text.lookEmpty}</p>;
   const parent = folder.includes(PATH_SEPARATOR) ? folder.slice(0, folder.lastIndexOf(PATH_SEPARATOR)) : "";
   return (
@@ -148,7 +162,11 @@ function VolumeFiles({ hostId, name }: { hostId: string; name: string }) {
           <span className="muted">{new Date(item.modifiedAt).toLocaleString()}</span>
         </div>
       ))}
-      {partial && <p className="small text-warning">{text.lookPartial}</p>}
+      {partial && (
+        <p className="small text-warning">
+          {text.lookPartial} {lookAgain}
+        </p>
+      )}
       <p className="small faint network-hint">{text.lookHint}</p>
     </div>
   );

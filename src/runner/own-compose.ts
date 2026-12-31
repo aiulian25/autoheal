@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import {
+  COMPOSE_ONE_OFF_LABEL,
+  COMPOSE_ONE_OFF_VALUE,
   COMPOSE_PROJECT_LABEL,
+  COMPOSE_SERVICE_LABEL,
   COMPOSE_WORKING_DIR_LABEL,
   HIGHEST_PORT,
   HOST_DEPLOY_REFUSALS,
@@ -61,6 +64,8 @@ export interface OwnComposeDependencies {
 interface Service {
   image?: string;
   container_name?: string;
+  scale?: number;
+  deploy?: { replicas?: number };
   ports?: { published?: string | number; target?: number; protocol?: string; host_ip?: string }[];
   volumes?: { type?: string; source?: string }[];
   networks?: Record<string, unknown>;
@@ -93,6 +98,15 @@ const tail = (output: string) => output.trim().slice(-OUTPUT_CHARACTERS);
 const encoded = (text: string) => shellQuoted(Buffer.from(text).toString("base64"));
 const nameOf = (container: ContainerSummary) => container.Names[0]?.replace(/^\//, "") ?? container.Id;
 const projectOf = (container: ContainerSummary) => container.Labels?.[COMPOSE_PROJECT_LABEL];
+const serviceOf = (container: ContainerSummary) => container.Labels?.[COMPOSE_SERVICE_LABEL];
+// A container `compose run` made, which is no service's own.
+const isOneOff = (container: ContainerSummary) => container.Labels?.[COMPOSE_ONE_OFF_LABEL] === COMPOSE_ONE_OFF_VALUE;
+// The services Compose starts: the files as Compose read them leave out those behind a profile that is off, and one
+// scaled to none starts nothing.
+const wantedServicesOf = (config: Config) =>
+  Object.entries(config.services ?? {})
+    .filter(([, service]) => (service.deploy?.replicas ?? service.scale) !== 0)
+    .map(([service]) => service);
 const isDefined = <Item>(item: Item | undefined): item is Item => item !== undefined;
 
 // In a throwaway folder named as the real one, so Compose reads it under the name it will really have.
@@ -140,8 +154,12 @@ function writeOwnScript({ folder, compose, env, retry }: OwnRun, binds: readonly
     "umask 022",
     'mkdir -p "$dir"',
     `printf %s ${encoded(compose)} | base64 -d > "$dir/${COMPOSE_FILE}"`,
+    // No settings asked for: on a second try, the first one's settings file goes, or Compose would start what was
+    // reviewed without it on the values it holds. It is that try's own, seen above to be as it wrote it.
     ...(env === ""
-      ? []
+      ? retry === null
+        ? []
+        : [`rm -f -- "$dir/${ENV_FILE}"`]
       : [
           `(umask 077; : > "$dir/${ENV_FILE}")`,
           `chmod 600 "$dir/${ENV_FILE}"`,
@@ -419,7 +437,16 @@ export class OwnCompose {
     }
     report.enter(UPDATE_PHASE.checking);
     const project = config.name ?? name;
-    const members = (await docker.containerSummaries()).filter((container) => projectOf(container) === project);
+    const wanted = wantedServicesOf(config);
+    if (wanted.length === 0) return { succeeded: false, outcome: INSTALL_OUTCOMES.startsNothing(name), logsOf: null };
+    const members = (await docker.containerSummaries()).filter(
+      (container) => projectOf(container) === project && !isOneOff(container),
+    );
+    const present = new Set(members.map(serviceOf));
+    const missing = wanted.filter((service) => !present.has(service));
+    if (missing.length > 0) {
+      return { succeeded: false, outcome: INSTALL_OUTCOMES.servicesMissing(name, missing), logsOf: null };
+    }
     for (const container of members) {
       const member = nameOf(container);
       const details = await docker.inspect(member);

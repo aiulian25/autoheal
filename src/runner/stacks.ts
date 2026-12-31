@@ -77,7 +77,7 @@ import { parseImageReference } from "./registry-client.js";
 import { ruleForImage, type ImageTrustPolicy } from "../shared/image-provenance.js";
 
 export interface StacksDependencies {
-  docker: Pick<DockerClient, "containerSummaries" | "networks" | "inspect" | "inspectImage" | "pull">;
+  docker: Pick<DockerClient, "containerSummaries" | "networks" | "inspect" | "inspectImage" | "pull" | "volumes">;
   hostScript: HostScript;
   imageExists: (image: string) => Promise<boolean | null>;
   settings: {
@@ -112,6 +112,18 @@ const DEFAULT_ENV_FILE = ".env";
 const EXIT_NO_COMPOSE = 3;
 const DRIFT_KEY_BYTES = 32;
 const EXIT_FILES_MISSING = 4;
+const EXIT_DATA_LEFT = 5;
+
+// Removes files a save made, and fails if one is still there after: a file that will not go is not gone.
+const removeFilesScript = (paths: readonly string[]) =>
+  paths.map((path) => `rm -f -- ${shellQuoted(path)} && [ ! -e ${shellQuoted(path)} ]`).join(" && ");
+
+/** What would go with a stack's data now that the person who asked was not shown: folders first, then volumes. */
+function beyondReview(removal: StackRemovalFacts, reviewed: StackJobDetails["reviewed"]): string[] {
+  const data = removal.data.map(({ path }) => path).filter((path) => reviewed?.data.includes(path) !== true);
+  const volumes = removal.volumes.filter((name) => reviewed?.volumes.includes(name) !== true);
+  return [...data, ...volumes];
+}
 const BYTES_PER_KILOBYTE = 1024;
 const OUTPUT_TAIL_CHARACTERS = 1_500;
 const PATH_LINE = 'PATH="$PATH:/usr/local/bin:/usr/syno/bin:/opt/bin"; export PATH';
@@ -278,6 +290,9 @@ export class Stacks {
   // Never leaves this runner: what a reported revision is keyed with.
   private readonly driftKey = randomBytes(DRIFT_KEY_BYTES);
   private driftReport: StackDriftReport | null = null;
+  // A change that went through asks for a fresh look at once. It is taken when the last change under way has let go,
+  // as a look is passed over while any is: one look then, however many changes asked.
+  private driftLookOwed = false;
 
   constructor(private readonly dependencies: StacksDependencies) {}
 
@@ -305,7 +320,14 @@ export class Stacks {
       return unfinished === null ? await work() : refuse(unfinished);
     } finally {
       this.changing.delete(stack.project);
+      this.lookAtDriftIfOwed();
     }
+  }
+
+  private lookAtDriftIfOwed() {
+    if (!this.driftLookOwed || this.changing.size > 0) return;
+    this.driftLookOwed = false;
+    void this.refreshDrift().catch(() => undefined);
   }
 
   private async recover(stack: Stack): Promise<string | null> {
@@ -722,6 +744,8 @@ export class Stacks {
       `$compose -p ${shellQuoted(stack.project)} logs --no-color --timestamps --tail=${LOG_LINES} 2>&1`,
     ].join("\n");
     const ran = await this.dependencies.hostScript(script, READ_TIMEOUT_MILLISECONDS);
+    // What a failed Compose said is why, never the logs: it may be part of them, so it is masked as they are.
+    if (ran.exitCode !== 0) return refused(STACK_OUTCOMES.logsNotRead(stack.project, redactSecrets(tail(ran.output))));
     const lines = ran.output.split("\n").filter((line) => line.trim() !== "");
     const time = (line: string) => /\d{4}-\d{2}-\d{2}T[\d:.]+/.exec(line)?.[0] ?? "";
     const ordered = lines.toSorted((first, second) => time(first).localeCompare(time(second)));
@@ -792,6 +816,9 @@ export class Stacks {
       data: data.map((path) => ({ path, sizeBytes: sizeOf(path) })),
       kept,
       outside: sources.filter((source) => !isInside(source, stack.folder)),
+      volumes: (await this.dependencies.docker.volumes(`${COMPOSE_PROJECT_LABEL}=${stack.project}`))
+        .map(({ Name }) => Name)
+        .slice(0, STACK_LIMITS.volumes),
     };
     return { error: null, removal: facts };
   }
@@ -929,24 +956,33 @@ export class Stacks {
     if (saved.error !== null) return { written: false, reason: saved.error };
     const after = await this.resolvedConfig(stack);
     const misread = howComposeDisagrees(before.services, after.services, service, change);
+    // What this save made that was not there before: putting the old files back does not take these away by itself.
+    const created = envEdits.filter(({ file }) => file!.text === null).map(({ path }) => path);
+    const kept = edited.filter(({ path }) => !created.includes(path)).length > 0;
     if (misread !== null) {
-      await this.restore(stack);
-      return { written: false, reason: misread };
+      const notUndone = await this.undoSave(stack, created, kept);
+      // Its files are as they were: the settings can still be changed on the container alone, and it says so.
+      if (notUndone === null) return { written: false, reason: misread };
+      // They are not: nothing may go on to say the file was left unchanged.
+      const outcome = STACK_OUTCOMES.settingsMisread(name, misread, STACK_OUTCOMES.filesNotPutBack(notUndone));
+      return { written: true, result: { succeeded: false, outcome } };
     }
     const running = details.State.Running === true;
     const file = relativeTo(stack.folder, compose.path);
+    // The files of before, then the container from them: each seen to work, and said as it went.
     const putBack = async () => {
-      await this.restore(stack);
-      await this.serviceUp(stack, service, running);
+      const notUndone = await this.undoSave(stack, created, kept);
+      if (notUndone !== null) return STACK_OUTCOMES.filesNotPutBack(notUndone);
+      const again = await this.serviceUp(stack, service, running);
+      return again.exitCode === 0 ? STACK_OUTCOMES.filesPutBack : STACK_OUTCOMES.filesPutBackNotUp(name);
     };
     const ran = await this.serviceUp(stack, service, running);
     if (ran.exitCode !== 0) {
-      await putBack();
       return {
         written: true,
         result: {
           succeeded: false,
-          outcome: STACK_OUTCOMES.settingsNotApplied(name),
+          outcome: STACK_OUTCOMES.settingsNotApplied(name, await putBack()),
           output: redactSecrets(tail(ran.output)),
         },
       };
@@ -956,13 +992,25 @@ export class Stacks {
     }
     const problem = await this.settled(stack, service);
     if (problem !== null) {
-      await putBack();
       return {
         written: true,
-        result: { succeeded: false, outcome: STACK_OUTCOMES.settingsCameBackBadly(name, problem) },
+        result: { succeeded: false, outcome: STACK_OUTCOMES.settingsCameBackBadly(name, problem, await putBack()) },
       };
     }
     return { written: true, result: { succeeded: true, outcome: STACK_OUTCOMES.settingsWritten(name, file) } };
+  }
+
+  /**
+   * A save undone: the files it replaced back from their kept copies, and the ones it made gone. Why it could not be,
+   * or null once it is. A file that was not there before the save has no kept copy to come back from, so it is
+   * removed by name: left, the settings it holds would still be read at the next recreate.
+   */
+  private async undoSave(stack: Stack, created: readonly string[], kept: boolean): Promise<string | null> {
+    const restored = kept ? await this.restore(stack) : { error: null };
+    if (restored.error !== null) return restored.error;
+    if (created.length === 0) return null;
+    const removed = await this.dependencies.hostScript(removeFilesScript(created), READ_TIMEOUT_MILLISECONDS);
+    return removed.exitCode === 0 ? null : `${STACK_OUTCOMES.notRemoved(created.join(", "))}. ${tail(removed.output)}`;
   }
 
   /**
@@ -1056,7 +1104,7 @@ export class Stacks {
       );
     if (problem !== null) return this.putBackTag(stack, moving, { problem, was }, keeper, report);
     for (const { name } of moving) await keeper.discard(name);
-    void this.refreshDrift().catch(() => undefined);
+    this.driftLookOwed = true;
     const names = moving.map(({ name }) => name);
     const running = moving.some((each) => each.running);
     return {
@@ -1439,23 +1487,33 @@ export class Stacks {
     const heldBack = bringsUp ? await this.pullRefusal(stack, reconciled, action === JOB_ACTION.stackRebuild) : null;
     if (heldBack !== null) return didNotRun(heldBack);
     const facts = action === JOB_ACTION.stackRemove && details.removeData ? await this.removalFacts(stack) : null;
-    const dataLines = (facts?.removal?.data ?? []).map(({ path }) => `rm -rf ${shellQuoted(path)}`);
+    const beyond = facts?.removal == null ? [] : beyondReview(facts.removal, details.reviewed);
+    if (beyond.length > 0) return didNotRun(STACK_OUTCOMES.removalChanged(stack.project, beyond.join(", ")));
+    // Each folder is tried, and one that will not go is said and counted: a later one going does not hide it.
+    const dataLines = (facts?.removal?.data ?? []).map(
+      ({ path }) =>
+        `rm -rf ${shellQuoted(path)} || { echo ${shellQuoted(STACK_OUTCOMES.notRemoved(path))}; left=${EXIT_DATA_LEFT}; }`,
+    );
     const script = [
       PATH_LINE,
       COMPOSE_LINE,
       `cd ${shellQuoted(stack.folder)} 2>/dev/null || cd /`,
       chosen.line,
-      ...(dataLines.length === 0 ? [] : ["code=$?", "[ $code -eq 0 ] || exit $code", ...dataLines]),
+      ...(dataLines.length === 0
+        ? []
+        : ["code=$?", "[ $code -eq 0 ] || exit $code", "left=0", ...dataLines, "exit $left"]),
     ].join("\n");
     if (bringsUp) report?.enter(UPDATE_PHASE.recreating);
     const ran = await this.dependencies.hostScript(script, chosen.timeout);
     const output = redactSecrets(tail(ran.output));
     if (ran.exitCode === EXIT_FILES_MISSING) return didNotRun(STACK_OUTCOMES.filesMissing(stack.project), output);
+    if (ran.exitCode === EXIT_DATA_LEFT && dataLines.length > 0)
+      return didNotRun(STACK_OUTCOMES.dataLeft(stack.project), output);
     if (ran.exitCode !== 0) return didNotRun(STACK_OUTCOMES.failed(stack.project), output);
     if (bringsUp) {
       report?.enter(UPDATE_PHASE.checking);
       const problem = await this.settled(stack);
-      void this.refreshDrift().catch(() => undefined);
+      this.driftLookOwed = true;
       if (problem !== null) return didNotRun(STACK_OUTCOMES.cameBackBadly(problem), output);
       const outcome =
         reconciling === undefined

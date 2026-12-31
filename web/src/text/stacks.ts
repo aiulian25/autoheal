@@ -202,6 +202,9 @@ export const STACKS_TEXT = {
     removeConfirm: (scope: string) =>
       `Remove the credential for ${scope}? Images under it go back to being read anonymously, which private ones refuse.`,
     test: "Try it",
+    // A whole registry's credential is tried on one repository of it, named for the try alone.
+    tryRepository: "Repository to try it on",
+    tryRepositoryPlaceholder: "owner/app",
     reached: "Reached the registry with this credential.",
     scopeHere: "Read with a stored credential",
     notReached: (problem: string) => `Could not read the repository with this credential: ${problem}`,
@@ -343,6 +346,7 @@ export const STACKS_TEXT = {
       real: "the real files, not a copy",
       loading: "Reading its files…",
       edited: "edited",
+      overtaken: "changed on the host since you began: it will not save over that. Discard your edits to see it.",
       absent: "not there yet",
       addFile: "Add one",
       show: "Show",
@@ -373,15 +377,19 @@ export const STACKS_TEXT = {
     },
     update: {
       title: (stack: string) => `Update ${stack}`,
-      none: "Every image here is up to date.",
       database: "Databases ask first: tick it to include it",
-      willUpdate: "will update",
-      upToDate: "up to date",
+      // Each container's row, by what its last check knows.
+      rows: {
+        waiting: "will update",
+        current: "up to date",
+        off: "updates off",
+        notChecked: "not checked yet",
+        failed: "could not be checked",
+      },
       tick: (name: string) => `Update ${name}`,
       go: (count: number) => `Update ${count} ${count === 1 ? "container" : "containers"}`,
       builds: "It is built on this host, so an update means building it again.",
       rebuild: "Rebuild",
-      noCopy: "This host cannot keep a data copy yet, so an update here has no automatic undo. Its old image is kept.",
       cancel: "Cancel",
     },
     logs: {
@@ -401,6 +409,7 @@ export const STACKS_TEXT = {
       removeData: "Remove its data too",
       data: "Its data",
       noData: "No folders of its own",
+      volumes: "Its volumes, with its data",
       kept: "Stays anyway",
       keptWhy: {
         shared: (users: string) => `also used by ${users}`,

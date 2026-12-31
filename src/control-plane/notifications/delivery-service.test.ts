@@ -6,11 +6,13 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DELIVERY_ATTEMPT_LIMIT,
+  DELIVERY_RETRY_MAXIMUM_MILLISECONDS,
   DELIVERY_EVENT_LIMIT,
   DELIVERY_PENDING_EVENTS_PER_HOST,
   DELIVERY_RETENTION_MILLISECONDS,
   notificationDueAt,
   type DeliveryContext,
+  type DeliveryFailure,
   type DeliveryMessage,
   type NotificationRule,
 } from "../../shared/notification-deliveries.js";
@@ -237,6 +239,70 @@ describe("durable notification delivery", () => {
     expect(JSON.stringify(service.list())).not.toContain("replacement-private-token");
     expect(audit.join("")).not.toContain("replacement-private-token");
   });
+  describe("an alert whose escalation is still to come", () => {
+    const escalatingRule = ruleOf({ channels: [], escalateAfterMinutes: 5, escalationChannels: ["ntfy"] });
+    const sentTitles = () => sent.map(({ channel, message }) => [channel, message.title]);
+
+    it("is kept when the store is full, one more refused, and escalated once at its time", async () => {
+      sender(null);
+      service.saveRules(actor, { rules: [escalatingRule] });
+      // The oldest: nothing to send at first, its escalation five minutes away.
+      const escalating = service.enqueue(context("escalating"), message("high", "Escalate me"));
+      now += 1000;
+      // Every other place taken by an alert still waiting to go out, a day from now.
+      const { channelFingerprint } = await import("./delivery-service.js");
+      const payload = JSON.stringify(message("high", "Waiting"));
+      const waiting = Array.from({ length: DELIVERY_EVENT_LIMIT - 1 }, (_, index) => ({
+        id: `waiting-${index}`,
+        dedupeKey: `waiting-${index}`,
+        kind: "incident_handled" as const,
+        resourceKind: "system" as const,
+        priority: "high" as const,
+        messageJson: payload,
+        createdAt: now,
+      }));
+      handle.database.insert(notificationEvents).values(waiting).run();
+      handle.database
+        .insert(notificationDeliveries)
+        .values(
+          waiting.map((event) => ({
+            id: `delivery-${event.id}`,
+            eventId: event.id,
+            channel: "gotify" as const,
+            status: "queued" as const,
+            configFingerprint: channelFingerprint(channels.gotify!),
+            nextAttemptAt: now + DELIVERY_RETENTION_MILLISECONDS / 2,
+          })),
+        )
+        .run();
+      const kept = () =>
+        handle.database.select().from(notificationEvents).where(eq(notificationEvents.id, escalating)).get();
+
+      // Full: one more is refused, and counted, rather than the escalation erased.
+      expect(() => service.enqueue(context("one-more"), message())).toThrow("notification_queue_full");
+      expect(kept()).toBeDefined();
+
+      const escalateAt = kept()!.escalateAt!;
+      now = escalateAt - 1;
+      await service.tick();
+      expect(sentTitles()).toEqual([]);
+      now = escalateAt;
+      await service.tick();
+      await service.tick();
+      expect(sentTitles()).toEqual([["ntfy", "Escalate me"]]);
+    });
+
+    it("escalates nothing once acknowledged before its time", async () => {
+      sender(null);
+      service.saveRules(actor, { rules: [escalatingRule] });
+      const escalating = service.enqueue(context("escalating"), message("high", "Escalate me"));
+      service.acknowledge(actor, escalating);
+      now += 10 * 60_000;
+      await service.tick();
+      expect(sentTitles()).toEqual([]);
+    });
+  });
+
   it("bounds reconnect sending, retains pending intents at capacity and exposes overflow", async () => {
     channels.ntfy = null;
     sender(null);
@@ -343,6 +409,25 @@ describe("durable notification delivery", () => {
     expect(service.enqueue({ ...context("next"), hostId: host }, message())).toEqual(expect.any(String));
   });
 
+  it("counts against a host its sent alerts whose escalations are still to come", async () => {
+    const host = randomUUID();
+    const payload = JSON.stringify(message());
+    const events = Array.from({ length: DELIVERY_PENDING_EVENTS_PER_HOST }, (_, index) => ({
+      id: `escalating-${index}`,
+      dedupeKey: `escalating-key-${index}`,
+      kind: "incident_handled" as const,
+      hostId: host,
+      resourceKind: "system" as const,
+      priority: "high" as const,
+      messageJson: payload,
+      createdAt: now,
+      escalateAt: now + 5 * 60_000,
+    }));
+    handle.database.insert(notificationEvents).values(events).run();
+
+    expect(() => service.enqueue({ ...context("next"), hostId: host }, message())).toThrow("notification_queue_full");
+  });
+
   it("keeps an unrouted alert recoverable through explicit current-routing approval", async () => {
     channels = { gotify: null, ntfy: null, webhook: null };
     sender(null);
@@ -394,6 +479,88 @@ describe("durable notification delivery", () => {
 
     expect(titles).toEqual(["First"]);
     expect(service.list().events.find((event) => event.id === obsolete)?.deliveries[0]?.status).toBe("cancelled");
+  });
+
+  it("sends an alert no more once its task resolved while it was on its way, through its retries and a restart", async () => {
+    const titles: string[] = [];
+    let fail = (_failure: DeliveryFailure) => {};
+    const recording = async (_channel: string, given: DeliveryMessage): Promise<DeliveryFailure | null> => {
+      titles.push(given.title);
+      return null;
+    };
+    service.useSender(async (channel, given) => {
+      if (titles.includes("Opened")) return recording(channel, given);
+      titles.push(given.title);
+      return new Promise((resolve) => {
+        fail = resolve;
+      });
+    });
+    service.saveRules(actor, { rules: [ruleOf()] });
+    const taskId = randomUUID();
+    const opened = service.enqueue(
+      { key: "opened", kind: "task_opened", resourceKind: "task", resourceId: taskId },
+      message("high", "Opened"),
+    );
+    const sending = service.tick();
+    await vi.waitFor(() => expect(titles).toEqual(["Opened"]));
+
+    // Its task resolves while it is on its way, and then that send fails for a moment.
+    service.enqueue(
+      { key: "resolved", kind: "task_resolved", resourceKind: "task", resourceId: taskId },
+      message("medium", "Resolved"),
+    );
+    fail("unreachable");
+    await sending;
+    const deliveryOf = (id: string) => service.list().events.find((event) => event.id === id)?.deliveries[0];
+    expect(deliveryOf(opened)).toMatchObject({ status: "cancelled" });
+    for (let round = 0; round <= DELIVERY_ATTEMPT_LIMIT; round += 1) {
+      now += DELIVERY_RETRY_MAXIMUM_MILLISECONDS;
+      await service.tick();
+    }
+    handle.close();
+    handle = new DatabaseHandle(join(directory, "state.sqlite"));
+    service = makeService();
+    service.useSender(recording);
+    now += DELIVERY_RETRY_MAXIMUM_MILLISECONDS;
+    await service.tick();
+
+    expect(titles).toEqual(["Opened", "Resolved"]);
+    expect(deliveryOf(opened)).toMatchObject({ status: "cancelled" });
+
+    // Opened again later, it is told again.
+    service.enqueue(
+      { key: "reopened", kind: "task_opened", resourceKind: "task", resourceId: taskId },
+      message("high", "Opened again"),
+    );
+    await service.tick();
+    expect(titles).toEqual(["Opened", "Resolved", "Opened again"]);
+  });
+
+  it("keeps a send that was accepted on its way as accepted, though its task resolved meanwhile", async () => {
+    let accept = () => {};
+    service.useSender(
+      async () =>
+        new Promise<null>((resolve) => {
+          accept = () => resolve(null);
+        }),
+    );
+    service.saveRules(actor, { rules: [ruleOf()] });
+    const taskId = randomUUID();
+    const opened = service.enqueue(
+      { key: "opened", kind: "task_opened", resourceKind: "task", resourceId: taskId },
+      message("high", "Opened"),
+    );
+    const sending = service.tick();
+    await vi.waitFor(() =>
+      expect(handle.database.select().from(notificationDeliveries).all()[0]?.status).toBe("sending"),
+    );
+    service.enqueue(
+      { key: "resolved", kind: "task_resolved", resourceKind: "task", resourceId: taskId },
+      message("medium", "Resolved"),
+    );
+    accept();
+    await sending;
+    expect(service.list().events.find((event) => event.id === opened)?.deliveries[0]?.status).toBe("accepted");
   });
 
   it("cancels obsolete queued alerts and escalations when captured resolution arrives at the same timestamp", async () => {

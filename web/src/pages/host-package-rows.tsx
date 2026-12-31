@@ -212,6 +212,30 @@ function commandOf(action: ChangingPackageAction, manager: HostPackageManager, p
 }
 
 /**
+ * How a check of what is available, asked after a package job ended, came out. It reads as done only when it was: one
+ * that failed or was never taken says so, with the reason and how old the list it leaves is. It followed the job in
+ * time, which is all that is known of it, so it is called a check after it and not its own.
+ */
+function CheckAfter({ check, checkedAt }: { check: JobView; checkedAt: number | null }) {
+  const { run } = TEXT.hostPackages;
+  if (isWaiting(check)) return <p className="muted">{run.refetching}</p>;
+  if (check.status === JOB_STATUS.succeeded) return <p className="muted">{run.refetched}</p>;
+  const expired = check.status === JOB_STATUS.expired;
+  return (
+    <p className="notice warning small" role="status">
+      {expired ? run.refetchExpired : run.refetchFailed(check.outcome ?? check.status)}{" "}
+      {checkedAt === null ? (
+        run.neverConfirmed
+      ) : (
+        <>
+          {run.lastConfirmed} <TimeAgo timestamp={checkedAt} />.
+        </>
+      )}
+    </p>
+  );
+}
+
+/**
  * A package job as it runs: what it does, the command, the package manager's own
  * output as it comes in, how it ended, and the check that follows it.
  */
@@ -256,7 +280,7 @@ export function PackageRun({
       {finished && job.status !== JOB_STATUS.succeeded && (
         <p className="notice error">{run.failed(job.outcome ?? job.status)}</p>
       )}
-      {refetch !== undefined && <p className="muted">{isWaiting(refetch) ? run.refetching : run.refetched}</p>}
+      {refetch !== undefined && <CheckAfter check={refetch} checkedAt={view.checkedAt} />}
       <div className="row">
         <button type="button" disabled={!finished} onClick={onBack}>
           {run.back}

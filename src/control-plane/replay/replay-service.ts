@@ -39,6 +39,17 @@ interface ReplayContext {
 }
 
 /**
+ * The models a run's answers came from, in the order they first did. Null where one answered without saying which, as
+ * a result kept before that was: no answer is put down to a model it may not have come from. One that failed has none.
+ */
+function answeredModelsOf(results: readonly (typeof replayResults.$inferSelect)[]): string[] | null {
+  const unknown = results.some(({ error, answeredModel }) => error === null && answeredModel === null);
+  return unknown
+    ? null
+    : [...new Set(results.flatMap(({ answeredModel }) => (answeredModel === null ? [] : [answeredModel])))];
+}
+
+/**
  * "What would the model decide now?" for recent real incidents, using draft runbooks. It only
  * reads incidents and writes its own results: no work items, no changes to the incidents.
  */
@@ -195,6 +206,7 @@ export class ReplayService {
       finishedAt: row.run.finishedAt,
       modelName: row.run.modelName,
       modelDigest: row.run.modelDigest,
+      answeredModels: answeredModelsOf(results.map(({ result }) => result)),
       draftVersionIds: JSON.parse(row.run.draftVersionIdsJson) as string[],
       incidentCount: row.run.incidentCount,
       changedCount: results.filter(({ result }) => result.changed).length,
@@ -208,6 +220,7 @@ export class ReplayService {
         replayDiagnosis: result.replayDiagnosis,
         changed: result.changed,
         error: result.error,
+        answeredModel: result.answeredModel,
       })),
     };
   }
@@ -236,10 +249,16 @@ export class ReplayService {
       const { systemPrompt } = composeSystemPrompt(runbooks.instructionsFor(report!, drafts));
       const evidence = incidentsService.evidenceOf(incident.id);
       // Built for the server that answers, as a live prompt is: the default, when the host's own cannot, may read less.
-      const { content } = await models.askFor(incident.hostId, PRIORITY_REPLAY, (server, signal) => {
-        const prompt = buildPrompt(report!, server.client.contextTokens, systemPrompt, evidence);
-        return server.client.chat(prompt.systemPrompt, prompt.userPrompt, signal);
-      });
+      // Which one that was is kept with the answer.
+      const { content, answeredModel, answeredServerId } = await models.askFor(
+        incident.hostId,
+        PRIORITY_REPLAY,
+        async (server, signal) => {
+          const prompt = buildPrompt(report!, server.client.contextTokens, systemPrompt, evidence);
+          const answer = await server.client.chat(prompt.systemPrompt, prompt.userPrompt, signal);
+          return { content: answer.content, answeredModel: server.client.model, answeredServerId: server.id };
+        },
+      );
       const decision = parseDecision(content, report!);
       const changed = decision.action !== incident.action || decision.target !== incident.target;
       this.databaseHandle.database
@@ -250,6 +269,8 @@ export class ReplayService {
           replayTarget: decision.target,
           replayDiagnosis: decision.diagnosis,
           changed,
+          answeredModel,
+          answeredServerId,
         })
         .run();
     } catch (error) {

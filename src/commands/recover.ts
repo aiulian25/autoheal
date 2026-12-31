@@ -1,9 +1,21 @@
+import { dockerSocketPathOf } from "../config/runner-config.js";
 import { DockerClient } from "../runner/docker-client.js";
 import { ShutdownJournal } from "../runner/shutdown-journal.js";
-import { DEFAULT_DOCKER_SOCKET_PATH, EXIT_FAILURE, EXIT_SUCCESS, RUNNER_MESSAGES } from "../shared/constants.js";
+import { EXIT_FAILURE, EXIT_SUCCESS, RUNNER_MESSAGES } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 
 const CLEAR = "--clear";
+
+type JournalStore = ConstructorParameters<typeof ShutdownJournal>[0];
+
+/**
+ * The records of the engine the runner uses, as its own `DOCKER_SOCKET_PATH` names it, or Docker's usual socket: never
+ * another engine's, which this runner did not write and must not clear.
+ */
+export const recoveryJournal = (
+  environment: NodeJS.ProcessEnv,
+  connect: (socketPath: string) => JournalStore = (socketPath) => new DockerClient(socketPath),
+) => new ShutdownJournal(connect(dockerSocketPathOf(environment)));
 
 /**
  * What a runner will not start over, and the way past it. A runner that finds an operation interrupted part-way
@@ -15,9 +27,7 @@ const CLEAR = "--clear";
 export async function runRecover(
   commandArguments: string[],
   output: Pick<Console, "log" | "error"> = console,
-  journal: Pick<ShutdownJournal, "blocking" | "clearBlocking"> = new ShutdownJournal(
-    new DockerClient(DEFAULT_DOCKER_SOCKET_PATH),
-  ),
+  journal: Pick<ShutdownJournal, "blocking" | "clearBlocking"> = recoveryJournal(process.env),
 ): Promise<number> {
   const clearing = commandArguments.includes(CLEAR);
   try {

@@ -67,6 +67,7 @@ export interface JoinSettings {
 // (a domain where there was an IP address) offers its new name instead. One stored as a bare address, from
 // before this, is from an unknown dashboard address and counts as none.
 const rememberedAddressSchema = z.object({ address: z.string(), publicBaseUrl: z.string() });
+const localRunnerLinkSchema = z.object({ hostId: z.string() });
 
 // What a host is known by: its token's hash and end, and its join code's while one waits to be traded.
 type HostCredential = Pick<HostRow, "tokenHash" | "tokenHint"> &
@@ -233,21 +234,31 @@ export class HostsService {
       return;
     }
     if (local !== null) {
-      this.writeJoinCode(local.path, { ...local.code, pin: this.join.pin });
+      // A token its host no longer has, from a change of code that reached one side only: the same host, a new one.
+      const kept = local.host.tokenHash === sha256Hex(local.code.token);
+      const token = kept ? local.code.token : newToken();
+      this.withLocalJoinCode(local.path, { ...local.code, token, pin: this.join.pin }, () => {
+        if (!kept)
+          this.databaseHandle.database.update(hosts).set(credentialOf(token)).where(eq(hosts.id, local.host.id)).run();
+        return local.host;
+      });
+      if (!kept) log(JOIN_MESSAGES.localRunnerRejoined);
       return;
     }
     const path = join(joinDirectory, JOIN_FILE_NAME);
     const token = newToken();
-    const added = this.insert(credentialOf(token), null, null);
-    this.auditLog.record({
-      actorKind: ACTOR_SYSTEM,
-      actorLabel: SYSTEM_ACTOR_LABEL,
-      action: AUDIT_ACTIONS.hostEnrolled,
-      targetKind: TARGET_HOST,
-      targetId: added.id,
-      details: { label: added.label },
+    this.withLocalJoinCode(path, { url: LOCAL_RUNNER_URL, token, pin: this.join.pin }, () => {
+      const added = this.insert(credentialOf(token), null, null);
+      this.auditLog.record({
+        actorKind: ACTOR_SYSTEM,
+        actorLabel: SYSTEM_ACTOR_LABEL,
+        action: AUDIT_ACTIONS.hostEnrolled,
+        targetKind: TARGET_HOST,
+        targetId: added.id,
+        details: { label: added.label },
+      });
+      return added;
     });
-    this.writeJoinCode(path, { url: LOCAL_RUNNER_URL, token, pin: this.join.pin });
     log(JOIN_MESSAGES.localRunnerAdded);
   }
 
@@ -273,26 +284,28 @@ export class HostsService {
       throw new DomainError(API_ERRORS.notLocalRunner);
     }
     const token = newToken();
-    const host = this.databaseHandle.database
-      .update(hosts)
-      .set({
-        ...credentialOf(token),
-        status: HOST_STATUS_ACTIVE,
-        revokedAt: null,
-        label: this.labelWhenBack(local.host),
-      })
-      .where(eq(hosts.id, local.host.id))
-      .returning()
-      .get()!;
-    this.writeJoinCode(local.path, { ...local.code, token, pin: this.join.pin });
-    this.auditLog.recordUserAction(
-      actor,
-      AUDIT_ACTIONS.hostReenrolled,
-      { kind: TARGET_HOST, id: host.id },
-      {
-        label: host.label,
-      },
-    );
+    const host = this.withLocalJoinCode(local.path, { ...local.code, token, pin: this.join.pin }, () => {
+      const back = this.databaseHandle.database
+        .update(hosts)
+        .set({
+          ...credentialOf(token),
+          status: HOST_STATUS_ACTIVE,
+          revokedAt: null,
+          label: this.labelWhenBack(local.host),
+        })
+        .where(eq(hosts.id, local.host.id))
+        .returning()
+        .get()!;
+      this.auditLog.recordUserAction(
+        actor,
+        AUDIT_ACTIONS.hostReenrolled,
+        { kind: TARGET_HOST, id: back.id },
+        {
+          label: back.label,
+        },
+      );
+      return back;
+    });
     return toHostView(host, this.clock());
   }
 
@@ -517,12 +530,37 @@ export class HostsService {
     };
   }
 
-  // The join code in the shared volume, and the host its token belongs to; null without either.
+  /**
+   * The join code in the shared volume, and its host: the one with its token, else the one this machine's runner
+   * joined as, should a change of code have reached the database and not the file, or the file and not the database.
+   * Null without either.
+   */
   private localRunner(joinDirectory: string): { path: string; code: JoinDetails; host: HostRow } | null {
     const path = join(joinDirectory, JOIN_FILE_NAME);
     const code = existsSync(path) ? decodeJoinCode(readFileSync(path, "utf8").trim()) : null;
-    const host = code === null ? undefined : this.hostWithToken(code.token);
+    const host = code === null ? undefined : (this.hostWithToken(code.token) ?? this.joinedAsLocalRunner());
     return code === null || host === undefined ? null : { path, code, host };
+  }
+
+  private joinedAsLocalRunner(): HostRow | undefined {
+    const link = this.settingsStore.read(SETTING_KEYS.localRunner, localRunnerLinkSchema);
+    return link === null
+      ? undefined
+      : this.databaseHandle.database.select().from(hosts).where(eq(hosts.id, link.hostId)).get();
+  }
+
+  /**
+   * A new join code for this machine's runner, with the rows that go with it, and the host kept as the one it joined
+   * as. The file is replaced last, inside their transaction: a replacement that fails leaves them as they were. Should
+   * the transaction fail once the file is replaced, its code names a token no host has, and the kept host finds it.
+   */
+  private withLocalJoinCode(path: string, code: JoinDetails, rows: () => HostRow): HostRow {
+    return this.databaseHandle.atomically(() => {
+      const host = rows();
+      this.settingsStore.write(SETTING_KEYS.localRunner, { hostId: host.id });
+      this.writeJoinCode(path, code);
+      return host;
+    });
   }
 
   // Readable by its owner alone: it holds a runner's token. A mode is given to a file only as it is made, so the

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, type ChangeEvent } from "react";
-import { FILE_CONTENT_LIMIT_BYTES, FILE_KIND, FILE_OPERATION } from "../../../src/shared/constants.js";
+import { FILE_CONTENT_LIMIT_BYTES, FILE_ERRORS, FILE_KIND, FILE_OPERATION } from "../../../src/shared/constants.js";
 import type { FileEntry } from "../../../src/shared/protocol.js";
 import { ReadableError } from "../api-client.js";
 import {
@@ -249,24 +249,30 @@ export function ContainerFiles({
       setFailure(new ReadableError(text.tooBig));
       return;
     }
-    const write = async () => {
-      const content = base64FromBytes(new Uint8Array(await file.arrayBuffer()));
-      change.mutate({ operation: FILE_OPERATION.write, path: childOf(folder, file.name), content });
-    };
-    const replaces = entries.some((entry) => entry.name === file.name);
-    if (replaces) {
+    const path = childOf(folder, file.name);
+    const content = base64FromBytes(new Uint8Array(await file.arrayBuffer()));
+    const askToReplace = () =>
       setAsked({
         title: text.ask.replace(file.name),
         facts: [
-          { tone: FACT_TONE.goes, fact: text.ask.replaceGoes(childOf(folder, file.name)) },
+          { tone: FACT_TONE.goes, fact: text.ask.replaceGoes(path) },
           { tone: FACT_TONE.now, fact: text.ask.inContainer(containerName) },
         ],
         confirmLabel: text.ask.replaceButton,
-        go: () => void write(),
+        go: () => change.mutate({ operation: FILE_OPERATION.write, path, content }),
       });
+    if (entries.some((entry) => entry.name === file.name)) {
+      askToReplace();
       return;
     }
-    await write();
+    // The list may be cut short, late or not read at all: the host is asked to write only where nothing is there,
+    // and its answer that something is, not the list, is what brings the question.
+    const alreadyThere = FILE_ERRORS.exists(path);
+    await change.mutateAsync({ operation: FILE_OPERATION.create, path, content }).catch((error: unknown) => {
+      if (!(error instanceof Error) || error.message !== alreadyThere) return;
+      change.reset();
+      askToReplace();
+    });
   };
   return (
     <section className="files-panel stack" aria-label={text.title(containerName)}>

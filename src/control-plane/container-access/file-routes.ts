@@ -35,6 +35,7 @@ const fileBody = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal(FILE_OPERATION.list), path: filePath }),
   z.object({ operation: z.literal(FILE_OPERATION.read), path: filePath }),
   z.object({ operation: z.literal(FILE_OPERATION.write), path: changedPath, content }),
+  z.object({ operation: z.literal(FILE_OPERATION.create), path: changedPath, content }),
   z.object({ operation: z.literal(FILE_OPERATION.makeFolder), path: changedPath }),
   z.object({ operation: z.literal(FILE_OPERATION.rename), path: changedPath, to: changedPath }),
   z.object({ operation: z.literal(FILE_OPERATION.remove), path: changedPath }),

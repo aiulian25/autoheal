@@ -59,9 +59,7 @@ export function fleetMetrics(services: ControlPlaneServices): MetricFamily[] {
     },
     {
       ...FLEET_METRICS.incidentsAwaitingApproval,
-      samples: [
-        { labels: {}, value: services.incidentsService.list({ status: INCIDENT_STATUS.awaitingApproval }).length },
-      ],
+      samples: [{ labels: {}, value: services.incidentsService.countIn(INCIDENT_STATUS.awaitingApproval) }],
     },
     {
       ...FLEET_METRICS.hostUp,
