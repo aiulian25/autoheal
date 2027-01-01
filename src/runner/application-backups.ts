@@ -14,6 +14,8 @@ import {
   APPLICATION_BOOT_READINESS,
   APPLICATION_BOOT_TEXT,
   type ApplicationBootEvidence,
+  applicationCopyRequestText,
+  type ApplicationCopyRequest,
 } from "../shared/application-backups.js";
 import { describeError } from "../shared/errors.js";
 import { bootOnClones } from "./application-boot-drill.js";
@@ -67,6 +69,13 @@ export interface ApplicationBackupClient {
 export type HelperImage = () => Promise<string>;
 
 /** Autoheal's image is not on the host: a reason the person is told whole, as it says what to do. */
+// The helper's request as the shared contract writes it; one it would turn away is not sent.
+function requestTextOf(request: ApplicationCopyRequest): string {
+  const made = applicationCopyRequestText(request);
+  if ("refused" in made) throw new Error(made.refused);
+  return made.text;
+}
+
 export class HelperImageMissing extends Error {}
 
 /**
@@ -172,6 +181,9 @@ export class ApplicationBackups {
               "Runner interrupted application work. Review and explicitly resume recovery; no action was repeated.",
             writers: record.members.map((m) => m.name),
             stopped: record.members.filter((m) => m.running).map((m) => m.name),
+            // What the copy taken before the restore held, as an ordinary failure says it: without it the control
+            // plane cannot keep that copy as one to go back to until some later report carries it.
+            ...(record.safety ? { safety: record.safety } : {}),
           },
           true,
         );
@@ -502,6 +514,7 @@ export class ApplicationBackups {
                 "Recovery could not settle its previous helper or verify its identities. Keep writers blocked and review Docker state before retrying.",
               writers: record.members.map((member) => member.name),
               stopped: record.members.filter((member) => member.running).map((member) => member.name),
+              ...(record.safety ? { safety: record.safety } : {}),
             },
             true,
           );
@@ -609,8 +622,8 @@ export class ApplicationBackups {
               helper,
               command,
               Buffer.from(
-                JSON.stringify({
-                  identity,
+                requestTextOf({
+                  identity: identity ?? "",
                   sqlite,
                   index: sqlite ? sqliteIndex : -1,
                 }),
@@ -753,6 +766,8 @@ export class ApplicationBackups {
     const sqliteIndex = sqlite === null ? -1 : copyIndexAt(scope.mounts, application, sqlite.mountTarget);
     try {
       if (sqlite !== null && sqliteIndex < 0) throw new Error(APPLICATION_BOOT_TEXT.sqliteUnmapped(sqlite.mountTarget));
+      // The helper's request, made and checked before any copy is made or anything stops.
+      requestTextOf({ identity: task.identity ?? "", sqlite, index: sqlite === null ? -1 : sqliteIndex });
       const mounts: DataMount[] = [];
       for (const [i, mount] of scope.mounts.entries()) {
         const name = `autoheal-application-drill-${task.id}-${i}`;

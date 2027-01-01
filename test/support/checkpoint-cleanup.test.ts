@@ -72,6 +72,50 @@ describe("the application runtime check's clean-up", () => {
     expect(engine.left()).toEqual([`${PREFIX}-b`, `${PREFIX}-one`, "record-own", ...SOMEONE_ELSES].toSorted());
   });
 
+  // FIX-221: an engine that does not answer has not said a container is gone.
+  describe("when a container cannot be looked at", () => {
+    const TIMED_OUT = "the engine did not answer in time";
+    // Looks that fail: the first of each container, the last, or every one.
+    const failingLooks = (engine: ReturnType<typeof engineWith>, fails: (look: number) => boolean) => {
+      const inspect = engine.docker.inspect;
+      const looks = new Map<string, number>();
+      engine.docker.inspect = async (name: string) => {
+        const look = (looks.get(name) ?? 0) + 1;
+        looks.set(name, look);
+        if (fails(look)) throw new Error(TIMED_OUT);
+        return inspect(name);
+      };
+    };
+
+    it("still removes it when only the first look fails, and reports nothing left once it is seen to be gone", async () => {
+      const engine = engineWith();
+      failingLooks(engine, (look) => look === 1);
+
+      expect(await removeOwned(engine.docker, OWN)).toEqual([]);
+      expect(engine.left()).toEqual(SOMEONE_ELSES);
+    });
+
+    it("says it may remain, and why, when the last look fails, though its removal was asked for", async () => {
+      const engine = engineWith();
+      failingLooks(engine, (look) => look === 2);
+
+      const left = await removeOwned(engine.docker, OWN);
+
+      expect(left).toEqual(
+        OWN.containers.map((name) => `container ${name} could not be looked at, so it may remain (${TIMED_OUT})`),
+      );
+      expect(engine.asked.filter((ask) => ask.includes("someone-elses"))).toEqual([]);
+    });
+
+    it("says nothing of one the engine plainly says is not there", async () => {
+      const engine = engineWith();
+      engine.docker.inspect = async () => null;
+
+      expect(await removeOwned(engine.docker, OWN)).toEqual([]);
+      expect(engine.asked.filter((ask) => ask.startsWith("remove ") && !ask.startsWith("remove volume"))).toEqual([]);
+    });
+  });
+
   it("says its volumes may remain when the engine cannot list them, removing none on a guess", async () => {
     const engine = engineWith([], false);
 

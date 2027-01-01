@@ -3,8 +3,16 @@ import { useState } from "react";
 import { API_ROUTES, type HostUpdateSettingsView } from "../../../../src/shared/api.js";
 import { api } from "../../api-client.js";
 import { ErrorNotice, Loading } from "../../components/common.js";
+import {
+  PACKAGE_CHECK_EVERY,
+  PACKAGE_CHECK_EVERY_OPTIONS,
+  PACKAGE_NOTICE_OPTIONS,
+  PACKAGE_NOTICES,
+  type PackageCheckEvery,
+  type PackageNoticeMode,
+} from "../../../../src/shared/constants.js";
 import { TEXT } from "../../constants.js";
-import { hostUpdatesQuery } from "../../queries.js";
+import { hostPackageSummariesQuery, hostUpdatesQuery } from "../../queries.js";
 import { refreshSettingsNotice } from "./refresh-settings-notice.js";
 import { SettingsFold } from "./settings-fold.js";
 
@@ -12,7 +20,23 @@ const text = TEXT.settingsPage;
 
 // --- Schedules ---------------------------------------------------------------------------------------
 
-const WINDOW_FIELDS = { start: "windowStart", end: "windowEnd", security: "securityInWindow" } as const;
+const WINDOW_FIELDS = {
+  start: "windowStart",
+  end: "windowEnd",
+  security: "securityInWindow",
+  checkEvery: "checkEvery",
+  notices: "notices",
+} as const;
+
+/** What waits on every host now, where notices are on: all of it stays untold, only what comes after is. */
+function WaitingNow() {
+  const summaries = useQuery(hostPackageSummariesQuery);
+  if (summaries.data === undefined) return null;
+  const counted = [...summaries.data.values()].filter(({ counts }) => counts.available > 0);
+  const updates = counted.reduce((sum, { counts }) => sum + counts.available, 0);
+  const security = counted.reduce((sum, { counts }) => sum + counts.security, 0);
+  return <p className="small muted">{text.window.waitingNow(updates, security, counted.length)}</p>;
+}
 
 /** Each host's nightly window, and whether security fixes go in on their own: saved as soon as changed. */
 export function PackageWindowCard() {
@@ -47,6 +71,7 @@ export function PackageWindowCard() {
       : [
           text.window.hours(current.windowStart, current.windowEnd),
           current.securityInWindow ? text.window.securityOnTheirOwn : text.window.securityWaits,
+          text.window.shortCheckEvery(text.window.checkEveryOptions[current.checkEvery ?? PACKAGE_CHECK_EVERY.nightly]),
         ].join(TEXT.separator);
   return (
     <SettingsFold title={text.window.title} state={state}>
@@ -88,6 +113,37 @@ export function PackageWindowCard() {
             />
             <span className="choice-words">{text.window.securityFixes}</span>
           </label>
+          <label>
+            {text.window.checkEvery}
+            <select
+              name={WINDOW_FIELDS.checkEvery}
+              defaultValue={current.checkEvery ?? PACKAGE_CHECK_EVERY.nightly}
+              onChange={(event) => save.mutate({ checkEvery: event.target.value as PackageCheckEvery })}
+            >
+              {PACKAGE_CHECK_EVERY_OPTIONS.map((every) => (
+                <option key={every} value={every}>
+                  {text.window.checkEveryOptions[every]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="small muted">{text.window.checkEveryWhy}</p>
+          <label>
+            {text.window.notices}
+            <select
+              name={WINDOW_FIELDS.notices}
+              defaultValue={current.notices ?? PACKAGE_NOTICES.tasks}
+              onChange={(event) => save.mutate({ notices: event.target.value as PackageNoticeMode })}
+            >
+              {PACKAGE_NOTICE_OPTIONS.map((mode) => (
+                <option key={mode} value={mode}>
+                  {text.window.noticeOptions[mode]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="small muted">{text.window.noticesWhy}</p>
+          {(current.notices ?? PACKAGE_NOTICES.tasks) !== PACKAGE_NOTICES.tasks && <WaitingNow />}
         </>
       )}
       {sameTimes && (

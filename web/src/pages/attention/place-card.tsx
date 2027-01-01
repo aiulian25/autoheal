@@ -76,7 +76,7 @@ function HostTaskRow({ task, host }: { task: TaskSummaryView; host: HostView }) 
 // What a reboot is for, by the host's own word; without a current one, that its word is waited for.
 function rebootReason(view: HostPackagesView): string {
   const text = TEXT.hostPackages;
-  if (!needsRebootNow(view)) return text.waitingForHostCheck;
+  if (!needsRebootNow(view)) return view.rebootReview ?? text.waitingForHostCheck;
   const named = text.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null);
   return named === "" ? text.rebootUnnamed : named;
 }
@@ -93,11 +93,9 @@ function RebootRow({ task, host }: { task: TaskSummaryView; host: HostView }) {
   const busy = useHostPackageBusy(host.id, packages.data, packages.isError);
   const view = packages.data;
   const text = TEXT.hostPackages;
-  const needed = needsRebootNow(view);
-  // The last reboot asked for since the host's last check: on its way, or what the host said.
-  const lastReboot = view?.recent.find(
-    (job) => job.action === JOB_ACTION.reboot && job.createdAt >= (view.checkedAt ?? 0),
-  );
+  const needed = needsRebootNow(view) && !view?.needsRepair && !view?.auditUnknown;
+  // Keep the last reboot across subsequent checks: on its way, or what the host said.
+  const lastReboot = view?.recent.find((job) => job.action === JOB_ACTION.reboot);
   const rebootLine = isWaiting(lastReboot ?? null) ? text.running : lastReboot?.outcome;
   return (
     <li className="update-row place-row tone-warning">
@@ -147,7 +145,7 @@ function PackageSummaryRows({
 }) {
   const window = useQuery(hostUpdatesQuery).data;
   const run = useHostPackageJob(host.id);
-  const busy = useHostPackageBusy(host.id, view, false);
+  const busy = useHostPackageBusy(host.id, view, false) || view.needsRepair || view.auditUnknown === true;
   const [asking, setAsking] = useState(false);
   const [opened, setOpened] = useState(false);
   // Nothing ticked is out of sight: the list stays open while one of its packages is ticked.

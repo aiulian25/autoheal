@@ -25,6 +25,7 @@ import {
   RECLAIMABLE_MEMORY_KEYS,
   REPORT_LIMITS,
   RESTART_POLICY_CHARACTERS,
+  RUNNER_MESSAGES,
   SHORT_CONTAINER_ID_LENGTH,
   UPDATE_LABEL,
   UPDATE_POLICIES,
@@ -236,11 +237,18 @@ export class ContainerInventory {
     private readonly journal: Pick<OperationJournal, "pending"> | null = null,
   ) {}
 
-  async snapshot(): Promise<ContainerSnapshot[]> {
+  /**
+   * Every container of the host's. For a report it is all of them or none: with more than a report holds it throws,
+   * since any thousand of them, picked by the order Docker happened to list them in, would read as the rest removed.
+   * `whole` is for looking at them here, where nothing limits how many: it gives them all.
+   */
+  async snapshot(whole = false): Promise<ContainerSnapshot[]> {
     const recoveries = (await this.journal?.pending()) ?? [];
-    const summaries = (await this.docker.containerSummaries())
-      .filter((summary) => !isAutohealHelper(summary.Labels))
-      .slice(0, REPORT_LIMITS.containers);
+    const summaries = (await this.docker.containerSummaries()).filter((summary) => !isAutohealHelper(summary.Labels));
+    const tooMany = summaries.length > REPORT_LIMITS.containers;
+    if (tooMany && !whole) {
+      throw new Error(RUNNER_MESSAGES.tooManyContainers(summaries.length, REPORT_LIMITS.containers));
+    }
     const present = new Set(summaries.map(nameOf));
     for (const name of this.details.keys()) {
       if (!present.has(name)) {
@@ -281,7 +289,8 @@ export class ContainerInventory {
         this.imageLabels.delete(imageId);
       }
     }
-    this.lastTopology = topologyOf(topologyEntries, this.clock());
+    // What depends on what goes out with a report, so it is kept to what a report holds too.
+    if (!tooMany) this.lastTopology = topologyOf(topologyEntries, this.clock());
     return snapshots.sort((first, second) => first.name.localeCompare(second.name));
   }
 

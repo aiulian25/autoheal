@@ -67,11 +67,11 @@ export function openReadOnly(path: string): Database.Database {
 export class DatabaseHandle {
   private connection: Connection;
   readonly restore = new RestoreCoordinator();
-  // What waits for the transaction `atomically` runs to be kept; null outside one.
+  // What waits for the innermost transaction under way to be kept; null outside one.
   private keptThen: (() => void)[] | null = null;
 
   constructor(readonly path: string) {
-    this.connection = open(path);
+    this.connection = this.openHolding(path);
   }
 
   get database(): AppDatabase {
@@ -93,25 +93,58 @@ export class DatabaseHandle {
   }
 
   /**
-   * `work` as one transaction: every write it makes is kept, or, when it throws, none. What it hands `afterCommit`
-   * happens once its writes are kept, all of it even when part of it throws, and never when they are not. One inside
-   * another is part of the outer one.
+   * `work` as one transaction: every write it makes is kept, or, when it throws, none. One inside another is part of
+   * the outer one.
    */
   atomically<Result>(work: () => Result): Result {
     if (this.keptThen !== null) return work();
-    const waiting: (() => void)[] = [];
-    this.keptThen = waiting;
-    try {
-      const result = this.sqlite.transaction(work)();
-      this.keptThen = null;
-      runEach(waiting);
-      return result;
-    } finally {
-      this.keptThen = null;
-    }
+    return this.sqlite.transaction(work)();
   }
 
-  /** `then` now, or once the transaction `atomically` runs is kept. */
+  private openHolding(path: string): Connection {
+    const connection = open(path);
+    this.holdWithin(connection.sqlite);
+    return connection;
+  }
+
+  /**
+   * Every transaction the connection opens, `atomically`'s, Drizzle's and a direct one alike, holds back what is handed
+   * `afterCommit` until its writes are kept: all of it then, even when part of it throws, and none when they are not.
+   * One inside another hands its own to the outer one, only if it is kept itself.
+   */
+  private holdWithin(sqlite: Database.Database) {
+    const native = sqlite.transaction.bind(sqlite);
+    sqlite.transaction = ((work: (...args: never[]) => unknown) => {
+      const made = native(work);
+      const held =
+        (run: (...args: never[]) => unknown) =>
+        (...args: never[]) =>
+          this.holding(() => run(...args));
+      return Object.assign(held(made), {
+        default: held(made.default),
+        deferred: held(made.deferred),
+        immediate: held(made.immediate),
+        exclusive: held(made.exclusive),
+      });
+    }) as typeof sqlite.transaction;
+  }
+
+  private holding<Result>(run: () => Result): Result {
+    const outer = this.keptThen;
+    const waiting: (() => void)[] = [];
+    this.keptThen = waiting;
+    let result: Result;
+    try {
+      result = run();
+    } finally {
+      this.keptThen = outer;
+    }
+    if (outer === null) runEach(waiting);
+    else outer.push(...waiting);
+    return result;
+  }
+
+  /** `then` now, or once the transaction under way is kept. */
   afterCommit(then: () => void) {
     if (this.keptThen === null) then();
     else this.keptThen.push(then);
@@ -131,17 +164,17 @@ export class DatabaseHandle {
       renameSync(replacementPath, this.path);
     } catch (error) {
       // Nothing moved: the original file is untouched.
-      this.connection = open(this.path);
+      this.connection = this.openHolding(this.path);
       throw error;
     }
     // From here the replacement is in place: whatever fails, the previous database goes back.
     try {
       this.dropSideFiles();
-      this.connection = open(this.path);
+      this.connection = this.openHolding(this.path);
       this.restore.replaced();
     } catch (error) {
       this.moveIntoPlace(rollbackPath);
-      this.connection = open(this.path);
+      this.connection = this.openHolding(this.path);
       throw error;
     }
   }
@@ -153,10 +186,10 @@ export class DatabaseHandle {
     try {
       this.moveIntoPlace(rollbackPath);
     } catch (error) {
-      this.connection = open(this.path);
+      this.connection = this.openHolding(this.path);
       throw error;
     }
-    this.connection = open(this.path);
+    this.connection = this.openHolding(this.path);
     this.restore.replaced();
   }
 

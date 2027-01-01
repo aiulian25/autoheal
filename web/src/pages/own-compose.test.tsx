@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostView } from "../../../src/shared/api.js";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
+import { INSTALL_TEXT } from "../../../src/shared/constants.js";
 import type { OwnCheck } from "../../../src/shared/own-compose.js";
 import { TEXT } from "../constants.js";
 import { AddContainer } from "./add-container.js";
@@ -28,9 +29,12 @@ const FILE = "services:\n  wiki:\n    image: a:1\n    environment:\n      TOKEN:
 let answer: OwnCheck;
 let sent: { url: string; body: Record<string, unknown> }[];
 let jobStatus = "succeeded";
+// Set, the host answers a check with these words alone.
+let tooMuch: string | null = null;
 
 beforeEach(() => {
   answer = CLEAR;
+  tooMuch = null;
   sent = [];
   jobStatus = "succeeded";
   HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
@@ -45,6 +49,7 @@ beforeEach(() => {
       if (init?.method === "POST") sent.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
       const json = (value: unknown) =>
         new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
+      if (url === CHECK && tooMuch !== null) return json({ error: tooMuch, draft: null, checks: [] });
       if (url === CHECK) return json({ error: null, draft: null, checks: [], own: answer });
       if (url === INSTALL) return json({ id: "j1", status: "pending", action: "install" });
       // The install's job, asked for by its id.
@@ -125,6 +130,21 @@ describe("your own Compose file", () => {
     expect(sent.at(-1)?.body.compose).toContain("wiki:");
   });
 
+  // FIX-234: what the host sends when a check was more than a preview holds.
+  it("shows that a check was too much to show, and does not let the files be installed on an older answer", async () => {
+    open();
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(TEXT.addContainer.writeOwn) }));
+    fireEvent.change(await editor(), { target: { value: "services:\n  wiki:\n    image: a:1\n" } });
+    await waitFor(() => expect(installButton().disabled).toBe(false), { timeout: 3000 });
+
+    tooMuch = INSTALL_TEXT.tooMuch("own.issues", "too many");
+    fireEvent.change(await editor(), { target: { value: "services:\n  wiki:\n    image: a:2\n" } });
+
+    expect(await screen.findByText(tooMuch, {}, { timeout: 3000 })).toBeTruthy();
+    expect(installButton().disabled).toBe(true);
+    expect(sent.filter(({ url }) => url === INSTALL)).toEqual([]);
+  });
+
   it("writes the files as they stand and says they are the person's own", async () => {
     open();
     paste("services:\n  wiki:\n    image: a:1\n");
@@ -143,6 +163,29 @@ describe("your own Compose file", () => {
     expect(link.href).toBe("http://10.0.0.9:3000/");
   });
 });
+
+// FIX-218: the same for a person's own files.
+it("says an accepted install's outcome is not known while its status cannot be read, and asks for it once", async () => {
+  const answering = vi.mocked(fetch).getMockImplementation()!;
+  const outage = { on: true };
+  vi.mocked(fetch).mockImplementation(async (url, init) =>
+    url === "/api/jobs/j1" && outage.on
+      ? new Response(JSON.stringify({ error: "not_found" }), { status: 404 })
+      : answering(url, init),
+  );
+  open();
+  paste("services:\n  wiki:\n    image: a:1\n");
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(TEXT.addContainer.useAsIs) }));
+  await waitFor(() => expect(installButton().disabled).toBe(false), { timeout: 3000 });
+  fireEvent.click(installButton());
+
+  expect(await screen.findByText(/Autoheal could not look at this action again/, {}, { timeout: 8000 })).toBeTruthy();
+  expect(sent.filter(({ url }) => url === INSTALL)).toHaveLength(1);
+
+  outage.on = false;
+  expect(await screen.findByText(text.running("wiki"), {}, { timeout: 8000 })).toBeTruthy();
+  expect(sent.filter(({ url }) => url === INSTALL)).toHaveLength(1);
+}, 20_000);
 
 describe("a second try at what failed", () => {
   const untilFailed = async () => {

@@ -162,6 +162,30 @@ describe("a plan of reboots across three hosts", () => {
       expect(paused.steps.map(({ status }) => status)).toEqual(["refused", "waiting", "waiting"]);
     });
 
+    // FIX-088: the shortest deadline ends before a queued reboot would expire by itself.
+    it("is not handed out after the plan gave up waiting for its host, and is asked afresh once when carried on", async () => {
+      const approved = await approve({ returnMinutes: 1 });
+      tick();
+      expect(await statuses()).toEqual(["asked", "waiting", "waiting"]);
+
+      // Seventy-five seconds on nobody has collected it, and the plan's wait for the host is over.
+      later(75_000);
+      tick();
+      const paused = await plan();
+      expect(paused).toMatchObject({ status: "paused", reason: REBOOT_PLAN_TEXT.notBack("One", 1) });
+      expect(paused.steps[0]).toMatchObject({ status: "waiting", jobId: null });
+
+      await reportAll();
+      expect(await take(0)).toEqual([]);
+      expect(rebootJobs()).toMatchObject([{ status: "failed", deliveredAt: null }]);
+
+      const resumed = await world.admin.post(apiPath(REBOOT_PLAN_ROUTES.resume, { planId: approved.id }));
+      expect(resumed.statusCode, resumed.body).toBe(200);
+      expect(rebootJobs()).toHaveLength(2);
+      expect((await take(0)).length).toBe(1);
+      expect(await take(0)).toEqual([]);
+    });
+
     it("is handed out when the others still report", async () => {
       await approve();
       tick();
@@ -751,13 +775,13 @@ describe("a plan of reboots across three hosts", () => {
   it("cancels only what is yet to come, and goes on following the reboot already asked", async () => {
     const approved = await approve();
     expect(rebootJobs()).toHaveLength(1);
+    // Its host has the reboot already: cancelling takes back only one nobody has collected.
+    expect((await take(0)).length).toBe(1);
     const cancelled = await world.admin.post(apiPath(REBOOT_PLAN_ROUTES.cancel, { planId: approved.id }));
     expect(cancelled.statusCode).toBe(200);
     const during = await plan();
     expect(during).toMatchObject({ status: "running", cancelAsked: true });
     expect(during.steps.map(({ status }) => status)).toEqual(["asked", "cancelled", "cancelled"]);
-    // Still on the host's list: cancelling takes nothing back.
-    expect((await take(0)).length).toBe(1);
     later(20_000);
     world.boots[0]! += 1;
     await reportAll();
@@ -766,6 +790,19 @@ describe("a plan of reboots across three hosts", () => {
     tick();
     expect((await plan()).status).toBe("cancelled");
     expect(rebootJobs()).toHaveLength(1);
+  });
+
+  it("takes back, on cancelling, a reboot its host has not collected, and ends with nothing rebooted", async () => {
+    const approved = await approve();
+    const cancelled = await world.admin.post(apiPath(REBOOT_PLAN_ROUTES.cancel, { planId: approved.id }));
+    expect(cancelled.statusCode).toBe(200);
+
+    expect(await plan()).toMatchObject({ status: "cancelled", cancelAsked: true });
+    expect(await statuses()).toEqual(["cancelled", "cancelled", "cancelled"]);
+    expect(await take(0)).toEqual([]);
+    expect(rebootJobs()).toMatchObject([
+      { status: "failed", deliveredAt: null, outcome: REBOOT_PLAN_TEXT.withdrawn(REBOOT_PLAN_TEXT.planCancelled) },
+    ]);
   });
 
   it("ends a cancelled plan saying so when the reboot it was following never came back", async () => {

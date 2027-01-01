@@ -7,7 +7,12 @@ import { pipeline } from "node:stream/promises";
 import { Decrypter, Encrypter } from "age-encryption";
 import Database from "better-sqlite3";
 import { z } from "zod";
-import { APPLICATION_BACKUPS, applicationPlanDefinitionSchema } from "../shared/application-backups.js";
+import {
+  APPLICATION_BACKUPS,
+  APPLICATION_COPY_REQUEST,
+  applicationCopyRequestSchema,
+  applicationPlanDefinitionSchema,
+} from "../shared/application-backups.js";
 import { CHECKPOINT, SQLITE_READ_WITH } from "../shared/constants.js";
 import { requireCopier, runCopier, scanMount } from "./volume-copy.js";
 
@@ -275,6 +280,18 @@ export async function restoreApplication(
   }
   return { integrity: "metadata-verified" as const };
 }
+/** The request a restore or a drill is given on its stdin, read no further than the contract's limit. */
+export async function copyRequestFrom(input: AsyncIterable<Buffer | string>) {
+  const chunks: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of input) {
+    received += chunk.length;
+    if (received > APPLICATION_COPY_REQUEST.bytes) throw new Error("Invalid application restore identity.");
+    chunks.push(Buffer.from(chunk));
+  }
+  return applicationCopyRequestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+}
+
 export async function runApplicationCopy(args: string[]): Promise<number> {
   if (args[0] === "wait") {
     await new Promise(() => {
@@ -297,23 +314,7 @@ export async function runApplicationCopy(args: string[]): Promise<number> {
     let result;
     if (operation === "capture") result = await captureApplication(roots, args[2] ?? "");
     else if (operation === "restore" || operation === "drill") {
-      const chunks: Buffer[] = [];
-      let received = 0;
-      for await (const chunk of process.stdin) {
-        received += chunk.length;
-        if (received > 1024) throw new Error("Invalid application restore identity.");
-        chunks.push(Buffer.from(chunk));
-      }
-      const secret = Buffer.concat(chunks).toString("utf8");
-      if (secret.length > 1024) throw new Error("Invalid application restore identity.");
-      const input = z
-        .object({
-          identity: z.string().min(40).max(128),
-          sqlite: applicationPlanDefinitionSchema.shape.sqlite,
-          index: z.number().int(),
-        })
-        .strict()
-        .parse(JSON.parse(secret));
+      const input = await copyRequestFrom(process.stdin);
       result = await restoreApplication(roots, input.identity, input.sqlite, input.index);
     } else throw new Error("Unsupported application copy operation.");
     console.log(JSON.stringify({ ok: true, ...result }));

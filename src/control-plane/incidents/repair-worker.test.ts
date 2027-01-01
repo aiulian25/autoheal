@@ -248,6 +248,39 @@ describe("containers given to Ollama", () => {
     });
   });
 
+  // FIX-107: what was tried and what may be done are what the answer is made of, not notes to drop for room.
+  it("keeps what was tried and what is on offer in a prompt with room for little else", async () => {
+    const incident = escalate();
+    const note = `Earlier incidents of this container: ${"restarted and came back. ".repeat(600)}`;
+    controlPlane.services.incidentsService.saveEvidence(incident.id, [note]);
+    const systems: string[] = [];
+    const small = new RepairWorker({
+      ...dependencies,
+      models: oneServer(
+        {
+          chat: async (systemPrompt: string, userPrompt: string) => {
+            systems.push(systemPrompt);
+            prompts.push(userPrompt);
+            return { content: plan("recreate"), thinking: "" };
+          },
+          contextTokens: 4_096,
+          model: "model",
+          modelDigest: async () => null,
+        },
+        { enqueue: (_priority, run) => run(new AbortController().signal) },
+      ),
+    });
+
+    await small.run();
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(`What Autoheal did so far: ${RESTART_DID_NOT_HOLD}`);
+    expect(prompts[0]).toContain("Repairs on offer: recreate, report.");
+    expect(prompts[0]).not.toContain(note);
+    expect(prompts[0]).toContain("1 of the notes the dashboard adds");
+    expect(systems[0]!.length + prompts[0]!.length).toBeLessThanOrEqual((4_096 - 1_024) * 3);
+  });
+
   it("recreates it once a restart did not hold, and settles the incident when that holds", async () => {
     const incident = escalate();
     answers.push(plan("recreate"));

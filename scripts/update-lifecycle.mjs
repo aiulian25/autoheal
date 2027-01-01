@@ -4,37 +4,27 @@
 //   node scripts/update-lifecycle.mjs && npm run prettier-format
 import { writeFile } from "node:fs/promises";
 
+import { PRODUCTS, catalogFrom } from "./lifecycle-catalog.mjs";
+
 const SOURCE = "https://endoflife.date/api";
-const PRODUCTS = [
-  "debian",
-  "ubuntu",
-  "proxmox-ve",
-  "fedora",
-  "rhel",
-  "almalinux",
-  "rocky-linux",
-  "centos-stream",
-  "oracle-linux",
-];
 const TARGET = new URL("../src/control-plane/host-packages/distribution-lifecycle.ts", import.meta.url);
 const DATE_LENGTH = "2026-10-22".length;
 
-async function cyclesOf(product) {
+async function answerFor(product) {
   const response = await fetch(`${SOURCE}/${product}.json`);
   if (!response.ok) {
     throw new Error(`${product}: endoflife.date answered ${response.status}`);
   }
-  const cycles = await response.json();
-  return cycles.map(({ cycle, eol, extendedSupport }) => ({
-    cycle: String(cycle),
-    eol: eol ?? false,
-    extendedSupport: extendedSupport ?? false,
-  }));
+  return response.json();
 }
 
-const catalog = Object.fromEntries(
-  await Promise.all(PRODUCTS.map(async (product) => [product, await cyclesOf(product)])),
-);
+// Every answer is read and checked before the file is opened: on any failure the catalog there stays, with its date.
+const catalog = await Promise.all(PRODUCTS.map(async (product) => [product, await answerFor(product)]))
+  .then((answers) => catalogFrom(Object.fromEntries(answers)))
+  .catch((error) => {
+    console.error(`Nothing was written, the catalog stays as it was: ${error.message}`);
+    process.exit(1);
+  });
 const today = new Date().toISOString().slice(0, DATE_LENGTH);
 await writeFile(
   TARGET,

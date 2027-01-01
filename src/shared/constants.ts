@@ -156,6 +156,10 @@ export const SETTLE_SECONDS = 30;
 export const DELIBERATE_STOP_WINDOW_SECONDS = 60;
 // A crash-looping container fires die every few seconds; handle it once per cooldown.
 export const HANDLE_COOLDOWN_SECONDS = 600;
+// A full result journal is told to the owner at once, then again no sooner than this while it stays full.
+export const RESULT_JOURNAL_FULL_RETELL_MILLISECONDS = 6 * 60 * 60 * 1000;
+// From this many places left, every notice of an action says how many remain before new actions pause.
+export const RESULT_JOURNAL_WARNING_PLACES = 16;
 export const MAX_RESTARTS_PER_WINDOW = 2;
 export const HEARTBEAT_INTERVAL_MILLISECONDS = 30 * 1000;
 // What a report carries: the containers alone, made the moment they change, or everything, as every 30 seconds.
@@ -168,11 +172,14 @@ export const RECOVERY_HOLD = {
   noSavedState: "no_saved_state",
   saveFailed: "save_failed",
   stateFull: "state_full",
+  // Its result journal is full: nothing more is done until its results are delivered or archived.
+  resultsFull: "results_full",
 } as const;
 export const RECOVERY_HOLD_REASONS = [
   RECOVERY_HOLD.noSavedState,
   RECOVERY_HOLD.saveFailed,
   RECOVERY_HOLD.stateFull,
+  RECOVERY_HOLD.resultsFull,
 ] as const;
 export type RecoveryHoldReason = (typeof RECOVERY_HOLD_REASONS)[number];
 
@@ -266,6 +273,10 @@ export const REPORT_TEXT = {
   healthCut: (count: number) => `${count} of its health check outputs, in part or whole`,
   notesLeftOut: (count: number) => `${count} of the notes the dashboard adds`,
   neighbourLogsCut: (count: number) => `the log lines of ${count} other containers, in part or whole`,
+  // Lists too long to show whole: how many are not shown is said, so a short list is never read as the whole of it.
+  neighboursNotListed: (count: number) => `${count} of the other containers in its compose project`,
+  dependenciesNotListed: (count: number) =>
+    `${count} of the containers it depends on, which cannot be named as a target from here`,
 } as const;
 // "2026-10-24 14:02 UTC": a moment the model reads the same whatever the host's time zone.
 export const UTC_MINUTE_FORMAT = { isoMinuteLength: 16, dateTimeSeparator: "T", joiner: " ", zone: "UTC" } as const;
@@ -400,8 +411,17 @@ export const TRACE = {
   workDelivered: "work_delivered",
   workCompleted: "work_completed",
   workExpired: "work_expired",
+  // Approved work its host never began, ended when the host was revoked.
+  hostRevoked: "host_revoked",
+  workStarted: "work_started",
+  // An action that ran though its approval had expired, or another decision had been made, before its host said so.
+  workRanUnconfirmed: "work_ran_unconfirmed",
   cancelledByRestore: "cancelled_by_restore",
   runnerGaveUp: "runner_gave_up",
+  // The decision failed on the control plane, before or after the model answered: its runner decides alone.
+  decisionFailed: "decision_failed",
+  // Still deciding past the decision deadline: its runner has long decided alone.
+  decisionOverdue: "decision_overdue",
   controlPlaneRestarted: "control_plane_restarted",
   noLongerNeeded: "no_longer_needed",
   outcomeLost: "outcome_lost",
@@ -600,6 +620,10 @@ export const OUTCOMES = {
   onlyTell: (target: string) => `${target} failed, and its host's page says only to tell you: nothing was changed.`,
   actionRunning: (target: string) =>
     `${target} was being changed by an action from the dashboard; healing stood aside and changed nothing.`,
+  approvalWithdrawn: (name: string) =>
+    `Nothing was done to ${name}: its approval had expired or been replaced by the time this host was ready to act.`,
+  approvalUnconfirmed: (name: string, problem: string) =>
+    `Nothing was done to ${name}: the control plane could not be asked whether its approval still stood (${problem}).`,
   recovered: (container: string) =>
     `${container} was no longer broken (recovered or removed) when the approved action came up; nothing was changed.`,
   notLookedAt: (container: string, error: string) =>
@@ -668,10 +692,31 @@ export const RUNNER_MESSAGES = {
   recoveryCleared: (count: number) =>
     `${count} unfinished ${count === 1 ? "operation" : "operations"} cleared; the runner may start.`,
   recoveryNothing: "Nothing is unfinished here: the runner is not held back by its journal.",
+  recoveryChanged:
+    "What holds the runner back changed since it was shown: nothing was cleared. Look at it again, then clear what is shown then.",
+  recoveryClearStopped: (cleared: number, problem: string) =>
+    `Clearing stopped after ${cleared} ${cleared === 1 ? "operation" : "operations"}: ${problem}. What was not cleared still holds the runner back: look again and clear it.`,
   archiveUsage:
     "Name the file to write the results to, in a folder mounted into this container. It must not exist yet.",
   archiveRunnerRuns:
-    "This host's runner is running, and it alone may write its results. Stop it, run this again, then start it.",
+    "This host's runner is running, or the dashboard that runs this machine's runner in place, and it alone may write its results. Stop it, run this again, then start it.",
+  archiveRunnerStarted: (file: string) =>
+    `A runner started while the results were being written to ${file}. Nothing was freed: the results are still in the journal, and ${file} is a copy of them. Stop the runner, then run this again with a new file.`,
+  archiveUncertain: (file: string, freed: number, kept: number) =>
+    `Freeing the results' room did not answer as expected. Looked at again: ${freed} of them are gone from the journal and ${kept} are still there. ${file} holds all of them: keep it.${kept > 0 ? " Run this again with a new file for the rest." : ""}`,
+  archiveUnknown: (file: string) =>
+    `Freeing the results' room did not answer, and the journal could not be read again to tell whether it was done. ${file} holds all of them: keep it, and run this again with a new file once the journal can be read.`,
+  archiveClaimLeft:
+    "The journal could not be let go after the archive: runners will not start until this is run again, which lets it go.",
+  resultJournalFull:
+    "Runner result journal is full; new actions are paused. Restore result delivery before retrying; a runner with no control plane archives its results with the archive-results command.",
+  resultJournalFullNotice: (capacity: number) =>
+    `Autoheal acted on nothing: this runner's result journal is full (${capacity} results) and new actions are paused until room is made. ` +
+    "With a control plane, check that this runner reaches it; without one, run the archive-results command on this host.",
+  resultJournalPlacesLeft: (left: number) =>
+    ` This runner has room for ${left} more results before new actions pause; with no control plane, run the archive-results command.`,
+  resultJournalArchiving:
+    "An archive of this runner's results is being made, or one was cut short: the runner starts once archive-results has finished. Run it again if it is not running.",
   archiveNothing: (unfinished: number) =>
     `No finished result to archive.${unfinished > 0 ? ` ${unfinished} unfinished ${unfinished === 1 ? "action stays" : "actions stay"} in the journal.` : ""}`,
   archiveExists: (file: string) =>
@@ -738,6 +783,12 @@ export const RUNNER_MESSAGES = {
   execFrameTooLarge: "A piece of the command's output was larger than Docker sends at once, so its stream was closed",
   commandTookTooLong: "The command took too long.",
   inventoryFailed: (error: string) => `could not list this host's containers: ${error}`,
+  tooManyContainers: (found: number, most: number) =>
+    `this host has ${found} containers and a report holds ${most}: no part of the list is sent, and the dashboard keeps the last whole one, marked as not current`,
+  containersTooLarge: (bytes: number, most: number) =>
+    `this host's containers alone make a report of ${bytes} bytes and the control plane takes ${most}: they are left out, and the dashboard keeps the last list it had, marked as not current`,
+  reportTooLarge: (bytes: number, most: number) =>
+    `this host's report is ${bytes} bytes with everything left out that can be, and the control plane takes ${most}: it was not sent`,
   imagesFailed: (error: string) => `could not list this host's unused images: ${error}`,
   networksFailed: (error: string) => `could not list this host's networks: ${error}`,
   volumesFailed: (error: string) => `could not list this host's volumes: ${error}`,
@@ -808,6 +859,8 @@ export const HASH_ENCODING = "hex";
 // The passphrase is long and random, so a modest scrypt cost keeps a backup well under the
 // container's memory limit (2^15 needs 32 MiB) without weakening it in practice.
 export const BACKUP_SCRYPT_WORK_FACTOR = 15;
+// How many local backups of each kind are kept: the nightly ones, a person's own, those made before a restore, and
+// those imported, each counted apart, so one kind made often never pushes out another.
 export const BACKUP_RETENTION_COUNT = 14;
 export const BACKUP_SCHEDULE_CHECK_MILLISECONDS = 60 * 60 * 1000;
 export const BACKUP_INTERVAL_MILLISECONDS = 24 * 60 * 60 * 1000;
@@ -856,7 +909,7 @@ export const RESTORE_MESSAGES = {
   notWhole:
     "The restored database could not be written whole into its file, for want of room perhaps, so it did not take the database's place: that is as it was.",
   credentialsNotKept:
-    "The database this replaced could not be read for its hosts, or an earlier restore was cut short over it, so each host's runner gets in with the token this backup holds: revoke again, on the Hosts page, any host revoked since the backup was made.",
+    "The database this replaced could not be read for its hosts, or an earlier restore was cut short over it, so each host's runner gets in with the token this backup holds, and each read-only key is as the backup has it: revoke again, on the Hosts page and in Settings, any host or key revoked since the backup was made.",
   setAsideCleanupFailed: (error: string) => `Set-aside database cleanup: ${error}`,
   interrupted: (record: string) =>
     `Interrupted database restore requires operator recovery. Preserve ${record}, its safety backup and previous database before restarting. To start again, restore a backup from the command line, as the README says under "Dashboard won't start": that puts a whole database in place and clears this record.`,
@@ -927,9 +980,10 @@ export const SECRET_BOX = {
 } as const;
 export const SECRET_BOX_MESSAGES = {
   sealed: (count: number) => `Sealed ${count} stored secrets with the backup passphrase`,
-  unreadable: (count: number) =>
-    `${count} stored secrets cannot be opened with this backup passphrase: it changed since they were sealed. ` +
-    "Those accounts sign in with a recovery code or a passkey, or an admin resets their code; those integrations need their token again in Settings.",
+  unreadable: (kinds: readonly { kind: string; count: number }[]) =>
+    `${kinds.reduce((sum, { count }) => sum + count, 0)} stored secrets cannot be opened with this backup passphrase ` +
+    `(${kinds.map(({ kind, count }) => `${kind}: ${count}`).join(", ")}): it changed since they were sealed. ` +
+    "Settings, Backups lists what each needs; nothing that cannot be opened is changed or removed.",
 } as const;
 
 // --- redaction -----------------------------------------------------------------------------------
@@ -1143,6 +1197,8 @@ export const HOST_FILES = {
   // A Proxmox VE node, whose os-release says Debian.
   proxmox: "usr/bin/pveversion",
   // Written again whenever installed packages change: dpkg's status, or rpm's database, in its newer place first.
+  // apt's downloaded lists: their folder changes when any updater refreshes them.
+  aptLists: "var/lib/apt/lists",
   packageDatabase: {
     apt: ["var/lib/dpkg/status"],
     dnf: ["usr/lib/sysimage/rpm/rpmdb.sqlite", "var/lib/rpm/rpmdb.sqlite", "var/lib/rpm/Packages"],
@@ -2049,6 +2105,8 @@ export const TASK_TEXT = {
     "Its runner still reports, but has lost Docker's event stream: containers that fail there are not healed. Check Docker on that host and the autoheal container's log.",
   recoveryHeld: (host: string) => `Automatic recovery is held on ${host}`,
   recoveryHeldDetails: {
+    [RECOVERY_HOLD.resultsFull]:
+      "Its runner's result journal is full, so it acts on nothing on its own until its results reach Autoheal; failures still come to you. Check that the runner reaches Autoheal: once its results are delivered it goes on by itself.",
     [RECOVERY_HOLD.saveFailed]:
       "Its runner could not save its safety state (the autoheal-guard volumes in its Docker), so it changes nothing on its own, and what you ask there is refused too. It tries again every half minute and lets go by itself once Docker answers. If this stays, Docker on that host is not answering: check that it runs.",
     [RECOVERY_HOLD.stateFull]:
@@ -2334,6 +2392,9 @@ export const OWN_COMPOSE_TEXT = {
   networkMissing: (name: string) => `Network ${name} is not on this host. Create it first, under Networks.`,
   volumeMissing: (name: string) => `Volume ${name} is not on this host. Create it first, under Volumes.`,
   exited: "it stopped with an error",
+  // It ended, and Docker no longer says how: not taken for a step that finished well.
+  endUnknown: "it ended and how it ended could not be read, so it is not taken as finished",
+  replicasShort: (service: string, made: number, wanted: number) => `${service} (${made} of ${wanted})`,
 } as const;
 export const COMPOSE_EDIT_PROBLEMS = {
   serviceNotFound: (service: string) => `the file does not define ${service} in a way that can be edited here`,
@@ -2356,7 +2417,7 @@ export const COMPOSE_EDIT_PROBLEMS = {
 } as const;
 export const STACK_OUTCOMES = {
   accessOff: "Reaching inside containers and their files is off in this host's .env.",
-  deployOff: "Changing apps is off in this host's .env: set HOST_DEPLOY=true on it.",
+  deployOff: `Changing apps is off in this host's .env: set ${ENV_HOST_DEPLOY}=on on it.`,
   watching: "This host only watches, so nothing changed.",
   protectedMember: (stack: string, container: string) =>
     `${stack} is read only here: this host keeps ${container} to itself.`,
@@ -2367,7 +2428,7 @@ export const STACK_OUTCOMES = {
   tooBig: (project: string) => `The Compose file of ${project} is too big to edit here.`,
   unreadable: "Compose could not read this file.",
   notItsFile: (path: string) => `${path} is not one of this stack's files.`,
-  filesOff: "Opening a stack's files needs HOST_DEPLOY=true in this host's .env, as changing them does.",
+  filesOff: `Opening a stack's files needs ${ENV_HOST_DEPLOY}=on in this host's .env, as changing them does.`,
   outsideFolder: (path: string, folder: string) =>
     `${path} lies outside ${folder}, the folder Compose says this stack runs from, so Autoheal does not open it.`,
   changedMeanwhile: (path: string) =>
@@ -2408,6 +2469,8 @@ export const STACK_OUTCOMES = {
     `${name} did not come back with the new settings (${problem}). ${files}`,
   settingsMisread: (name: string, how: string, files: string) =>
     `Compose did not read the new settings of ${name} as they were meant (${how}), so nothing was recreated. ${files}`,
+  settingsHeld: (name: string, why: string) =>
+    `The settings of ${name} were not changed, on its container either. ${why}`,
   fileNotChanged: (reason: string) =>
     `Its Compose file was not changed, so recreating from that file undoes this: ${reason}.`,
   tagLine: (file: string) => `the image line in ${file}`,
@@ -2448,6 +2511,10 @@ export const STACK_OUTCOMES = {
   removed: (project: string) => `Removed ${project}. Its files and data are still on the host.`,
   removedWithData: (project: string) =>
     `Removed ${project} and the data in its folder. Its Compose file is still there.`,
+  removalTooMuch: (project: string, folders: number, volumes: number) =>
+    `${project} has more data than can be shown for review (${folders} folders, ${volumes} volumes), so its data cannot be removed with it here. It can still be removed with its data kept.`,
+  removalNotReviewed: (project: string) =>
+    `What would go with ${project}'s data could not be looked at, so nothing was removed. Look at what it removes again.`,
   removalChanged: (project: string, more: string) =>
     `More of ${project} would be removed than was reviewed, so nothing was: ${more}. Look at what it removes again.`,
   dataLeft: (project: string) => `Removed ${project}, but some of its data could not be removed.`,
@@ -2542,6 +2609,8 @@ export const JOB_REBOOTED = (minutes: number) => `Rebooted: the host was back ${
 export const JOB_OUTPUT_CHARACTERS = 64 * 1024;
 export const JOB_NO_ANSWER = "The runner took this action but never said how it went; it may have restarted.";
 export const JOB_EXPIRED = "Nobody collected this action in time: the host's runner is not reporting.";
+export const JOB_HOST_REVOKED =
+  "Ended unsent: its host was revoked. Ask again once the host is back, if it still needs it.";
 export const UPDATE_RUN_INTERRUPTED =
   "Interrupted: the update this run was waiting on is gone, so the containers after it were not updated. Check the host, and start the rest again if they still need it.";
 export const STACK_RESTART_INTERRUPTED =
@@ -2584,6 +2653,8 @@ export const JOB_OUTCOMES = {
     `Refused: ${name} is what an update of ${updated} kept aside. Roll ${updated} back to it, or remove it.`,
   refusedBesideSuccessor: (name: string, updated: string) =>
     `Refused: ${updated} is running, and ${name}, which its update kept aside, uses the same data. Stop ${updated} first.`,
+  refusedBesideKeptAside: (name: string, keptAside: string) =>
+    `Refused: ${keptAside}, which an update of ${name} kept aside, is running and uses the same data. Stop ${keptAside} first.`,
   refusedSelf: "Refused: the runner does not act on its own container.",
   refusedUpdatesOff: (name: string) => `Refused: ${name} is labelled ${UPDATE_LABEL}=${UPDATE_POLICY.off}.`,
   refusedPinned: (name: string) => `${name} runs an image without a tag to follow, so there is nothing to update.`,
@@ -2778,6 +2849,8 @@ export interface PruneCounts {
   // Docker took the request, yet the image is still on the host when its list is read again, or that list could
   // not be read: never counted as removed.
   unconfirmed: number;
+  // Names that pointed to another image by their turn, as after a pull: left on that image, never removed.
+  moved: readonly string[];
   // What Docker itself said it did across the run: names taken off, and images and layers deleted.
   docker: { untagged: number; deleted: number };
   // The build cache: not asked for, how much went, or that it could not be cleared.
@@ -2806,6 +2879,11 @@ function cacheSentence(cache: PruneCounts["cache"]): string {
     : "The build cache could not be cleared.";
 }
 const wereText = (count: number) => (count === 1 ? "was" : "were");
+function movedSentence(moved: readonly string[]): string {
+  if (moved.length === 0) return "";
+  const names = moved.slice(0, PRUNE_REPORT.reasons).join(", ");
+  return `Left ${moved.length === 1 ? "the name" : "the names"} ${names}: now on a newer image, which stays.`;
+}
 export const PRUNE_SIZE_NOTE =
   "Sizes are what Docker lists for each image: layers shared with images still here stay on disk, so this is not the space freed.";
 export const PRUNE_OUTCOMES = {
@@ -2820,6 +2898,7 @@ export const PRUNE_OUTCOMES = {
       counts.unconfirmed > 0
         ? `${imagesText(counts.unconfirmed)} ${wereText(counts.unconfirmed)} not confirmed gone: still on the host after Docker took the request.`
         : "",
+      movedSentence(counts.moved),
       cacheSentence(counts.cache),
     ]
       .filter((sentence) => sentence !== "")
@@ -3339,6 +3418,8 @@ export const AUTOHEAL_TEXT = {
     `A newer image of ${name} came out after the yes to the one asked about, so I left it: it will be asked about in its turn.`,
   changedMeanwhile: (name: string) =>
     `${name} changed while this was being decided (its update choice, its new image, or what its host allows), so nothing was started on what was decided before.`,
+  asksFirstNow: (name: string) =>
+    `Giving this back: ${name} is set to ask before updating, and nobody has said yes to this one.`,
   assessedUpdate: (reason: string) => `Going ahead: ${reason}`,
   assessedHold: (reason: string) => `Holding this update for you: ${reason}`,
   awaitingAssessment: (reason: string) =>
@@ -3394,6 +3475,9 @@ export const NTFY_TAGS: Record<TaskPriority, string> = {
 };
 export const NTFY_TOPIC_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 // The all-clear is news, not an alarm: it goes out at the calm medium level, with a check mark.
+// A task that keeps coming back is told once in this long: the owner's choice (FIX-264). Its first opening, and a
+// return at a higher priority, are always told.
+export const REOPENED_NOTICE_SPACING_MILLISECONDS = 24 * 60 * 60 * 1000;
 export const NOTIFY_RESOLVED_PRIORITY: TaskPriority = TASK_PRIORITY.medium;
 export const NTFY_RESOLVED_TAG = "white_check_mark";
 export const NTFY_VIEW_ACTION = "view";
@@ -3402,6 +3486,8 @@ export const NOTIFY_CHANNELS = { gotify: "Gotify", ntfy: "ntfy", webhook: "Webho
 export const GOTIFY_CLICK_EXTRA = "client::notification";
 export const TASK_LINK = (publicBaseUrl: string, taskId: string) =>
   `${publicBaseUrl.replace(/\/+$/, "")}/tasks/${taskId}`;
+export const HOST_UPDATES_LINK = (publicBaseUrl: string, hostId: string) =>
+  `${publicBaseUrl.replace(/\/+$/, "")}/hosts/${hostId}#${HOST_SECTIONS.updates}`;
 export const NOTIFY_TEXT = {
   opened: (number: number, title: string) => `${TASK_NUMBER_PREFIX}${number} ${title}`,
   reopened: (number: number, title: string) => `${TASK_NUMBER_PREFIX}${number} again: ${title}`,
@@ -3410,6 +3496,27 @@ export const NOTIFY_TEXT = {
   cleared: (host: string, container: string) => `Autoheal ${host}: ${container} no longer needs you`,
   openTask: "Open task",
   openIncident: "Open incident",
+  openUpdates: "Open updates",
+  packageNotice: (host: string, count: number, security: number) =>
+    `Autoheal ${host}: ${count} new package ${count === 1 ? "update" : "updates"}` +
+    (security === 0 ? "" : `, ${security} security`),
+  packageNoticeBody: ({
+    names,
+    security,
+    installedAlone,
+    heldBack,
+  }: {
+    names: readonly string[];
+    security: number;
+    installedAlone: number;
+    heldBack: number;
+  }) => {
+    const shown = names.slice(0, PACKAGE_NOTICE_LIMITS.named).join(", ");
+    const more = names.length - PACKAGE_NOTICE_LIMITS.named;
+    const listed = more > 0 ? `${shown} and ${more} more.` : `${shown}.`;
+    if (security === 0) return listed;
+    return `${listed} Of the security fixes, ${installedAlone} install on their own and ${heldBack} are held back.`;
+  },
   failed: (channel: string, reason: string) => `${channel} notification failed: ${reason}`,
   notQueued: (reason: string) => `notification not queued: ${reason}`,
   testTitle: "Autoheal test",
@@ -3671,7 +3778,14 @@ export const HOME_ASSISTANT_LIMITS = {
 } as const;
 export const ENTITY_DOMAIN_SEPARATOR = ".";
 export const ENTITY_DOMAINS = { sensor: "sensor", binarySensor: "binary_sensor", update: "update" } as const;
-export const ENTITY_STATES = { unavailable: "unavailable", on: "on", off: "off", down: "down" } as const;
+export const ENTITY_STATES = {
+  unavailable: "unavailable",
+  // Home Assistant's own word for a state it has no reading of.
+  unknown: "unknown",
+  on: "on",
+  off: "off",
+  down: "down",
+} as const;
 export const DEVICE_CLASSES = { battery: "battery", connectivity: "connectivity", problem: "problem" } as const;
 export const ZIGBEE_INTEGRATION = "zha";
 // ZHA's link-quality sensors; the unique id survives the entity being renamed.
@@ -3963,6 +4077,8 @@ export const AUDIT_MESSAGES = {
   secretField: (key: string) => `audit details may not carry secrets (field "${key}")`,
   secretFieldsLeftOut: (action: string, keys: string) =>
     `audit event ${action} was recorded without fields named like secrets: ${keys}`,
+  lineUnwritten: (action: string, reason: string) =>
+    `audit event ${action} was recorded, but its line could not be written to the log: ${reason}`,
 } as const;
 
 // --- accounts and passwords ----------------------------------------------------------------------
@@ -4455,6 +4571,9 @@ export const RUNNER_NAS_TEXT = {
     "This machine has no docker compose. Install or update Docker from its package manager, then paste this again.",
   noImage: (folder: string) =>
     `The image is not here yet. Copy ${RUNNER_IMAGE_FILE} into ${folder}, then paste this again.`,
+  notItsFolder: "The runner's files are not in this folder. Change to the runner's folder, then paste this again.",
+  notWritten: (folder: string) =>
+    `The runner's files could not be written in ${folder}. Nothing there was changed, and nothing was started.`,
 } as const;
 export const HEREDOC_END = "EOF";
 export const DOCKER_GID_SETTING = "DOCKER_GID";
@@ -4757,6 +4876,9 @@ export const DOCKER_RUN_FLAGS = [
 ] as const;
 export const INSTALL_TEXT = {
   nothingAsked: "Say which image or app to install.",
+  // Where an answer holds more than a preview may: which part, and the limit it went past, as the check words it.
+  tooMuch: (where: string, limit: string) =>
+    `This is more than a preview can hold (${where}: ${limit}). Nothing was drafted or checked, and nothing was changed on the host: make it smaller, or split it, and ask again.`,
   unknownSite:
     "Autoheal can read GitHub, GitLab and Codeberg projects and image pages so far. Paste the image name from that page.",
   severalImages: (images: string) =>
@@ -4783,6 +4905,8 @@ export const INSTALL_TEXT = {
     lowDisk: "Less than 1 GB is free on that disk.",
     mounts: "Folders can be mounted",
     deniedMount: (source: string) => `${source} is the host's own: it cannot be mounted into a container from here.`,
+    sharedWithDatabase: (source: string) =>
+      `${source} is the folder its database keeps its data in: give the app's folder another name.`,
   },
 } as const;
 // A runner asks again for what it needs to install: a control plane restarting takes about this long to answer.
@@ -5008,6 +5132,8 @@ export const HOST_PACKAGE_VERB = {
   autoremove: "autoremove",
   reboot: "reboot",
   shutdown: "shutdown",
+  // A check of the lists the host already has, as another updater left them: no refresh of its own.
+  rescan: "rescan",
 } as const;
 export type HostPackageVerb = (typeof HOST_PACKAGE_VERB)[keyof typeof HOST_PACKAGE_VERB];
 export const HOST_PACKAGE_VERBS = Object.values(HOST_PACKAGE_VERB);
@@ -5104,6 +5230,7 @@ export const MICROSECONDS_PER_MILLISECOND = 1000n;
 const MICROSECONDS_PER_MINUTE = 60n * 1000n * 1000n;
 export const HOST_PACKAGE_TIMEOUT_MICROSECONDS = {
   check: 30n * MICROSECONDS_PER_MINUTE,
+  rescan: 30n * MICROSECONDS_PER_MINUTE,
   upgrade: 120n * MICROSECONDS_PER_MINUTE,
   repair: 60n * MICROSECONDS_PER_MINUTE,
   autoremove: 60n * MICROSECONDS_PER_MINUTE,
@@ -5183,25 +5310,130 @@ export const HOST_PACKAGE_CHECK_SECTION = {
   unneeded: "unneeded",
   reboot: "reboot",
   summaries: "summaries",
+  // apt's own list of what has a newer version, whatever either simulation would do with it.
+  candidates: "candidates",
+  holds: "holds",
+  // When the package database and the lists last changed, read after the refresh and again at the end: a change in
+  // between means the simulations may not have read the same state.
+  generationBefore: "generation-before",
+  generationAfter: "generation-after",
 } as const;
+// A check of the lists the host already has: marked so its answer is never taken for a refresh of them.
+export const HOST_PACKAGE_RESCAN_SECTION = "rescan";
+// How often each online host's package lists are refreshed besides its night: never (the night alone, as before), or
+// every half hour, hour or three hours, each host a little apart from the next.
+export const PACKAGE_CHECK_EVERY = { nightly: "nightly", halfHour: "30m", hour: "1h", threeHours: "3h" } as const;
+export type PackageCheckEvery = (typeof PACKAGE_CHECK_EVERY)[keyof typeof PACKAGE_CHECK_EVERY];
+// Why Autoheal asked a host's package check, kept on the job, so an old or missing result can be explained: its first,
+// its package database changed, a package job ended, its lists changed, its interval came, its night. A person's has
+// none: who asked says why.
+export const PACKAGE_CHECK_CAUSE = {
+  first: "first",
+  afterChange: "after_change",
+  afterJob: "after_job",
+  listsChanged: "lists_changed",
+  routine: "routine",
+  nightly: "nightly",
+} as const;
+export type PackageCheckCause = (typeof PACKAGE_CHECK_CAUSE)[keyof typeof PACKAGE_CHECK_CAUSE];
+
+// What a person is told of new package updates: by the tasks alone, as before; of each new batch with security fixes;
+// or of every new batch.
+export const PACKAGE_NOTICES = { tasks: "tasks", security: "security", all: "all" } as const;
+export type PackageNoticeMode = (typeof PACKAGE_NOTICES)[keyof typeof PACKAGE_NOTICES];
+export const PACKAGE_NOTICE_OPTIONS = Object.values(PACKAGE_NOTICES) as [PackageNoticeMode, ...PackageNoticeMode[]];
+// The most packages a host's comparison keeps, and names one notice lists before saying how many more.
+export const PACKAGE_NOTICE_LIMITS = { kept: 2000, named: 8 } as const;
+export const PACKAGE_CHECK_EVERY_OPTIONS = Object.values(PACKAGE_CHECK_EVERY) as [
+  PackageCheckEvery,
+  ...PackageCheckEvery[],
+];
+export const PACKAGE_CHECK_INTERVAL_MILLISECONDS: Record<PackageCheckEvery, number | null> = {
+  nightly: null,
+  "30m": 30 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "3h": 3 * 60 * 60 * 1000,
+};
+export const PACKAGE_CHECK_SCHEDULE = {
+  // After checks that brought no complete answer, one after another: the waits before the next, then the last for
+  // every one after, never longer than the interval itself.
+  retryMinutes: [5, 15, 30, 60],
+  // At most this many routine checks under way at once across all hosts; a person's and a change's are never held.
+  routineAtOnce: 2,
+  // Each host's checks fall at its own point within this share of the interval, the same every time.
+  staggerShare: 0.1,
+} as const;
+// Which parts of a check could not be read, so what it lists is known to be partial.
+export const PACKAGE_CHECK_GAP = {
+  distUpgrade: "dist-upgrade",
+  candidates: "candidates",
+  security: "security",
+  changedDuringCheck: "changed-during-check",
+  truncated: "truncated",
+} as const;
+export const PACKAGE_CHECK_GAPS = Object.values(PACKAGE_CHECK_GAP) as [PackageCheckGap, ...PackageCheckGap[]];
+export type PackageCheckGap = (typeof PACKAGE_CHECK_GAP)[keyof typeof PACKAGE_CHECK_GAP];
+// What package lists a check could not see, named only by apt's own listing: never more than this many kept.
+export const LISTED_ONLY_LIMIT = 200;
+export const PACKAGE_ARCHITECTURE_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+// Where the package database and the downloaded lists live: their times tell one state from the next.
+const APT_GENERATION = "stat -c '%Y' /var/lib/dpkg/status /var/lib/apt/lists";
 const checkSection = (name: string, command: string) =>
   `echo "${HOST_PACKAGE_SECTION_MARK}${name}"; ${command}; echo "${HOST_PACKAGE_EXIT_MARK}$?"`;
+// Keep retries inside one host unit. Only the metadata refresh may be repeated.
+// Preserve stdout on fd 3 so only diagnostics are captured for lock detection.
+export const APT_REFRESH = [
+  "(",
+  "exec 3>&1",
+  // Any list that failed to download fails the refresh, where this apt knows how to say so (2.1.16 on).
+  "strict=--error-on=any",
+  "apt-get -s -o Debug::NoLocking=1 $strict check >/dev/null 2>&1 || strict=",
+  "for delay in 0 2 5 10; do",
+  '  if [ "$delay" != 0 ]; then sleep "$delay" || exit 1; fi',
+  `  diagnostic=$(apt-get -q ${APT_LOCK_WAIT.join(" ")} $strict update 2>&1 >&3)`,
+  "  status=$?",
+  '  echo "$diagnostic"',
+  '  [ "$status" -eq 0 ] && exit 0',
+  '  case "$diagnostic" in',
+  '    *"Could not get lock /var/lib/apt/lists/lock"*|*"Unable to lock directory /var/lib/apt/lists/"*) ;;',
+  '    *) exit "$status" ;;',
+  "  esac",
+  "done",
+  'exit "$status"',
+  ")",
+].join("\n");
 const sections = HOST_PACKAGE_CHECK_SECTION;
+// What an APT check reads once the lists are as they will be: the same for a check that refreshed them and one of the
+// lists the host already had.
+const APT_READ_STEPS = [
+  checkSection(sections.generationBefore, APT_GENERATION),
+  checkSection(sections.upgrade, "apt-get -s -o Debug::NoLocking=1 upgrade"),
+  checkSection(sections.distUpgrade, "apt-get -s -o Debug::NoLocking=1 dist-upgrade"),
+  checkSection(sections.autoremove, "apt-get -s -o Debug::NoLocking=1 autoremove"),
+  // Its own exit status, never piped: a listing that failed is no empty one.
+  checkSection(sections.candidates, "apt list --upgradable"),
+  checkSection(sections.holds, "apt-mark showhold"),
+  // What each package to upgrade is, in a line: the installed one's own summary, "name summary". systemd
+  // fills in ${…} in a unit's command line before the shell sees it, so dpkg-query's fields are written
+  // '$''{…}', which the shell joins back.
+  checkSection(
+    sections.summaries,
+    "apt-get -s -o Debug::NoLocking=1 dist-upgrade | awk '/^Inst / && $3 ~ /^\\[/{print $2}' | " +
+      "xargs -r dpkg-query -W -f='$''{Package} $''{binary:Summary}\\n'",
+  ),
+  checkSection(sections.generationAfter, APT_GENERATION),
+];
 export const HOST_PACKAGE_CHECK_SCRIPTS = {
   apt: [
     checkSection(sections.audit, "dpkg --audit"),
-    checkSection(sections.refresh, `apt-get -q ${APT_LOCK_WAIT.join(" ")} update`),
-    checkSection(sections.upgrade, "apt-get -s -o Debug::NoLocking=1 upgrade"),
-    checkSection(sections.distUpgrade, "apt-get -s -o Debug::NoLocking=1 dist-upgrade"),
-    checkSection(sections.autoremove, "apt-get -s -o Debug::NoLocking=1 autoremove"),
-    // What each package to upgrade is, in a line: the installed one's own summary, "name summary". systemd
-    // fills in ${…} in a unit's command line before the shell sees it, so dpkg-query's fields are written
-    // '$''{…}', which the shell joins back.
-    checkSection(
-      sections.summaries,
-      "apt-get -s -o Debug::NoLocking=1 dist-upgrade | awk '/^Inst /{print $2}' | " +
-        "xargs -r dpkg-query -W -f='$''{Package} $''{binary:Summary}\\n'",
-    ),
+    checkSection(sections.refresh, APT_REFRESH),
+    ...APT_READ_STEPS,
+  ].join("\n"),
+  // The lists as another updater left them: no refresh, and marked so its answer never stands for one.
+  aptRescan: [
+    checkSection(sections.audit, "dpkg --audit"),
+    checkSection(HOST_PACKAGE_RESCAN_SECTION, "true"),
+    ...APT_READ_STEPS,
   ].join("\n"),
   // The same commands answer on dnf4 (RHEL 9 and the like) and dnf5 (Fedora 41 on).
   dnf: [
@@ -5240,14 +5472,42 @@ export const HOST_PACKAGE_SHUTDOWN_SCRIPT = HOST_PACKAGE_POWER_SCRIPT("shutting 
 // Package names as Debian and RPM allow them (NetworkManager, python3-pip), with the architecture apt adds
 // to foreign ones (libc6:i386). Never a leading dash, so a name can't be read as an option.
 export const PACKAGE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9+._-]*(?::[a-z0-9-]+)?$/;
+// The one argument a reboot's unit may take: a person was told the host's packages are half-installed and asked for it
+// again, so the host checks only that dpkg is not busy. No package is named so: it is no package's name.
+export const REBOOT_DESPITE_HALF_INSTALLED = "--despite-half-installed";
 // What apt-get -s prints for each package it would install: "Inst name [installed] (candidate origins [arch])",
 // the origins as "Label:version/suite", comma separated. A package new to the host has no [installed].
-export const APT_SIMULATED_INSTALL = /^Inst (\S+) \[([^\]]+)\] \((\S+) (.+) \[[^\]]+\]\)$/;
+// APT may append an empty or space-separated bracketed list of temporarily broken packages.
+export const APT_SIMULATED_INSTALL =
+  /^Inst (\S+) \[([^\]]+)\] \((\S+) ([^\[\]]+) \[([a-z0-9-]+)\]\)(?: \[(?:[a-z0-9][a-z0-9+.:_-]*(?: [a-z0-9][a-z0-9+.:_-]*)* ?)?\])?$/;
 // And for each it would remove: "Remv name [installed]".
 export const APT_SIMULATED_REMOVE = /^Remv (\S+) \[([^\]]+)\]/;
 export const APT_ORIGIN_SEPARATOR = ", ";
+// apt list's "name/suite,suite version architecture [upgradable from: installed]".
+export const APT_LISTED_CANDIDATE = /^([^\s/]+)\/(\S+) (\S+) ([a-z0-9-]+) \[upgradable from: ([^\]]+)\]$/;
+export const APT_LISTED_SUITE_SEPARATOR = ",";
+// What apt update prints for a list it could not download, though it may still exit 0.
+export const APT_PARTIAL_REFRESH = /^(W|E): (Failed to fetch|Some index files failed to download)/;
 // How apt and dnf start the lines that say what went wrong.
+// Whether the package lists a check kept are complete: refreshed and read whole, or not.
+export const PACKAGE_COVERAGE = { complete: "complete", partial: "partial" } as const;
+export const PACKAGE_COVERAGES = Object.values(PACKAGE_COVERAGE) as [PackageCoverage, ...PackageCoverage[]];
+export type PackageCoverage = (typeof PACKAGE_COVERAGE)[keyof typeof PACKAGE_COVERAGE];
 export const PACKAGE_ERROR_PREFIXES = ["E: ", "Error: "] as const;
+// Lines that name why a package job failed, before the package manager's closing summary of it ("Errors were
+// encountered", "Sub-process returned an error code"): what was missing, what could not be opened or locked, what a
+// package depends on, and which package dpkg stopped at.
+export const PACKAGE_CAUSE_PATTERNS = [
+  /no such file or directory/i,
+  /: not found$/i,
+  /cannot (open|access|find|stat)/i,
+  /could not get lock|unable to (lock|acquire)/i,
+  /unmet dependencies|dependency problems|depends on .* however/i,
+  /^dpkg: error processing/i,
+] as const;
+// Files only a kernel's headers package holds: a module built against a kernel without them fails to configure.
+export const KERNEL_BUILD_FILES_PATTERN = /cannot open .*module\.lds|module\.lds.*no such file|objtool: not found/i;
+export const KERNEL_HEADERS_RELEASE_PATTERN = /linux-headers-([\w.+-]+)\//;
 export const PACKAGE_ORIGIN_CHARACTERS = 128;
 export const PACKAGE_SUMMARY_CHARACTERS = 256;
 // apt names a foreign architecture's package "libc6:i386"; its summary is the package's.
@@ -5470,8 +5730,21 @@ export const HOST_RUN_FOLLOW_WINDOW_MILLISECONDS =
 export const CONTAINER_RETURN_GRACE_MILLISECONDS = 30 * 1000;
 // What a host package job did, in words for the task and the person who asked.
 const listed = (names: readonly string[]) => names.join(", ");
+// As many names as a result has room for, with how many there are in all once some are left out: the count is
+// what must not be lost, as the rest can be read on the host.
+const NAMES_SAID = 12;
+const listedInBrief = (names: readonly string[]) =>
+  names.length <= NAMES_SAID
+    ? listed(names)
+    : `${listed(names.slice(0, NAMES_SAID))} and ${names.length - NAMES_SAID} more (${names.length} in all)`;
 const MINUTES_PER_MILLISECOND = 1 / (60 * 1000);
 export const HOST_PACKAGE_OUTCOMES = {
+  packagesUnsafe: "Check and repair host packages before continuing.",
+  checkOvertaken: (jobId: string) =>
+    `Package check ${jobId} answered after a newer one: its result stays with its job, the newer evidence stands.`,
+  // A module built for a kernel whose headers are not installed: Repair cannot fetch them, a terminal can.
+  missingKernelFiles: (release: string | null, cause: string) =>
+    `Missing kernel build files${release === null ? "" : ` for ${release}`}: install ${release === null ? "the kernel's matching linux-headers package" : `linux-headers-${release}`} from a terminal on the host, then check again; Repair only configures what is installed. ${cause}`,
   notAllowed: (setting: HostPackagesSetting) =>
     `Refused: this host's HOST_PACKAGES is ${setting}. Only its own .env can allow this, with HOST_PACKAGES=check or apply.`,
   checkNotAllowed: "Refused: this host's HOST_PACKAGES is off. Its own .env allows checks with HOST_PACKAGES=check.",
@@ -5509,7 +5782,7 @@ export const HOST_PACKAGE_OUTCOMES = {
   },
   notRefreshed: (problem: string) =>
     ` The package lists could not be refreshed (${problem}), so this is from the old ones.`,
-  needsRepair: " dpkg was left half-done: nothing installs until it is repaired.",
+  needsRepair: " dpkg needs repair. Some changes may already have taken effect.",
   upgraded: (packages: readonly string[]) => `Upgraded ${listed(packages)}.`,
   upgradeFinished: "The upgrade finished.",
   repaired: "Finished what dpkg had left half-done.",
@@ -5520,8 +5793,21 @@ export const HOST_PACKAGE_OUTCOMES = {
   failed: (problem: string) => `It failed: ${problem}`,
   noResult: (waitedMilliseconds: number) =>
     `No result after ${Math.round(waitedMilliseconds * MINUTES_PER_MILLISECOND)} minutes; see /var/log/autoheal on the host.`,
-  notBack: (names: readonly string[]) => ` Not running again yet: ${listed(names)}.`,
-  startedAgain: (names: readonly string[]) => ` Started again: ${listed(names)}.`,
+  tooManyRunning: (running: number, limit: number) =>
+    `Refused: ${running} container names are running on this host, more than the ${limit} that can be written down before the run. Nothing was started, as a restart midway could not bring them all back.`,
+  // A reboot a reminder asked for, as its host comes to collect it: only the need it was asked about takes it down.
+  windowClosed:
+    "Not started: the host's update window closed before this could start there. It is looked at again in the next window.",
+  rebootedSince: "Not rebooted: the host has started again since this reboot was asked for.",
+  rebootNoLongerNeeded: "Not rebooted: the host no longer says it needs a reboot.",
+  rebootNeedUnknown:
+    "Not rebooted: whether the host still needs a reboot could not be told when it came for this one. Ask again once it reports.",
+  notBack: (names: readonly string[]) => ` Not running again yet: ${listedInBrief(names)}.`,
+  startedAgain: (names: readonly string[]) => ` Started again: ${listedInBrief(names)}.`,
+  // A result that would not fit in what the control plane takes, whatever was left out of it: said as that, never
+  // sent cut short as if it were whole.
+  tooLargeToReport:
+    "The job ended, but its result was too large to report in full. Run the check again; if it stays too large, look at the host's own package list.",
   resumed: " The runner restarted while it ran.",
 } as const;
 export const HOST_HELPER_OUTCOMES = Object.values(HOST_HELPER_OUTCOME);
@@ -5633,7 +5919,15 @@ export const AUTOMATIC_UPDATE_MINIMUM_FREE_BYTES = { root: 1024 * 1024 * 1024, b
 export const BOOT_FILESYSTEM = "/boot";
 export const ROOT_FILESYSTEM = "/";
 // Each host's nightly window, in its own time zone: a check, then the security fixes it may take.
-export const HOST_UPDATE_DEFAULTS = { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" } as const;
+export const HOST_UPDATE_DEFAULTS = {
+  securityInWindow: true,
+  windowStart: "03:00",
+  windowEnd: "05:00",
+  // The night alone, as before, until a person chooses more often: hourly checks come with their pilot.
+  checkEvery: "nightly",
+  // The tasks alone, as before: notices of new updates are a person's choice.
+  notices: "tasks",
+} as const;
 // A window that ends the minute it starts holds no minute at all.
 export const HOST_UPDATE_WINDOW_SAME_TIMES =
   "A window that ends when it starts never opens: choose two different times.";
@@ -5693,6 +5987,25 @@ export const HOST_PACKAGE_FIRST_CHECK_RETRY_MILLISECONDS = 60 * MILLISECONDS_PER
 export const HOST_PACKAGE_QUIET_MILLISECONDS = MILLISECONDS_PER_MINUTE;
 // Asked about at most this many package names at a time.
 export const PACKAGE_KINDS_BATCH = 100;
+// Half-installed packages, as a task and a refused reboot say them: which, those of the kernel a reboot starts, and that
+// Repair only finishes configuring what is installed, so anything missing needs the host's terminal.
+export const HALF_INSTALLED_TEXT = {
+  task: (affected: readonly string[], ofBootKernel: readonly string[], bootKernel: string | null) =>
+    [
+      "Repair dpkg before rebooting.",
+      affected.length > 0 ? `Half-installed: ${affected.join(", ")}.` : "",
+      ofBootKernel.length > 0 && bootKernel !== null
+        ? `${ofBootKernel.join(", ")} ${ofBootKernel.length === 1 ? "belongs" : "belong"} to kernel ${bootKernel}, which the next boot starts: rebooting now starts it without ${ofBootKernel.length === 1 ? "it" : "them"}, a driver among them perhaps.`
+        : "",
+      HALF_INSTALLED_TERMINAL,
+    ]
+      .filter((sentence) => sentence !== "")
+      .join(" "),
+  unverified: "dpkg's state is not verified since the last change: check the host's packages before rebooting.",
+} as const;
+export const HALF_INSTALLED_TERMINAL =
+  "Repair only finishes configuring what is installed and installs nothing missing: if it fails again, install what the error names from a terminal on the host (sudo apt-get install …), then check again.";
+
 export const HOST_PACKAGE_TASK_TEXT = {
   nightly: (outcome: string) => `Tonight's security fixes, in the host's window: ${outcome}`,
 } as const;
@@ -5764,6 +6077,12 @@ export const COMMAND_MESSAGES = {
     `${kind} that nothing handled; shutting down, for what restarts the container to start it clean: ${trace}`,
   recovered: (incidents: number, replays: number) =>
     `after a restart: ${incidents} incident(s) left mid-decision were cancelled, ${replays} replay(s) closed`,
+  dispatchHeld: (reason: string) =>
+    `nothing is handed to any host: the record of Autoheal's last update cannot be read (${reason}), and it may say the database went back with work the hosts already did. Look at it, then start Autoheal again.`,
+  dispatchReleased:
+    "the record of Autoheal's last update reads again and leaves nothing to settle: work is handed out again",
+  dispatchHeldForRestart:
+    "the record of Autoheal's last update reads again and says the database went back: start Autoheal again so that what it holds is settled before any of it is handed out",
   selfUpdateRollbackSettled: (incidents: number) =>
     `an update of Autoheal went back and its database with it: every action still waiting or out with a host was closed, and ${incidents} incident(s) cancelled. The hosts may have carried some of them out; nothing is asked again by itself.`,
 } as const;
@@ -5955,6 +6274,8 @@ export const LIVE_EVENT = {
   progress: "progress",
   board: "board",
   metrics: "metrics",
+  // A host's package evidence changed, once kept: its revision, so a dashboard holding it already reads nothing.
+  packages: "packages",
   alive: "alive",
 } as const;
 export const LIVE_ALIVE_MESSAGE = `event: ${LIVE_EVENT.alive}\ndata: {}\n\n`;
@@ -5973,6 +6294,9 @@ export const SSE_BUFFER_LIMIT_BYTES = 256 * 1024;
 
 // Operators must allow more than this window before the service manager sends SIGKILL.
 export const SHUTDOWN_DEADLINE_MILLISECONDS = 30 * 1000;
+// How long a listener being stopped lets a reply already on its way finish: well inside the deadline, as the work that
+// stops before it and the database closed after it share that time.
+export const LISTENER_CLOSE_GRACE_MILLISECONDS = 10 * 1000;
 // What Docker is told to allow: that window, and a margin to report it did not make it and close the database.
 export const SHUTDOWN_STOP_GRACE_SECONDS = 40;
 
@@ -6013,7 +6337,8 @@ export const RETENTION_MILLISECONDS = {
 export const RETENTION_SWEEP_INTERVAL_MILLISECONDS = MILLISECONDS_PER_DAY;
 // Rows removed per transaction, so a first sweep of an old database never builds one huge write.
 export const RETENTION_TEXT = {
-  kindFailed: (kind: string, error: string) => `Cleaning up ${kind} failed, so they were left as they are: ${error}`,
+  kindFailed: (kind: string, removed: number, error: string) =>
+    `Cleaning up ${kind} stopped after ${removed} removed, and the rest were left as they are: ${error}`,
 } as const;
 export const RETENTION_SWEEP_BATCH_ROWS = 500;
 // A recurring case worth a runbook: the same container escalated this often within the window, each time settled by
@@ -6209,6 +6534,9 @@ export const SSH_PACKAGE_RUNS = {
 } as const;
 // An Autoheal runner container, as Docker lists its command: the image's entrypoint running "runner".
 export const AUTOHEAL_RUNNER_COMMAND = /\/dist\/server\/main\.js runner$/;
+// What may write a runner's result journal on its engine: the runner, or the dashboard running this machine's runner in
+// place.
+export const AUTOHEAL_JOURNAL_WRITER_COMMAND = /\/dist\/server\/main\.js (runner|control-plane)$/;
 // A host is reached by its own runner, by the control plane over SSH, or, the control plane's own machine, in place:
 // through the Docker socket and the host's files mounted into the control plane's container.
 export const HOST_KIND = { runner: "runner", ssh: "ssh", local: "local" } as const;
@@ -6244,6 +6572,14 @@ export const SELF_UPDATE = {
   referenceLabel: "autoheal.self-update.reference",
   // In the data volume, which the helper mounts too: the new control plane reads how it went.
   outcomeFile: "self-update.json",
+  // An update's attempt id: a UUID, with room to spare.
+  attemptCharacters: 64,
+  // A record that cannot be read when the control plane starts is read again this often, this far apart, before
+  // nothing is handed to any host: a moment's read error must not decide anything either way.
+  settlementReads: 5,
+  settlementReadPauseMilliseconds: 1_000,
+  // While nothing is handed out for want of a readable record, it is looked at again this often.
+  dispatchHoldCheckMilliseconds: 30_000,
   // The database as it was before the new version could touch it, kept until the new one has held.
   snapshotFile: "self-update-snapshot.sqlite",
   recoveryVersion: 1,
@@ -6328,6 +6664,9 @@ export const SELF_UPDATE_TEXT = {
     "Its database went back to how it was before the update, as the old version could not use it: changes since then are gone.",
   interrupted: "The update stopped partway, and nothing is watching it. Update Autoheal again to finish it or go back.",
   // The old container went while the update watched the new one, as a docker compose up removes it: going back needs it.
+  progressNotSaved: (reason: string) => `Its progress could not be written down (${reason}).`,
+  mayHaveWritten:
+    "What replaced it may have written to the database, and putting the database back needs that record: everything is left as it is, to be taken up again once the record can be written.",
   nothingToGoBackTo:
     "The update did not hold, and its old container was gone, so there was nothing to go back to. Autoheal was left as it is, with its database; the copy from before the update is kept in its data volume.",
   startedOutside:
@@ -6335,6 +6674,11 @@ export const SELF_UPDATE_TEXT = {
   // What runs under its name is on another image than the update asked for: nobody's update but a person's own.
   replacedOutside:
     "The update stopped partway, and Autoheal now runs a container on another image than the one this update asked for, started outside it. It is left as it is and not taken as this update's result; the database copy from before the update is kept in its data volume.",
+  // What holds a name is told from this update's own containers by identity, not by the name alone.
+  notThisUpdates: (name: string) =>
+    `what runs as ${name} is not the container this update made, so it was left as it is`,
+  notTheOriginal: (name: string) =>
+    `what is kept as ${name} is not the container this update set aside, so it was left as it is`,
   blocked: (problem: string) =>
     `The update stopped where nothing can safely start: ${problem}. The old container and its database copy are kept. Update Autoheal again to go on.`,
   earlierUnfinished: (image: string) =>
@@ -6342,6 +6686,8 @@ export const SELF_UPDATE_TEXT = {
   noSocket:
     "Autoheal's container has no Docker socket, so it cannot update itself: on the main host, docker compose pull && docker compose up -d.",
   noOwnContainer: "Autoheal cannot find its own container in Docker, so it cannot update itself.",
+  dataNotShareable:
+    "Autoheal's data cannot be given to its update helper as this container has it: its database, or a file an update writes beside it, is mounted as a single file, or its data folder is kept in memory. Mount the data folder itself, as a volume or a host folder, and it can update itself.",
   recoveryBlocked: (reason: string) =>
     `Autoheal cannot tell how its last update went: ${reason}. An update may be unfinished, so no new one starts until someone looks. The record is ${SELF_UPDATE.outcomeFile} in Autoheal's data volume; read it, finish or undo what it describes, then move it away.`,
 } as const;

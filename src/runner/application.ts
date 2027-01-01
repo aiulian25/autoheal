@@ -55,6 +55,7 @@ import {
   RUNNER_CAPABILITY,
   type ReportScope,
   type RunnerCapability,
+  RECOVERY_HOLD,
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 import { postToGotify } from "../shared/gotify.js";
@@ -65,6 +66,7 @@ import {
   TRIMMABLE_HEARTBEAT_PARTS,
   type ContainerSnapshot,
   type Heartbeat,
+  type RecoveryHold,
   type HeartbeatResponse,
   type HostHealth,
   type IncidentNotice,
@@ -261,6 +263,10 @@ function localModelOf(runtime: RunnerRuntime): LocalModel {
  * Tells people about a handled incident through the control plane, which knows their channels.
  * While it is away, this runner's own Gotify gets it instead, when it has one; the log always does.
  */
+// A full result journal holds every action, as the guard's own holds do: reported beside them, until room is made.
+export const resultsHold = (results: ResultJournal): RecoveryHold | null =>
+  results.placesLeft() === 0 ? { reason: RECOVERY_HOLD.resultsFull, until: null } : null;
+
 async function tellPeople(runtime: RunnerRuntime, notice: IncidentNotice) {
   const { config, controlPlane } = runtime;
   const publicBaseUrl = config.publicBaseUrl ?? runtime.fromControlPlane?.publicBaseUrl ?? null;
@@ -637,7 +643,8 @@ async function catchUp(runtime: RunnerRuntime, streamLostAt: number | null, asOf
   try {
     // The events that would have told the inventory what changed were missed too.
     runtime.inventory.invalidateAll();
-    const count = runtime.watcher.catchUp(await runtime.inventory.snapshot(), asOf, streamLostAt);
+    // All of them, however many: this look is for healing here, which no report's size limits.
+    const count = runtime.watcher.catchUp(await runtime.inventory.snapshot(true), asOf, streamLostAt);
     if (count > 0) {
       log(RUNNER_MESSAGES.catchingUp(count));
     }
@@ -653,7 +660,8 @@ async function catchUp(runtime: RunnerRuntime, streamLostAt: number | null, asOf
  * the stream connects again meanwhile, and made by the report that brings the policy.
  */
 function catchUpOnceAllowed(runtime: RunnerRuntime, streamLostAt: number | null) {
-  if (runtime.maintenance !== null && !runtime.maintenance.ready) {
+  // A policy past its time refuses every container as none at all does: the look is owed until one can be acted on.
+  if (runtime.maintenance !== null && !runtime.maintenance.fresh) {
     runtime.catchUpOwed ??= { streamLostAt, since: Date.now() };
     return;
   }
@@ -662,7 +670,7 @@ function catchUpOnceAllowed(runtime: RunnerRuntime, streamLostAt: number | null)
 
 function catchUpIfOwed(runtime: RunnerRuntime) {
   const owed = runtime.catchUpOwed;
-  if (owed === null || runtime.maintenance?.ready !== true) return;
+  if (owed === null || runtime.maintenance?.fresh !== true) return;
   runtime.catchUpOwed = null;
   void runtime.lifecycle.run(() => catchUp(runtime, owed.streamLostAt, owed.since));
 }
@@ -855,10 +863,13 @@ export function runnerCapabilities(config: RunnerConfig): RunnerCapability[] {
 
 /**
  * The heartbeat as it fits the runner API: what it can do without left out, least needed first, until it fits, and
- * named in it. A host with more than fits otherwise stays on the dashboard, its containers always reported.
+ * named in it. Its containers go last, and never in part: where they alone are too much, none are sent and the report
+ * says the list is not current, so the dashboard keeps the last one it had and takes nothing for removed. What still
+ * does not fit is not sent at all: the control plane would refuse it unread.
  */
 export function fitted(payload: Heartbeat, limit: number = RUNNER_BODY_LIMIT_BYTES): Heartbeat {
-  const fits = (report: Heartbeat) => Buffer.byteLength(JSON.stringify(report)) <= limit;
+  const weighs = (report: Heartbeat) => Buffer.byteLength(JSON.stringify(report));
+  const fits = (report: Heartbeat) => weighs(report) <= limit;
   if (fits(payload)) return payload;
   let report: Heartbeat = { ...payload, trimmed: [] };
   for (const part of TRIMMABLE_HEARTBEAT_PARTS) {
@@ -868,7 +879,11 @@ export function fitted(payload: Heartbeat, limit: number = RUNNER_BODY_LIMIT_BYT
     report = { ...report, [part]: part === "host" ? null : undefined, trimmed: [...report.trimmed!, part] };
     if (fits(report)) break;
   }
-  return report;
+  if (fits(report)) return report;
+  log(RUNNER_MESSAGES.containersTooLarge(weighs(report), limit));
+  const withoutContainers: Heartbeat = { ...report, containers: [], containersStale: true };
+  if (fits(withoutContainers)) return withoutContainers;
+  throw new Error(RUNNER_MESSAGES.reportTooLarge(weighs(withoutContainers), limit));
 }
 
 /**
@@ -936,7 +951,7 @@ async function heartbeat(runtime: RunnerRuntime, { containersOnly = false }: { c
       eventStreamConnected: runtime.eventStreamConnected,
       protectedContainers: [...runtime.config.protectedContainers].sort(),
       restartBudget: runtime.guard.restartsUsed(),
-      recoveryHold: runtime.guard.recoveryHold(),
+      recoveryHold: runtime.guard.recoveryHold() ?? resultsHold(runtime.results),
       restartWait: runtime.guard.restartWait(Date.now()),
       host,
       containers,

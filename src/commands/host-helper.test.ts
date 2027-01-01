@@ -1,3 +1,4 @@
+import { APT_LOCK_PREFLIGHT } from "../host-helper/package-units.js";
 import { describe, expect, it, vi } from "vitest";
 import { DbusError, type DbusValue, type MethodCall } from "../host-helper/dbus-connection.js";
 import { EXIT_FAILURE, EXIT_SUCCESS, EXIT_USAGE, HOST_PACKAGE_LIMIT, SYSTEMD } from "../shared/constants.js";
@@ -51,6 +52,14 @@ describe("the host helper", () => {
     ["a name that is an apt option", ["apt", "upgrade", JOB, "-oAPT::Get::AllowUnauthenticated=1"]],
     ["a name that is a dnf option", ["dnf", "upgrade", JOB, "--nogpgcheck"]],
     ["too many names", ["apt", "upgrade", JOB, ...Array.from({ length: HOST_PACKAGE_LIMIT + 1 }, (_, i) => `pkg${i}`)]],
+    // FIX-258: the word that lets a person's reboot past half-installed packages is a reboot's alone, and alone.
+    ["an upgrade given the reboot's word", ["apt", "upgrade", JOB, "--despite-half-installed"]],
+    ["a check given the reboot's word", ["apt", "check", JOB, "--despite-half-installed"]],
+    ["a reboot naming a package", ["apt", "reboot", JOB, "openssl"]],
+    ["a reboot given its word twice", ["apt", "reboot", JOB, "--despite-half-installed", "--despite-half-installed"]],
+    // HPU-004: dnf has no check of the lists as they are.
+    ["a rescan on dnf", ["dnf", "rescan", JOB]],
+    ["a rescan naming packages", ["apt", "rescan", JOB, "openssl"]],
   ])("refuses %s without touching the bus", async (_case, commandArguments) => {
     const { bus } = fakeBus({});
     const { exitCode, opened, output } = await helper(commandArguments, bus);
@@ -74,6 +83,20 @@ describe("the host helper", () => {
       body: ["autoheal-packages.service", "fail", expect.any(Array), []],
     });
     expect(bus.closed).toBe(true);
+  });
+
+  it("reboots, as a person asked again despite half-installed packages, through the lock-only check", async () => {
+    const { bus, calls } = fakeBus({ [SYSTEMD.startTransientUnit]: () => ["/org/freedesktop/systemd1/job/2"] });
+    const { exitCode, printed } = await helper(["apt", "reboot", JOB, "--despite-half-installed"], bus);
+
+    expect(exitCode).toBe(EXIT_SUCCESS);
+    expect(printed).toEqual([{ outcome: "started" }]);
+    // systemd's timeout is a 64-bit number: said as text here, to read the rest.
+    const unit = JSON.stringify(calls[0]?.body, (_key, value: unknown) =>
+      typeof value === "bigint" ? String(value) : value,
+    );
+    expect(unit).toContain(JSON.stringify(APT_LOCK_PREFLIGHT).slice(1, -1));
+    expect(unit).not.toContain("dpkg --audit");
   });
 
   it("says busy when a package run is already going on", async () => {

@@ -983,6 +983,39 @@ describe("Jarvis", () => {
           expect(kept()).not.toContain(question.id);
         });
 
+        // FIX-130: an image not known just now has not changed.
+        it("keeps a no through a report that does not say what image waits, and does not ask again when the same one is read once more", async () => {
+          const { whoami, question, code } = await askedAbout("Hazel");
+          read(`autoheal no ${code} ${seconds()} phone`);
+          await vi.waitFor(() => expect(replies()).toHaveLength(1));
+          const asked = () => told().filter(({ tier }) => tier === "ask");
+          const kept = () =>
+            controlPlane.services.databaseHandle.database
+              .select({ id: jarvisItems.id })
+              .from(jarvisItems)
+              .all()
+              .map(({ id }) => id);
+          // As a runner reports in its first minutes: its containers, and no word yet on their images.
+          const unchecked = [containerSnapshot({ name: "whoami", image: "example/whoami:1" })];
+
+          // Past the time messages are kept, its runner restarts and has not checked yet.
+          await later(whoami, JARVIS_LIMITS.retentionMilliseconds);
+          await later(unchecked, JARVIS_LIMITS.repeatMilliseconds);
+          expect(kept()).toContain(question.id);
+
+          // The same image, read again: still a no.
+          await later(whoami, JARVIS_LIMITS.settleMilliseconds);
+          await later(whoami, JARVIS_LIMITS.repeatMilliseconds);
+          expect(asked()).toHaveLength(1);
+          expect(kept()).toContain(question.id);
+
+          // Another image, read after not being known: asked about, once.
+          await later(unchecked, 1);
+          await later([updated("whoami", "b")], JARVIS_LIMITS.settleMilliseconds);
+          expect(asked()).toHaveLength(2);
+          expect(kept()).not.toContain(question.id);
+        });
+
         it("leaves a yes its host is away for, says so, and asks again with a new code once it is back", async () => {
           const { whoami, question, code } = await askedAbout("Cedar");
           controlPlane.clock.now += HOST_SILENT_AFTER_MILLISECONDS + 1;

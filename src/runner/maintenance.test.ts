@@ -16,6 +16,28 @@ describe("runner maintenance policy", () => {
     expect(gate.held("db")).toBe(true);
     expect(new MaintenanceGate().held("db")).toBe(true);
   });
+  // FIX-098: what a look at missed failures waits for is a policy it can act on, not one it once took.
+  it("is fresh from a policy taken until that policy is past its time, a window in force or not, and again once renewed", () => {
+    let elapsed = 0;
+    const gate = new MaintenanceGate(
+      () => NOW + elapsed,
+      () => elapsed,
+    );
+    expect(gate.fresh).toBe(false);
+    gate.apply({
+      generation: 1,
+      observedAt: NOW,
+      windows: [{ containerName: "db", startsAt: NOW, expiresAt: NOW + 600_000 }],
+    });
+    // A window holding a container is a policy that can be acted on: the others are not held by it.
+    expect([gate.fresh, gate.held("db"), gate.held("web")]).toEqual([true, true, false]);
+    elapsed = 120_000;
+    expect(gate.fresh).toBe(true);
+    elapsed = 120_001;
+    expect([gate.ready, gate.fresh, gate.held("web")]).toEqual([true, false, true]);
+    gate.apply({ generation: 1, observedAt: NOW + elapsed, windows: [] });
+    expect([gate.fresh, gate.held("web")]).toEqual([true, false]);
+  });
   it("suppresses only the matching scope and expires without resetting the ordinary policy", () => {
     let elapsed = 0;
     const gate = new MaintenanceGate(

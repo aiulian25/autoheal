@@ -24,10 +24,10 @@ function journalWith(blocking: ShutdownRecord[]) {
     state,
     journal: {
       blocking: async () => state.blocking,
-      clearBlocking: async () => {
+      clearBlocking: async (shown: readonly { id: string }[]) => {
         state.cleared += 1;
-        const gone = state.blocking;
-        state.blocking = [];
+        const gone = state.blocking.filter(({ id }) => shown.some((record) => record.id === id));
+        state.blocking = state.blocking.filter((record) => !gone.includes(record));
         return gone;
       },
     },
@@ -118,6 +118,41 @@ describe("the way past a runner that will not start", () => {
     expect(lines[0]).toMatch(/^host:job-4 \(step 1, 2026-11-15 08:00\)$/);
     expect(lines.at(-1)).toContain("1 unfinished operation cleared");
     expect(volumes.size).toBe(0);
+  });
+
+  // FIX-238: what it prints is what it clears, though more comes to hold the runner back in between.
+  it("clears only the operations it listed, where a hand-over passes its limit between listing and clearing", async () => {
+    const volumes = new Map<string, DockerVolume>();
+    const store = {
+      volumes: async () => [...volumes.values()],
+      createVolume: async (Name: string, Labels: Record<string, string>) => void volumes.set(Name, { Name, Labels }),
+      removeVolume: async (name: string) => void volumes.delete(name),
+    };
+    const start = Date.UTC(2026, 11, 31, 8, 0);
+    const handing = new ShutdownJournal(store, { clock: () => start });
+    let delegated!: () => void;
+    const handedOver = new Promise<void>((resolve) => (delegated = resolve));
+    void handing.run("host:job-4", "", async () => {
+      await handing.delegate("job-4");
+      delegated();
+      await new Promise(() => undefined);
+    });
+    await handedOver;
+    void handing.run("job:job-6:edit", "wiki", () => new Promise(() => undefined));
+    await new Promise((resolve) => setImmediate(resolve));
+    // The first look is a moment before the hand-over's limit; every one after, past it.
+    let looks = 0;
+    const clock = () => start + HOST_RUN_FOLLOW_WINDOW_MILLISECONDS - ((looks += 1) === 1 ? 1 : 0);
+    const { lines, output } = said();
+
+    expect(await runRecover(["--clear"], output, new ShutdownJournal(store, { clock }))).toBe(EXIT_SUCCESS);
+
+    expect(lines.filter((line) => line.includes("(step"))).toHaveLength(1);
+    expect(lines.at(-1)).toContain("1 unfinished operation cleared");
+    const left = await new ShutdownJournal(store, {
+      clock: () => start + HOST_RUN_FOLLOW_WINDOW_MILLISECONDS,
+    }).blocking();
+    expect(left.map(({ operation }) => operation)).toEqual(["host:job-4"]);
   });
 
   it("says what holds it back, in words rather than a dump, and changes nothing", async () => {

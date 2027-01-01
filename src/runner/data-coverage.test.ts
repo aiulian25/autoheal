@@ -69,6 +69,22 @@ describe("what a copy of a container's data covers", () => {
     expect(byTarget(coverageOf(MANAGER, null, [worker], []))["/srv/docker"]!.sharedWith).toEqual(["manager-worker"]);
   });
 
+  // FIX-259: another app's named volume, by the folder Docker keeps it in; the app's own nested data as before.
+  it("counts another app's named volume inside a bound folder by where Docker keeps it, beside its own nested data", () => {
+    const docker = bind("/var/lib/docker/volumes", "/volumes");
+    const ownInside = bind("/var/lib/docker/volumes/manager_data/_data", "/app/data");
+    const wiki = { ...neighbour("Wiki", "wiki"), volumeFolders: ["/var/lib/docker/volumes/wiki_data/_data"] };
+    const sibling = {
+      ...neighbour("worker", "manager"),
+      volumeFolders: ["/var/lib/docker/volumes/manager_jobs/_data"],
+    };
+
+    const coverage = byTarget(coverageOf([docker, ownInside], "manager", [wiki, sibling], []));
+
+    expect(coverage["/volumes"]).toMatchObject({ sharedWith: ["Wiki"], holdsOwn: ["/app/data"], leftOut: false });
+    expect(coverage["/app/data"]).toMatchObject({ sharedWithCount: 0 });
+  });
+
   it("leaves the sockets and pipes out of a mount a person reviewed for that, and of no mount left out whole", () => {
     const sockets = (target: string, source: string) => ({ target, source, kind: "runtime_objects" as const });
     const reviewed = [

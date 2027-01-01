@@ -253,3 +253,48 @@ describe("when unused images are removed", () => {
     expect(nextCleanupAt("weekly", SUNDAY_OPENS, LONDON, WINDOW, duringWindow)).toBe(FIRST_OF_NOVEMBER_OPENS);
   });
 });
+
+// FIX-115: the page's next clean-up is a moment the scheduler would act at, across both clock changes.
+describe("the next clean-up where a clock change falls on the window", () => {
+  const NARROW = { securityInWindow: true, windowStart: "01:30", windowEnd: "01:45" };
+  const next = (now: number) => nextCleanupAt("weekly", null, LONDON, NARROW, now);
+
+  // Sunday 25 October 2026: 01:30 to 01:45 comes at 00:30 and again at 01:30 UTC.
+  it("is now inside either reading of a window the clocks repeat, and the second opening between them", () => {
+    const utc = (hour: number, minute: number) => Date.UTC(2026, 9, 25, hour, minute);
+    expect(next(utc(0, 35))).toBe(utc(0, 35));
+    // 01:50 and then 01:10 on the host's clock: the scheduler starts nothing, and the page does not say now.
+    expect(next(utc(0, 50))).toBe(utc(1, 30));
+    expect(next(utc(1, 10))).toBe(utc(1, 30));
+    expect(next(utc(1, 35))).toBe(utc(1, 35));
+    // Past its last close: next Sunday, by then on winter time.
+    expect(next(utc(1, 46))).toBe(Date.UTC(2026, 10, 1, 1, 30));
+  });
+
+  // Sunday 29 March 2026: the clocks jump from 01:00 to 02:00 at 01:00 UTC, over all of 01:30 to 01:45.
+  it("is the next real Sunday where the clocks jump right over this Sunday's window", () => {
+    const beforeTheJump = Date.UTC(2026, 2, 29, 0, 59);
+    const nextSunday = Date.UTC(2026, 3, 5, 0, 30);
+    expect(next(beforeTheJump)).toBe(nextSunday);
+    expect(cleanupWindowAt("weekly", null, LONDON, NARROW, beforeTheJump)).toEqual({
+      opensAt: nextSunday,
+      closesAt: nextSunday + 15 * 60_000,
+    });
+    expect(next(Date.UTC(2026, 2, 26, 12, 0))).toBe(nextSunday);
+    // Nothing was missed in a window that never opened: the last one that closed is the Sunday before's.
+    expect(lastClosedCleanupWindow("weekly", LONDON, NARROW, Date.UTC(2026, 2, 30, 12, 0))?.opensAt).toBe(
+      Date.UTC(2026, 2, 22, 1, 30),
+    );
+  });
+
+  it("keeps the part of a window the clocks jump into the middle of", () => {
+    // 00:30 to 01:30 on that Sunday ends at the jump, half an hour in.
+    const half = { securityInWindow: true, windowStart: "00:30", windowEnd: "01:30" };
+    const opens = Date.UTC(2026, 2, 29, 0, 30);
+    expect(cleanupWindowAt("weekly", null, LONDON, half, opens - 60_000)).toEqual({
+      opensAt: opens,
+      closesAt: Date.UTC(2026, 2, 29, 1, 0),
+    });
+    expect(nextCleanupAt("weekly", null, LONDON, half, opens + 60_000)).toBe(opens + 60_000);
+  });
+});

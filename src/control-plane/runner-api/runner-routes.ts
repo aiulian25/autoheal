@@ -87,14 +87,17 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
   const applicationTask = z.object({ taskId: z.uuid() });
   const applicationArtifact = applicationTask.extend({ artifactId: z.uuid() });
   const applicationAttempt = z.object({ attempt: z.coerce.number().int().nonnegative().safe() }).strict();
+  // Nothing is handed out, or let go ahead, while what a database put back may hold cannot be told.
+  const holding = () => services.dispatchHold.held;
   app.get(RUNNER_ROUTES.applicationBackupWork, async (request) => ({
-    tasks: await services.applicationBackups.take(deliveryHost(request)),
+    tasks: holding() ? [] : await services.applicationBackups.take(deliveryHost(request)),
   }));
   app.post(RUNNER_ROUTES.applicationBackupAuthorization, async (request) => {
     const { taskId } = parseBody(applicationTask, request.params);
     const { attempt } = parseBody(z.object({ attempt: z.number().int().nonnegative().safe() }).strict(), request.body);
     const host = deliveryHost(request);
-    return host.dryRun === true ? { allowed: false } : services.applicationBackups.authorize(host, taskId, attempt);
+    if (host.dryRun === true || holding()) return { allowed: false };
+    return services.applicationBackups.authorize(host, taskId, attempt);
   });
   app.post(RUNNER_ROUTES.applicationBackupResult, async (request) =>
     services.applicationBackups.complete(deliveryHost(request), parseBody(applicationBackupResultSchema, request.body)),
@@ -151,7 +154,7 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
   app.post(RUNNER_ROUTES.jobAuthorization, async (request) => {
     const { jobId } = parseBody(jobParameters, request.params);
     const { members } = parseBody(rolloutAuthorizationSchema, request.body);
-    return { authorized: services.jobsService.authorizeRollout(request.runnerHost!, jobId, members) };
+    return { authorized: !holding() && services.jobsService.authorizeRollout(request.runnerHost!, jobId, members) };
   });
 
   // The answer tells the runner where Ollama and the dashboard are: its .env needs neither.
@@ -224,10 +227,14 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
     return reply.code(HTTP_STATUS.noContent).send();
   });
 
-  app.get(RUNNER_ROUTES.work, async (request) => ({
-    items: services.approvalsService.takeWork(request.runnerHost!),
-    jobs: services.jobsService.take(deliveryHost(request)),
-  }));
+  app.get(RUNNER_ROUTES.work, async (request) =>
+    holding()
+      ? { items: [], jobs: [] }
+      : {
+          items: services.approvalsService.takeWork(request.runnerHost!),
+          jobs: services.jobsService.take(deliveryHost(request)),
+        },
+  );
 
   // Shells to open and files to reach: answered at once when some wait, else as soon as one is asked for.
   app.get(RUNNER_ROUTES.containerAccess, terminalRoute, async (request): Promise<ContainerAccessWork> => {
@@ -342,7 +349,13 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
   // A shell's keystrokes: the question waits until some are typed, or a while.
   app.get(RUNNER_ROUTES.terminalInput, terminalRoute, async (request) => {
     const { terminalId } = parseBody(terminalParameters, request.params);
-    return services.terminals.takeInput(request.runnerHost!, terminalId);
+    const input = await services.terminals.takeInput(request.runnerHost!, terminalId);
+    // A runner that gave up meanwhile would never get it: it is the next question's, as work is above.
+    if (request.raw.socket?.destroyed === true) {
+      services.terminals.giveBack(request.runnerHost!, terminalId, input);
+      return { data: [], size: null, closed: input.closed };
+    }
+    return input;
   });
 
   app.post(RUNNER_ROUTES.terminalOutput, terminalRoute, async (request, reply) => {
@@ -372,6 +385,11 @@ export function registerRunnerRoutes(app: FastifyInstance, services: ControlPlan
     const { jobId } = parseBody(jobParameters, request.params);
     services.jobsService.progress(request.runnerHost!, jobId, parseBody(jobProgressSchema, request.body));
     return reply.code(HTTP_STATUS.noContent).send();
+  });
+
+  app.post(RUNNER_ROUTES.workStart, async (request) => {
+    const { workItemId } = parseBody(workItemParameters, request.params);
+    return { start: services.approvalsService.startWork(request.runnerHost!, workItemId) };
   });
 
   app.post(RUNNER_ROUTES.workResult, async (request, reply) => {

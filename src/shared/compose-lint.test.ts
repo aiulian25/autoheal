@@ -108,6 +108,50 @@ describe("a variable named where Compose substitutes nothing", () => {
     expect(missingIn(file)).toEqual([expect.stringContaining("TAG")]);
   });
 
+  // FIX-105: a comment is no key, whatever it ends in.
+  it.each([
+    ["a pipe", "services: # example: |"],
+    ["a folded mark", "services: # e.g. command: >-"],
+  ])("does not take a comment ending in %s for the start of block text", (_mark, first) => {
+    const file = `${first}\n  # $TAG\n  app:\n    image: alpine\n`;
+
+    expect(missingIn(file)).toEqual([]);
+    expect(misplacedLine(file)).toBeNull();
+  });
+
+  it("still reads the text under a real block, a list item's too, as text whose # is its own", () => {
+    expect(missingIn(service("    command: | # run it\n      echo # $TAG"))).toEqual([expect.stringContaining("TAG")]);
+    expect(missingIn(service("    command:\n      - >-\n        echo # $TAG\n      - done"))).toEqual([
+      expect.stringContaining("TAG"),
+    ]);
+    // Past the block, a comment is a comment again.
+    expect(missingIn(service("    command: |\n      echo hello\n    # $LATER\n    image: alpine"))).toEqual([]);
+  });
+
+  it("reads a quoted value that runs over lines as one value, its # and its variables with it", () => {
+    const file = service(
+      '    command: "echo one\n      # $TAG is used here\n      two"\n    image: alpine # $NOT_USED',
+    );
+
+    expect(missingIn(file)).toEqual([expect.stringContaining("TAG")]);
+    expect(missingIn(file, "TAG=1\n")).toEqual([]);
+  });
+
+  it("takes a question mark inside a default for part of the default, and one that is the operator for required", () => {
+    const withDefault = service("    environment:\n      URL: ${URL:-https://example.test/?page=1}");
+    const required = service("    environment:\n      URL: ${URL:?set the address}\n      KEY: ${KEY?needed}");
+
+    expect(missingIn(withDefault)).toEqual([]);
+    expect(missingIn(required)).toEqual([expect.stringContaining("URL"), expect.stringContaining("KEY")]);
+  });
+
+  it("leaves an escaped dollar alone, and says where a real one is", () => {
+    const file = service("    command: echo $$HOME costs $$5\n    image: alpine:${TAG}");
+    const issues = lintOwnFiles(file, "").filter(({ level }) => level === "error");
+
+    expect(issues).toMatchObject([{ line: 4, message: expect.stringContaining("TAG") }]);
+  });
+
   it("takes a quote inside a plain value for a letter of it, so a # after it still begins a comment", () => {
     expect(missingIn(service("    command: echo don't # $TAG"))).toEqual([]);
   });

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { posix } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { z } from "zod";
 import {
+  STACK_OUTCOMES,
   COMMAND_BACKUP_COPY,
   COMPOSE_PROJECT_LABEL,
   HOST_HELPER,
@@ -41,7 +43,7 @@ import {
 import { describeError } from "../shared/errors.js";
 import { log } from "../shared/log.js";
 import type { UpdateProgress } from "../shared/protocol.js";
-import { STACK_ASK, type StackFile } from "../shared/stacks.js";
+import { STACK_ASK, STACK_FILE_KIND, type StackFile } from "../shared/stacks.js";
 import { HelperImageMissing, type HelperImage } from "./application-backups.js";
 import { manifestSeal, manifestSealMatches } from "./backup-manifest-seal.js";
 import type { DockerClient } from "./docker-client.js";
@@ -180,6 +182,8 @@ const journalSchema = z.object({
   // Every container a restore holds, those it found already stopped too: `stopped` is only what to start again.
   // Absent from a backup's record, and from one written before this was kept.
   held: z.array(z.string()).optional(),
+  // Where a restore writes, by source. Absent from a backup's record, and from one written before this was kept.
+  mounts: z.array(z.string()).optional(),
 });
 type JournalRecord = z.infer<typeof journalSchema>;
 type Stopped = JournalRecord["stopped"];
@@ -195,6 +199,20 @@ const OPERATION_ID_LENGTH = 36;
 const operationOf = (id: string) => id.slice(0, OPERATION_ID_LENGTH);
 const JOURNAL_VOLUME = new RegExp(`^${CONTAINER_BACKUP.journalPrefix}(.+)-(\\d+)$`);
 const heldBy = (record: JournalRecord) => record.held ?? record.stopped.map(({ name }) => name);
+
+// What interrupted restores hold that a new one would not put back: a container it does not stop, or one whose
+// record says it wrote somewhere this one does not. A record from before its mounts were kept is told by its
+// containers alone.
+function notCoveredBy(earlier: readonly JournalRecord[], names: readonly string[], written: readonly string[]) {
+  const writesElsewhere = (record: JournalRecord) => (record.mounts ?? []).some((source) => !written.includes(source));
+  return [
+    ...new Set(
+      earlier.flatMap((record) =>
+        writesElsewhere(record) ? heldBy(record) : heldBy(record).filter((name) => !names.includes(name)),
+      ),
+    ),
+  ];
+}
 
 function recordIn(labels: Record<string, string> | null | undefined): JournalRecord | null {
   try {
@@ -363,6 +381,11 @@ export interface BackupJobResult {
  * do while it runs, that tool does; everything else stops, is copied by a helper, and starts again. It always starts
  * again, unless a restore has half-written its data: then it stays stopped, and says so.
  */
+// What a backup saves of how its containers were made, or why it cannot.
+type BackupSettings =
+  | { saved: { projects: string[]; files: Pick<StackFile, "path" | "kind" | "text">[]; containers: unknown[] } }
+  | { unavailable: string };
+
 export class ContainerBackups {
   private readonly clock: () => number;
   private readonly sleep: (milliseconds: number) => Promise<unknown>;
@@ -416,6 +439,9 @@ export class ContainerBackups {
     await this.journal({ ...record, phase: "done", stopped: [], held: [] }).catch(() => undefined);
   }
 
+  // A record whose scope nothing tells: an unreadable one with no readable revision, or a volume no name explains.
+  private scopeUnknown: string[] = [];
+
   private block(record: JournalRecord) {
     for (const name of heldBy(record)) this.blocked.set(name, record);
   }
@@ -428,8 +454,11 @@ export class ContainerBackups {
     const record = latest!.record;
     const unclear = record === null || earlier[0]?.revision === latest!.revision;
     if (unclear) {
-      for (const revision of revisions) if (revision.record !== null) this.block(revision.record);
-      log(BACKUP_TEXT.recordUnclear(revisions.map(({ volume }) => volume).join(", ")));
+      const readable = revisions.flatMap((revision) => revision.record ?? []);
+      for (const known of readable) this.block(known);
+      const volumes = revisions.map(({ volume }) => volume);
+      if (readable.length === 0) this.scopeUnknown.push(...volumes);
+      log(BACKUP_TEXT.recordUnclear(volumes.join(", ")));
       return null;
     }
     await this.forget(
@@ -453,6 +482,7 @@ export class ContainerBackups {
     for (const volume of await docker.volumes(CONTAINER_BACKUP.journalLabel)) {
       const revision = revisionIn(volume);
       if (revision === null) {
+        this.scopeUnknown.push(volume.Name);
         log(BACKUP_TEXT.recordUnclear(volume.Name));
         continue;
       }
@@ -466,7 +496,19 @@ export class ContainerBackups {
       const record = await this.lastWord(revisions);
       if (record !== null) toStart.push(record);
     }
+    if (this.scopeUnknown.length > 0) {
+      this.holdBesideUnknown(toStart);
+      return;
+    }
     for (const record of toStart) await this.settle(record, new Set(this.blocked.keys()));
+  }
+
+  // A record nothing can be read from may hold any of these: none is started, and each record stays as it is, for
+  // the start after a person has looked at the unreadable one.
+  private holdBesideUnknown(waiting: readonly JournalRecord[]) {
+    for (const record of waiting) this.block(record);
+    const names = [...new Set(waiting.flatMap(heldBy))].join(", ");
+    log(BACKUP_TEXT.scopeUnknown(this.scopeUnknown.join(", "), names));
   }
 
   isBlocked(name: string) {
@@ -573,15 +615,20 @@ export class ContainerBackups {
   ): Promise<Answer> {
     let last = "";
     let partial = "";
+    // One decoder for the whole answer: a character Docker's stream splits between two pieces is read whole.
+    const decoder = new StringDecoder("utf8");
+    const take = (text: string) => {
+      const lines = `${partial}${text}`.split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines.filter((each) => each !== "")) {
+        last = line;
+        const parsed = safeJson(line);
+        if (parsed !== null) onLine?.(parsed);
+      }
+    };
     const output = new Writable({
       write(chunk: Buffer, _encoding, done) {
-        const lines = `${partial}${chunk.toString()}`.split("\n");
-        partial = lines.pop() ?? "";
-        for (const line of lines.filter((each) => each !== "")) {
-          last = line;
-          const parsed = safeJson(line);
-          if (parsed !== null) onLine?.(parsed);
-        }
+        take(decoder.write(chunk));
         done();
       },
     });
@@ -596,7 +643,9 @@ export class ContainerBackups {
       output,
       timeoutMilliseconds: CONTAINER_BACKUP.copyMilliseconds,
     });
-    const report = reportSchema.safeParse(safeJson(last || partial));
+    take(decoder.end());
+    // Its last line, whether or not a newline ended it.
+    const report = reportSchema.safeParse(safeJson(partial !== "" ? partial : last));
     if (!report.success) throw new Error(stderr || BACKUP_TEXT.helperDied);
     if (!report.data.ok) throw new Error(report.data.message ?? `The helper failed at ${what}.`);
     return report.data as unknown as Answer;
@@ -683,6 +732,9 @@ export class ContainerBackups {
 
   private async preview(request: BackupRequest): Promise<BackupPreview> {
     const plan = await this.plan(await this.containers(), request.target, request.directory, []);
+    const composed = plan.members.some(({ details }) => details.Config.Labels?.[COMPOSE_PROJECT_LABEL] !== undefined);
+    const read = composed ? await this.settingsOf(plan.members) : null;
+    const unavailable = read !== null && "unavailable" in read ? read.unavailable : null;
     return {
       mounts: plan.mounts.map(({ member, source, target, bytes, leftOut }) => ({
         member,
@@ -693,7 +745,9 @@ export class ContainerBackups {
       })),
       dumps: plan.dumps.map(({ member, recipe }) => ({ member: member.name, engine: recipe.engine })),
       stops: plan.stops.map(({ name }) => name),
-      savesSettings: plan.members.some(({ details }) => details.Config.Labels?.[COMPOSE_PROJECT_LABEL] !== undefined),
+      // What the backup does save, as it would read them now: never a promise its run could not keep.
+      savesSettings: composed && unavailable === null,
+      settingsUnavailable: unavailable,
       directory: request.directory,
       freeBytes: plan.freeBytes,
     };
@@ -865,26 +919,43 @@ export class ContainerBackups {
     return { stored, databases: names.text.split("\n").filter((name) => name !== "") };
   }
 
-  // A stack's Compose files and .env; for a container on its own, what Docker holds of how it was made.
-  private async settingsOf(members: readonly Container[]) {
+  /**
+   * A stack's Compose files and .env, every one of them; for a container on its own, what Docker holds of how it was
+   * made. Where a stack's files cannot all be read (files off on this host, a read that fails, one of them unreadable),
+   * why: a backup that said it saves them never saves part of them, or none, without a person's word.
+   */
+  private async settingsOf(members: readonly Container[]): Promise<BackupSettings> {
     const projects = [
       ...new Set(members.flatMap(({ details }) => details.Config.Labels?.[COMPOSE_PROJECT_LABEL] ?? [])),
     ];
     const files: StackFile[] = [];
     for (const project of projects) {
-      const answer = await this.dependencies.stacks
-        ?.answer({ kind: STACK_ASK.read, id: randomUUID(), project })
-        .catch(() => null);
-      files.push(...(answer?.files?.files ?? []).filter(({ text }) => text !== null));
+      const answer = await (
+        this.dependencies.stacks?.answer({ kind: STACK_ASK.read, id: randomUUID(), project }) ??
+        Promise.resolve({ error: STACK_OUTCOMES.filesOff, files: null })
+      ).catch((error: unknown) => ({ error: describeError(error), files: null }));
+      const read = answer.files?.files ?? [];
+      if (answer.error !== null || read.length === 0) {
+        return {
+          unavailable: BACKUP_TEXT.composeNotRead(project, answer.error ?? BACKUP_TEXT.composeIncomplete(project)),
+        };
+      }
+      // A file with no text is one that is not there, as a stack with no .env: only the Compose file must be.
+      const there = read.filter(({ text }) => text !== null);
+      if (!there.some(({ kind }) => kind === STACK_FILE_KIND.compose)) {
+        return { unavailable: BACKUP_TEXT.composeIncomplete(project) };
+      }
+      files.push(...there);
     }
-    if (files.length === 0 && projects.length > 0) return null;
     return {
-      projects,
-      files: files.map(({ path, kind, text }) => ({ path, kind, text })),
-      containers:
-        projects.length > 0
-          ? []
-          : members.map(({ name, details }) => ({ name, config: details.Config, host: details.HostConfig })),
+      saved: {
+        projects,
+        files: files.map(({ path, kind, text }) => ({ path, kind, text })),
+        containers:
+          projects.length > 0
+            ? []
+            : members.map(({ name, details }) => ({ name, config: details.Config, host: details.HostConfig })),
+      },
     };
   }
 
@@ -912,7 +983,10 @@ export class ContainerBackups {
       ]),
     );
     const files: BackupManifest["files"] = [];
-    const settings = await this.settingsOf(plan.members);
+    const read = await this.settingsOf(plan.members);
+    // An asked backup was refused before anything stopped where they cannot be saved and nobody said to go on; a
+    // safety copy takes what it can, as the restore it protects goes on regardless.
+    const settings = "saved" in read ? read.saved : null;
     if (settings !== null) {
       const stored = await this.ask<StoredFile>(
         helper,
@@ -1012,6 +1086,11 @@ export class ContainerBackups {
     }
     if (plan.dumps.length === 0 && plan.mounts.every(({ leftOut }) => leftOut !== null)) {
       throw new Refused(BACKUP_TEXT.nothing);
+    }
+    // Looked at before anything stops, as it may have changed since the dialog showed it.
+    const settings = await this.settingsOf(plan.members);
+    if ("unavailable" in settings && details.withoutComposeFiles !== true) {
+      throw new Refused(BACKUP_TEXT.composeUnreadable(settings.unavailable));
     }
     const id = backupId(this.clock());
     const folder = unfinishedFolder(details.target, details.hostId ?? null, id);
@@ -1297,6 +1376,9 @@ export class ContainerBackups {
       // back, and the block with it: only a finished restore lifts it, not a new attempt that has yet to write. The new
       // record is durable before the old one goes.
       const earlier = [...new Set(names.flatMap((name) => this.blocked.get(name) ?? []))];
+      const sources = mounts.map(({ source }) => source);
+      const uncovered = notCoveredBy(earlier, names, sources);
+      if (uncovered.length > 0) throw new Refused(BACKUP_TEXT.takesOverLess(uncovered.join(", ")));
       const halfWritten = earlier.length > 0;
       let record = await this.journal({
         id: jobId,
@@ -1304,6 +1386,7 @@ export class ContainerBackups {
         phase: halfWritten ? "writing" : "stopped",
         stopped: earlier.flatMap(({ stopped }) => stopped),
         held: [...new Set([...names, ...earlier.flatMap(heldBy)])],
+        mounts: sources,
       });
       for (const old of earlier) await this.closeJournal(old);
       // `taken`: containers something else is responsible for starting, so this must not start them as they were.

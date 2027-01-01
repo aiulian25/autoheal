@@ -265,9 +265,18 @@ describe("work handed to the Ollama agent", () => {
     expect((await comments(task.id)).at(-1)).toContain("How to fix it:");
     expect(JSON.stringify(await comments(task.id))).not.toContain("night");
 
-    expect((await dispatch({ packages: [{ hostId, names: ["vim"] }] })).json()).toEqual({
-      error: "packages_not_offered",
-    });
+    // A job that reached the host and failed may have changed packages: the check asked for after it is on its way,
+    // and nothing else is taken until it has answered.
+    const another = { packages: [{ hostId, names: ["vim"] }] };
+    expect((await dispatch(another)).json()).toEqual({ error: "host_packages_busy" });
+    const after = await takeWork();
+    expect(after.map(({ action }) => action)).toEqual(["check_packages"]);
+    // What it finds offers no vim, as before.
+    expect(CHECK.upgradable.map(({ name }) => name)).not.toContain("vim");
+    await answerJob(after[0]!.id, { succeeded: true, outcome: "Checked.", output: null, packages: CHECK });
+
+    expect((await dispatch(another)).json()).toEqual({ error: "packages_not_offered" });
+    expect(await takeWork()).toEqual([]);
   });
 
   it("repairs an escalated incident it is handed, whatever its container's own answer, a database's update too", async () => {

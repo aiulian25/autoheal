@@ -4,8 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { COMPOSE_IMPORT, INSTALL_OUTCOMES, PROJECT_PAGE } from "../shared/constants.js";
-import { INSTALL_RECIPES, OWNED_FOLDER, draftOf, type InstallSpec } from "../shared/install.js";
+import { COMPOSE_IMPORT, INSTALL_OUTCOMES, INSTALL_TEXT, PROJECT_PAGE } from "../shared/constants.js";
+import {
+  INSTALL_ANSWER_ERROR_CHARACTERS,
+  INSTALL_RECIPES,
+  OWNED_FOLDER,
+  deliverableAnswer,
+  draftOf,
+  installAnswerSchema,
+  type InstallAnswer,
+  type InstallSpec,
+} from "../shared/install.js";
+import { OWN_COMPOSE_LIMITS, type OwnCheck } from "../shared/own-compose.js";
 import { writeScript } from "./install-script.js";
 import { Installs, type InstallsDependencies } from "./installs.js";
 
@@ -33,6 +43,8 @@ interface Setup {
   localImage?: unknown;
   facts?: () => Promise<unknown>;
   shell?: InstallsDependencies["hostScript"];
+  // What the host's own Compose makes of a person's files.
+  own?: () => Promise<OwnCheck>;
 }
 
 const execute = promisify(execFile);
@@ -57,6 +69,7 @@ function installs({
   localImage = null,
   facts,
   shell,
+  own,
 }: Setup = {}) {
   const ran: string[] = [];
   const pulled: string[] = [];
@@ -85,6 +98,7 @@ function installs({
       return answers.shift() ?? { exitCode: 0, output: "compose=docker compose\nwritable=1\nplace=/home/me\n" };
     },
     settings: { hostDeploy: true, containerAccess: true, dryRun: false, ...settings },
+    ...(own === undefined ? {} : { own: { check: own } }),
     wait: async () => undefined,
     clock: (() => {
       let now = 0;
@@ -152,6 +166,30 @@ describe("checking a new app", () => {
     expect(denied.checks.find((check) => check.key === "mounts")?.ok).toBe(false);
   });
 
+  // FIX-106: the app and its own database would both write into ./db.
+  it("refuses a plan that mounts its database's folder into the app too, writing nothing, and takes it with another name", async () => {
+    const database = { image: "postgres:17" };
+    const shared = { ...spec, database, mounts: [{ source: "./db", target: "/srv/db" }] };
+    const { subject, ran } = installs();
+
+    const mounts = (await subject.answer({ id: "1", kind: "check", spec: shared })).checks.find(
+      (check) => check.key === "mounts",
+    );
+    expect(mounts).toEqual({ key: "mounts", ok: false, detail: INSTALL_TEXT.checks.sharedWithDatabase("./db") });
+    const before = ran.length;
+    const refused = await subject.install(shared, report());
+    expect(refused.succeeded).toBe(false);
+    expect(refused.outcome).toContain(INSTALL_TEXT.checks.sharedWithDatabase("./db"));
+    expect(ran.slice(before).some((script) => script.includes("mkdir"))).toBe(false);
+
+    const apart = { ...shared, mounts: [{ source: "./srv-db", target: "/srv/db" }] };
+    const checked = await installs().subject.answer({ id: "1", kind: "check", spec: apart });
+    expect(checked.checks.find((check) => check.key === "mounts")?.ok).toBe(true);
+    // An app with no database of its own may call a folder what it likes.
+    const alone = await installs().subject.answer({ id: "1", kind: "check", spec: { ...shared, database: null } });
+    expect(alone.checks.find((check) => check.key === "mounts")?.ok).toBe(true);
+  });
+
   it.each([
     ["its .env's switch", { hostDeploy: false }, /HOST_DEPLOY/],
     ["dry-run", { dryRun: true }, /dry-run/],
@@ -164,6 +202,93 @@ describe("checking a new app", () => {
     expect((await subject.install(spec, report())).succeeded).toBe(false);
     expect((await subject.uninstall("App", false)).succeeded).toBe(false);
     expect(ran).toEqual([]);
+  });
+});
+
+// FIX-234: an answer is checked where it is made; one the control plane would turn away is never sent.
+describe("an answer that holds more than a preview may", () => {
+  const { issues: MOST_ISSUES, names: MOST_NAMES } = OWN_COMPOSE_LIMITS;
+  const MOST_MOUNTS = 64;
+  const ownFiles = {
+    own: true as const,
+    folder: "/home/me/docker/wiki",
+    compose: "services: {}\n",
+    env: "",
+    retry: null,
+  };
+  const named = (count: number, prefix: string) =>
+    Array.from({ length: count }, (_, index) => `${prefix}-${index + 1}`);
+  const ownCheck = (issues: number, containers: number): OwnCheck => ({
+    readable: true,
+    issues: named(issues, "volume").map((name) => ({
+      level: "error",
+      file: "compose",
+      line: null,
+      message: `${name} is not on this host.`,
+      fix: null,
+    })),
+    parent: "/home/me/docker",
+    parentProjects: 3,
+    plan: { project: "wiki", containers: named(containers, "wiki"), networks: [], volumes: [], port: null },
+  });
+  const checking = (issues: number, containers: number) => {
+    const made = installs({ own: async () => ownCheck(issues, containers) });
+    return { ...made, answered: made.subject.answer({ id: "1", kind: "ownCheck", files: ownFiles }) };
+  };
+  const drafting = (volumes: number) => {
+    const made = installs({
+      facts: async () => ({ ports: [3000], volumes: named(volumes, "/data/part"), environment: [], user: "" }),
+    });
+    return { ...made, answered: made.subject.answer({ id: "1", kind: "draft", image: "example/app:1", recipe: null }) };
+  };
+  const refusedWhole = (answer: InstallAnswer, where: string) => {
+    expect(answer).toEqual({ error: expect.stringContaining(where), draft: null, checks: [] });
+    expect(answer.error).toContain("more than a preview can hold");
+    expect(installAnswerSchema.safeParse(answer).success).toBe(true);
+  };
+
+  it.each([
+    ["one below the most issues", MOST_ISSUES - 1, 1],
+    ["the most issues", MOST_ISSUES, 1],
+    ["the most containers", 0, MOST_NAMES],
+  ])("sends a person's own files' check whole at %s", async (_what, issues, containers) => {
+    const answer = await checking(issues, containers).answered;
+    expect(answer.error).toBeNull();
+    expect(answer.own?.issues).toHaveLength(issues);
+    expect(answer.own?.plan?.containers).toHaveLength(containers);
+    expect(installAnswerSchema.safeParse(answer).success).toBe(true);
+  });
+
+  it.each([
+    ["one issue too many", MOST_ISSUES + 1, 1, "own.issues"],
+    ["one container too many", 0, MOST_NAMES + 1, "own.plan.containers"],
+  ])(
+    "sends no part of the check at %s: only that it was too much, and where",
+    async (_what, issues, containers, where) => {
+      refusedWhole(await checking(issues, containers).answered, where);
+    },
+  );
+
+  it.each([MOST_MOUNTS - 1, MOST_MOUNTS])("sends a draft whole with %i folders", async (volumes) => {
+    const answer = await drafting(volumes).answered;
+    expect(answer.error).toBeNull();
+    expect(answer.draft?.spec.mounts).toHaveLength(volumes);
+    expect(installAnswerSchema.safeParse(answer).success).toBe(true);
+  });
+
+  it("sends no draft with one folder too many, and writes nothing on the host", async () => {
+    const { answered, ran } = drafting(MOST_MOUNTS + 1);
+    refusedWhole(await answered, "draft.spec.mounts");
+    expect(ran.some((script) => script.includes("mkdir"))).toBe(false);
+  });
+
+  it("cuts a reason longer than an answer holds, and sends it", () => {
+    const long = { error: "x".repeat(5000), draft: null, checks: [] };
+    expect(deliverableAnswer(long, INSTALL_TEXT.tooMuch)).toEqual({
+      error: "x".repeat(INSTALL_ANSWER_ERROR_CHARACTERS),
+      draft: null,
+      checks: [],
+    });
   });
 });
 

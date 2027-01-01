@@ -8,7 +8,7 @@ import {
 } from "../../../src/shared/view-preferences.js";
 import { api } from "../api-client.js";
 import { TEXT } from "../constants.js";
-import { viewPreferencesQuery } from "../queries.js";
+import { keepSavedPreferences } from "../queries.js";
 import { ErrorNotice } from "./common.js";
 
 const text = TEXT.boardArrangement;
@@ -26,7 +26,7 @@ function moved(order: readonly BoardColumnKey[], key: BoardColumnKey, step: numb
 /** A person's own order and choice of the board's columns, saved as they change it. */
 export function BoardArrangementPanel({ board }: { board: BoardArrangement | null }) {
   const queryClient = useQueryClient();
-  const stored = (next: ViewPreferences) => queryClient.setQueryData(viewPreferencesQuery.queryKey, next);
+  const stored = (next: ViewPreferences) => keepSavedPreferences(queryClient, next, "board");
   const arrange = useMutation({
     mutationFn: (next: BoardArrangement) => api<ViewPreferences>("PUT", API_ROUTES.accountBoardArrangement, next),
     onSuccess: stored,

@@ -18,7 +18,7 @@ import { JOB_REFRESH_MILLISECONDS, TEXT } from "../constants.js";
 import { ErrorNotice } from "./common.js";
 import { BAND_TONE, ConfirmBand, FACT_TONE, type BandFact, type BandTone } from "./confirm-band.js";
 import type { IconName } from "./icons.js";
-import { isWaiting } from "./container-actions.js";
+import { JobProblem, isWaiting } from "./container-actions.js";
 
 const text = TEXT.stacks.compose;
 const CHECK_DELAY_MILLISECONDS = 500;
@@ -83,6 +83,8 @@ export function useStackJob(hostId: string) {
   return {
     start,
     job: job.data ?? null,
+    // Why the job that was accepted could not be looked at again, when it could not: what it came to is not known.
+    lost: jobId === null ? null : job.error,
     running: start.isPending || (jobId !== null && !ended),
     forget: () => setJobId(null),
   };
@@ -258,22 +260,31 @@ export function ComposePanel({
   const changed = edited.length > 0;
   // Everything a check is of: each draft in full, and each file as the host last gave it.
   const reviewKey = JSON.stringify([edited, (files?.files ?? []).map(({ path, hash }) => [path, hash])]);
-  const latestReview = useRef(reviewKey);
-  latestReview.current = reviewKey;
+  // Which look at the files and drafts a check must be of: counted up each time either changes. A check asked for an
+  // earlier look came too late and is not taken, though the text has since come back to what it was then.
+  const look = useRef(0);
   const asked = useMutation({
-    mutationFn: ({ candidates }: { of: string; candidates: EditedStackFile[] }) =>
+    mutationFn: ({ candidates }: { of: string; lookedAs: number; candidates: EditedStackFile[] }) =>
       askStack(hostId, project, { kind: STACK_ASK.check, files: candidates }),
-    // An answer for what is no longer on the screen came too late, and is not taken.
-    onSuccess: (answer, { of }) => {
-      if (of === latestReview.current) setReviewed({ of, check: answer.check ?? null });
+    onSuccess: (answer, { of, lookedAs }) => {
+      if (lookedAs === look.current) setReviewed({ of, check: answer.check ?? null });
     },
   });
   // Null from the moment a draft or a file changes until that very input has been checked.
   const check = reviewed?.of === reviewKey ? reviewed.check : null;
   // What the files would do, as they stand: on opening too, as a file can already differ from what runs.
   useEffect(() => {
+    // Every change ends what was checked and what was being asked: text typed away and back is checked again, and a
+    // yes is given again, before anything is saved or recreated on it.
+    look.current += 1;
+    setReviewed(null);
+    setAsking(null);
     if (files === null) return undefined;
-    const timer = setTimeout(() => asked.mutate({ of: reviewKey, candidates: edited }), CHECK_DELAY_MILLISECONDS);
+    const lookedAs = look.current;
+    const timer = setTimeout(
+      () => asked.mutate({ of: reviewKey, lookedAs, candidates: edited }),
+      CHECK_DELAY_MILLISECONDS,
+    );
     return () => clearTimeout(timer);
   }, [reviewKey, files === null]);
   const reload = () => queryClient.invalidateQueries({ queryKey: key });
@@ -296,14 +307,17 @@ export function ComposePanel({
     if (answer.error !== null) return false;
     await reload();
     const now = queryClient.getQueryData<StackAnswer>(key)?.files?.files ?? [];
-    // What was typed while it saved is kept, begun now from the file this save wrote. The rest is saved, and goes.
+    // What was typed while it saved is kept, begun now from the file this save wrote, where the host shows that very
+    // file. Where it shows another, someone saved in between, or it could not be read again: the draft keeps the hash
+    // it was begun from, which the host then refuses, so it cannot replace what nobody here has seen.
     setEdits((latest) => {
       const kept = new Map<string, Draft>();
       for (const [path, draft] of latest) {
         const wasSent = sent.find((file) => file.path === path);
         if (wasSent?.text === draft.text) continue;
         const written = now.find((file) => file.path === path);
-        kept.set(path, wasSent === undefined || written === undefined ? draft : { ...draft, hash: written.hash });
+        const isThisSave = wasSent !== undefined && written !== undefined && written.text === wasSent.text;
+        kept.set(path, isThisSave ? { ...draft, hash: written.hash } : draft);
       }
       return kept;
     });
@@ -318,7 +332,8 @@ export function ComposePanel({
     stackJob.start.mutate({ action: JOB_ACTION.stackUp, project });
   };
   if (read.isPending) return <p className="small muted compose-panel">{text.loading}</p>;
-  if (read.error) return <ErrorNotice error={read.error} />;
+  // Files read before stay on the screen, with any drafts, when a later read fails: the failure is said below them.
+  if (files === null && read.error) return <ErrorNotice error={read.error} />;
   if (files === null) return <p className="small text-danger compose-panel">{read.data?.error}</p>;
   const canSave = !readOnly && check?.problem === null && !save.isPending;
   const raise = (what: Asked) => setAsking({ what, of: reviewKey });
@@ -397,9 +412,12 @@ export function ComposePanel({
           const isEdited = edited.some(({ path }) => path === file.path);
           const change = (next: string) => {
             setNote(null);
-            setEdits((latest) =>
-              new Map(latest).set(file.path, { text: next, hash: latest.get(file.path)?.hash ?? file.hash }),
-            );
+            // A draft keeps what it was begun from, a file that was not there (no hash) included: one made on the
+            // host since is not adopted by the next keystroke.
+            setEdits((latest) => {
+              const begun = latest.get(file.path);
+              return new Map(latest).set(file.path, { text: next, hash: begun === undefined ? file.hash : begun.hash });
+            });
           };
           return (
             <div
@@ -438,13 +456,14 @@ export function ComposePanel({
         {save.data?.error != null && <p className="small text-danger">{save.data.error}</p>}
         {restore.data?.error != null && <p className="small text-danger">{restore.data.error}</p>}
         {stackJob.running && <p className="small muted">{text.recreating}</p>}
+        <JobProblem job={null} lost={stackJob.lost} />
         {job !== null && !isWaiting(job) && (
           <div role="status">
             <p className={failed ? "small text-danger" : "small"}>{job.outcome}</p>
             {failed && job.output !== null && <pre className="mono compose-problem">{job.output}</pre>}
           </div>
         )}
-        <ErrorNotice error={asked.error ?? save.error ?? restore.error ?? stackJob.start.error} />
+        <ErrorNotice error={asked.error ?? save.error ?? restore.error ?? stackJob.start.error ?? read.error} />
         {!readOnly && question !== null && (
           <ConfirmBand
             key={stillAsked}

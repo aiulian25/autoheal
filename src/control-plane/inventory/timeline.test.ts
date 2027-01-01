@@ -57,7 +57,7 @@ describe("a container's timeline", () => {
       controlPlane.services.databaseHandle.sqlite.prepare(sql).run(...values);
     let tasks = 0;
     return {
-      incident: (id: string, container: string, minutes: number) =>
+      incident: (id: string, container: string, minutes: number, receivedMinutes = minutes) =>
         run(
           "INSERT INTO incidents (id, host_id, container_name, image, trigger_event, detected_at, status, decided_by, action, target, verdict, created_at, updated_at) VALUES (?, ?, ?, 'nginx', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           id,
@@ -70,8 +70,8 @@ describe("a container's timeline", () => {
           ACTION_RESTART,
           container,
           VERDICT_FIXED,
-          at(minutes),
-          at(minutes),
+          at(receivedMinutes),
+          at(receivedMinutes),
         ),
       job: (id: string, container: string, action: string, minutes: number, taskId: string | null = null) =>
         run(
@@ -207,6 +207,37 @@ describe("a container's timeline", () => {
     // The 140 newest incidents follow, down to the one at minute 11: the ten oldest are past the end.
     expect(named(entries[changes]!)).toBe(`incident crash-${incidents}`);
     expect(named(entries.at(-1)!)).toBe(`incident crash-${incidents + changes - CONTAINER_TIMELINE_ENTRIES + 1}`);
+  });
+
+  // FIX-171: the timeline shows when each was detected, so its newest are the newest detected.
+  it("keeps the 200 latest detected, though their reports arrived in the reverse order", async () => {
+    const records = seed();
+    const incidents = CONTAINER_TIMELINE_ENTRIES + 1;
+    for (let minute = 1; minute <= incidents; minute += 1)
+      records.incident(`crash-${minute}`, "paperless", minute, incidents + 1 - minute);
+
+    const entries = (await timelineOf(admin, "paperless")).json<ContainerTimelineEntry[]>();
+
+    expect(entries).toHaveLength(CONTAINER_TIMELINE_ENTRIES);
+    expect(named(entries[0]!)).toBe(`incident crash-${incidents}`);
+    expect(named(entries.at(-1)!)).toBe("incident crash-2");
+    expect(entries.map((entry) => entry.at)).toEqual(entries.map((entry) => entry.at).sort((a, b) => b - a));
+  });
+
+  it("keeps the same ones, in the same order, among those detected at the same moment", async () => {
+    const records = seed();
+    const tied = ["a", "b", "c", "d"];
+    for (let minute = 1; minute < CONTAINER_TIMELINE_ENTRIES - 1; minute += 1)
+      records.incident(`crash-${minute}`, "paperless", minute + 1);
+    // Four detected together, the oldest of all, with room for two: the same two every time.
+    tied.forEach((id, place) => records.incident(`tied-${id}`, "paperless", 1, place + 1));
+
+    const ask = async () => (await timelineOf(admin, "paperless")).json<ContainerTimelineEntry[]>().map(named);
+    const first = await ask();
+
+    expect(first).toHaveLength(CONTAINER_TIMELINE_ENTRIES);
+    expect(first.slice(-2)).toEqual(["incident tied-d", "incident tied-c"]);
+    expect(await ask()).toEqual(first);
   });
 
   it("keeps a job asked long ago that has only now ended, first among the newest 200", async () => {

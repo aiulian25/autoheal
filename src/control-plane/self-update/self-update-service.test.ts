@@ -10,6 +10,7 @@ import { DockerClient } from "../../runner/docker-client.js";
 import { API_ERRORS, API_ROUTES, type AssignableView } from "../../shared/api.js";
 import {
   AUDIT_ACTIONS,
+  DATABASE_FILE_NAME,
   SELF_UPDATE,
   SELF_UPDATE_PHASE,
   SELF_UPDATE_RECORD,
@@ -136,6 +137,20 @@ describe("Autoheal updating itself, from the dashboard", () => {
     it("is AUTOHEAL_IMAGE where the container says nothing", async () => {
       expect((await service().view()).reference).toBe(REFERENCE);
     });
+  });
+
+  it("names each update it asks for with an attempt of its own, in the record the helper starts from", async () => {
+    await service().start(actor);
+    const first = outcomeIn(outcomes.read())!.attempt;
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    engine.containers.delete(SELF_UPDATE.helperName);
+    outcomes.write({ ...outcomeIn(outcomes.read())!, status: SELF_UPDATE_STATUS.failed, recovery: null });
+
+    await service().start(actor);
+
+    const second = outcomeIn(outcomes.read())!.attempt;
+    expect(second).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second).not.toBe(first);
   });
 
   it("starts a helper of the new image with the socket and the data volume alone, and says it is updating", async () => {
@@ -293,6 +308,98 @@ describe("Autoheal updating itself, from the dashboard", () => {
       expect(helperCreations()[0]!.specification).toMatchObject({
         Env: ["DATA_DIRECTORY=/srv/autoheal/state"],
         HostConfig: { Binds: ["/var/run/docker.sock:/var/run/docker.sock", "autoheal_state:/srv/autoheal/state"] },
+      });
+    });
+
+    // FIX-081: the helper reads and replaces the very files this container does, or no update starts.
+    describe("and the helper must see it as this container does", () => {
+      const own = () => engine.containers.get(NAME)!;
+      const refusedBeforeAnythingStops = async (service: SelfUpdateService) => {
+        expect((await service.view()).unavailable).toBe(SELF_UPDATE_TEXT.dataNotShareable);
+        await expect(service.start(actor)).rejects.toThrow(API_ERRORS.selfUpdateUnavailable);
+        expect(helperCreations()).toEqual([]);
+        expect(engine.pulls).toEqual([]);
+        expect(own().State.Running).toBe(true);
+        expect(outcomes.read()).toEqual({ state: SELF_UPDATE_RECORD.absent });
+      };
+
+      it("gives the helper a volume's subpath as the dashboard has it, not the whole volume", async () => {
+        const asMade = { Type: "volume", Source: DATA_VOLUME, Target: "/data", VolumeOptions: { Subpath: "live" } };
+        own().HostConfig = { ...own().HostConfig, Mounts: [asMade] };
+
+        await configured("/data").start(actor);
+
+        const { HostConfig } = helperCreations()[0]!.specification as {
+          HostConfig: { Binds: string[]; Mounts: unknown[] };
+        };
+        expect(HostConfig.Mounts).toEqual([asMade]);
+        expect(HostConfig.Binds).toEqual(["/var/run/docker.sock:/var/run/docker.sock"]);
+      });
+
+      it("gives a volume mounted whole as before, however it was written down when the container was made", async () => {
+        own().HostConfig = {
+          ...own().HostConfig,
+          Mounts: [{ Type: "volume", Source: DATA_VOLUME, Target: "/data", VolumeOptions: { NoCopy: true } }],
+        };
+
+        await configured("/data").start(actor);
+
+        expect(helperCreations()[0]!.specification).toMatchObject({
+          HostConfig: { Binds: ["/var/run/docker.sock:/var/run/docker.sock", `${DATA_VOLUME}:/data`] },
+        });
+        expect(helperCreations()[0]!.specification.HostConfig).not.toHaveProperty("Mounts");
+      });
+
+      it.each([
+        ["its database", DATABASE_FILE_NAME],
+        ["its database's journal", `${DATABASE_FILE_NAME}-wal`],
+        ["the copy an update keeps of its database", SELF_UPDATE.snapshotFile],
+        ["an update's own record", SELF_UPDATE.outcomeFile],
+      ])("starts no update where %s is a single file mounted inside its data folder", async (_what, file) => {
+        own().Mounts = [
+          SOCKET,
+          DATA,
+          { Type: "bind", Source: `/mnt/storage/${file}`, Destination: `/data/${file}` },
+        ] as never;
+
+        await refusedBeforeAnythingStops(configured("/data"));
+      });
+
+      it("starts no update where its data folder is kept in memory", async () => {
+        own().Mounts = [SOCKET, { Type: "tmpfs", Source: "", Destination: "/data" }] as never;
+
+        await refusedBeforeAnythingStops(configured("/data"));
+      });
+
+      it("is not held back by a mount inside its data folder that the helper does not touch", async () => {
+        own().Mounts = [
+          SOCKET,
+          DATA,
+          { Type: "bind", Source: "/mnt/storage/backups", Destination: "/data/backups" },
+        ] as never;
+        const service = configured("/data");
+
+        expect((await service.view()).unavailable).toBeNull();
+        await service.start(actor);
+        expect(helperCreations()[0]!.specification).toMatchObject({
+          HostConfig: { Binds: ["/var/run/docker.sock:/var/run/docker.sock", `${DATA_VOLUME}:/data`] },
+        });
+      });
+
+      it("takes the nearer of two folders, one inside the other, each with its own database", async () => {
+        own().Mounts = [
+          SOCKET,
+          { Type: "bind", Source: "/mnt/storage/parent", Destination: "/srv/autoheal" },
+          { Type: "bind", Source: "/mnt/storage/nested", Destination: "/srv/autoheal/nested" },
+        ] as never;
+
+        await configured("/srv/autoheal/nested").start(actor);
+        expect(helperCreations()[0]!.specification).toMatchObject({
+          Env: ["DATA_DIRECTORY=/srv/autoheal/nested"],
+          HostConfig: {
+            Binds: ["/var/run/docker.sock:/var/run/docker.sock", "/mnt/storage/nested:/srv/autoheal/nested"],
+          },
+        });
       });
     });
 
@@ -612,5 +719,76 @@ describe("Autoheal updating itself, from the dashboard", () => {
     await service().view();
     const finished = (await audit()).split(AUDIT_ACTIONS.selfUpdateFinished).length - 1;
     expect(finished).toBe(1);
+  });
+
+  // FIX-207: told once for each update, though the mark that it was told is lost.
+  describe("a finished update whose mark in its record cannot be written", () => {
+    class LostMark extends SelfUpdateOutcomeFile {
+      override write(...given: Parameters<SelfUpdateOutcomeFile["write"]>) {
+        if (given[1]?.audited === true) throw new Error("ENOSPC: no space left on device");
+        super.write(...given);
+      }
+    }
+    const finished = (attempt: string | null, startedAt = 1) => ({
+      status: SELF_UPDATE_STATUS.rolledBack,
+      from: OLD_IMAGE,
+      to: NEW_IMAGE,
+      reference: REFERENCE,
+      startedAt,
+      finishedAt: startedAt + 1,
+      message: SELF_UPDATE_TEXT.notHealthy,
+      attempt,
+    });
+    const told = () =>
+      controlPlane.services.databaseHandle.sqlite
+        .prepare("SELECT json_extract(details_json, '$.receipt') AS receipt FROM audit_events WHERE action = ?")
+        .all(AUDIT_ACTIONS.selfUpdateFinished)
+        .map((row) => (row as { receipt: string }).receipt);
+    const unmarked = () =>
+      new SelfUpdateService({
+        docker: new DockerClient(engine.socketPath),
+        reference: REFERENCE,
+        outcomes: new LostMark(data),
+        auditLog: controlPlane.services.auditLog,
+        clock: () => controlPlane.clock.now,
+        ownContainer: containerIdOf(NAME),
+        socketGroup: () => SOCKET_GROUP,
+      });
+    const ATTEMPT = "88888888-8888-4888-8888-888888888888";
+
+    it("is in the audit log once across reads, a restart and a second start asked for directly", async () => {
+      outcomes.write(finished(ATTEMPT));
+
+      await unmarked().view();
+      await unmarked().view();
+      // A control plane started again reads it as unmarked as ever.
+      await unmarked().view();
+      await unmarked()
+        .start(actor)
+        .catch(() => undefined);
+
+      expect(told()).toEqual([ATTEMPT]);
+      expect(outcomeIn(outcomes.read())).toMatchObject({ audited: false });
+    });
+
+    it("tells two attempts at the same image apart, in the same millisecond or not", async () => {
+      outcomes.write(finished(ATTEMPT));
+      await unmarked().view();
+      outcomes.write(finished("99999999-9999-4999-8999-999999999999"));
+      await unmarked().view();
+      await unmarked().view();
+
+      expect(told()).toEqual([ATTEMPT, "99999999-9999-4999-8999-999999999999"]);
+    });
+
+    it("tells a record from before attempts were kept once, by its target and start", async () => {
+      outcomes.write(finished(null, 5));
+      await unmarked().view();
+      await unmarked().view();
+      outcomes.write(finished(null, 6));
+      await unmarked().view();
+
+      expect(told()).toEqual([`${NEW_IMAGE}@5`, `${NEW_IMAGE}@6`]);
+    });
   });
 });

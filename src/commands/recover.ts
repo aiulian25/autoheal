@@ -1,6 +1,6 @@
 import { dockerSocketPathOf } from "../config/runner-config.js";
 import { DockerClient } from "../runner/docker-client.js";
-import { ShutdownJournal } from "../runner/shutdown-journal.js";
+import { ClearingIncomplete, ShutdownJournal } from "../runner/shutdown-journal.js";
 import { EXIT_FAILURE, EXIT_SUCCESS, RUNNER_MESSAGES } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 
@@ -43,10 +43,12 @@ export async function runRecover(
       output.log(RUNNER_MESSAGES.recoveryHowTo);
       return EXIT_SUCCESS;
     }
-    const cleared = await journal.clearBlocking();
+    // Exactly what was listed above: anything that has moved on since clears nothing.
+    const cleared = await journal.clearBlocking(blocking);
     output.log(RUNNER_MESSAGES.recoveryCleared(cleared.length));
     return EXIT_SUCCESS;
   } catch (error) {
+    if (error instanceof ClearingIncomplete) output.log(RUNNER_MESSAGES.recoveryCleared(error.cleared.length));
     output.error(describeError(error));
     return EXIT_FAILURE;
   }

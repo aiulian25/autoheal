@@ -1,3 +1,6 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   runnerTokenOf,
@@ -5,7 +8,7 @@ import {
   type TestClient,
   type TestControlPlane,
 } from "../../../test/support/control-plane.js";
-import { heartbeatWith, hostHealth, hostMetrics } from "../../../test/support/inventory.js";
+import { containerSnapshot, heartbeatWith, hostHealth, hostMetrics } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import {
   API_ROUTES,
@@ -44,8 +47,10 @@ describe("a reboot or a shutdown, followed from what the host shows", () => {
   let token: string;
   let hostId: string;
 
+  let databasePath: string;
   beforeEach(async () => {
-    controlPlane = await startTestControlPlane();
+    databasePath = join(mkdtempSync(join(tmpdir(), "power-")), "test.sqlite");
+    controlPlane = await startTestControlPlane({ databasePath });
     admin = (await fullySignedInAdmin(controlPlane)).client;
     const enrolled = (await admin.post(API_ROUTES.hosts, { label: "Alder" })).json<EnrolledHostView>();
     token = runnerTokenOf(enrolled);
@@ -88,6 +93,42 @@ describe("a reboot or a shutdown, followed from what the host shows", () => {
   const answerWith = (url: string, payload: object) =>
     controlPlane.runnerApp.inject({ method: "POST", url, payload, headers: { authorization: `Bearer ${token}` } });
   const answer = (jobId: string, result: object) => answerWith(apiPath(RUNNER_ROUTES.jobResult, { jobId }), result);
+
+  it("waits for a stopped service on the new boot without starting it", async () => {
+    const reboot = await ask("reboot");
+    await takeWork();
+    await answer(reboot.id, { succeeded: true, outcome: "Reboot requested", output: null });
+    expect((await job(reboot.id)).status).toBe(JOB_STATUS.delivered);
+    await controlPlane.runnerApp.close();
+    await controlPlane.app.close();
+    controlPlane = await startTestControlPlane({ databasePath });
+    const browser = controlPlane.client();
+    browser.sessionToken = admin.sessionToken;
+    browser.csrfToken = admin.csrfToken;
+    admin = browser;
+    later(90000);
+    const response = await controlPlane.runnerApp.inject({
+      method: "POST",
+      url: RUNNER_ROUTES.heartbeat,
+      headers: { authorization: "Bearer " + token },
+      payload: heartbeatWith({
+        dryRun: false,
+        containers: [containerSnapshot({ state: "exited", health: "none" })],
+        host: hostHealth({ bootId: NEXT_BOOT, uptimeSeconds: 30, packages: facts }),
+      }),
+    });
+    expect(response.statusCode).toBe(200);
+    expect((await host()).power?.recovery).toContain("paperless");
+    expect((await job(reboot.id)).status).toBe(JOB_STATUS.delivered);
+    await controlPlane.services.detectorService.run();
+    const tasks = (await admin.get(API_ROUTES.tasks + "?status=open")).json<TaskSummaryView[]>();
+    expect(tasks.some((t) => t.title.includes("service recovery pending"))).toBe(true);
+    expect(await takeWork()).toEqual([]);
+    later(10000);
+    await report(NEXT_BOOT, 40);
+    expect((await host()).power?.phase).toBe(POWER_PHASE.ready);
+    expect((await job(reboot.id)).status).toBe(JOB_STATUS.succeeded);
+  });
 
   it("reboots a host whose packages are only checked: going down, offline, then ready on its new boot", async () => {
     const reboot = await ask("reboot");

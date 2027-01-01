@@ -25,6 +25,7 @@ function dataLine(view: DataView): string {
     size,
     `${words.cleaned} ${timeAgo(view.lastSweep.at)}`,
     words.removed(wholeNumber(view.lastSweep.removed)),
+    ...(view.lastSweep.unfinished === undefined ? [] : [words.unfinished(view.lastSweep.unfinished.length)]),
   ].join(TEXT.separator);
 }
 

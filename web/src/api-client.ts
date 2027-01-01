@@ -28,6 +28,9 @@ export class ApiError extends Error {
 /** An error whose message is for people as it is: a runner's word on why it could not, or the dashboard's own. */
 export class ReadableError extends Error {}
 
+/** A success whose answer could not be read: a page in its place, or an answer cut off on the way. */
+export class UnreadableAnswerError extends ReadableError {}
+
 let csrfToken: string | null = null;
 
 export const rememberCsrfToken = (token: string | null) => {
@@ -74,7 +77,7 @@ async function send<Result>(
   // A success is its answer, or no success: a page, or an answer cut off, is never taken for an empty one.
   return (await response.json().catch((error: unknown) => {
     if (signal?.aborted === true) throw error;
-    throw new ReadableError(method === "GET" ? UNREADABLE_ANSWER_TEXT.read : UNREADABLE_ANSWER_TEXT.write);
+    throw new UnreadableAnswerError(method === "GET" ? UNREADABLE_ANSWER_TEXT.read : UNREADABLE_ANSWER_TEXT.write);
   })) as Result;
 }
 

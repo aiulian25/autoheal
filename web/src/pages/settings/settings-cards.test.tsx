@@ -184,6 +184,44 @@ describe("the settings page", () => {
     );
   });
 
+  // HPU-004: how often hosts are checked is its own choice, beside the window, saved as soon as it changes.
+  it("saves how often hosts are checked, apart from the window, the night alone where none was chosen", async () => {
+    const fetch = serve();
+    renderSettings("#schedules");
+
+    const every = await screen.findByLabelText<HTMLSelectElement>(TEXT.settingsPage.window.checkEvery);
+    expect(every.value).toBe("nightly");
+    fireEvent.change(every, { target: { value: "1h" } });
+
+    await waitFor(() =>
+      expect(sent(fetch, "PUT", API_ROUTES.hostUpdateSettings)).toEqual([
+        { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00", checkEvery: "1h" },
+      ]),
+    );
+  });
+
+  // HPU-006: notices of new updates are a person's choice; what already waits is shown, and not told.
+  it("saves the notices chosen, and shows what waits now as what will not be told", async () => {
+    const fetch = serve();
+    const answer = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url, init) =>
+      init?.method === "PUT" ? json(JSON.parse(String(init.body))) : answer(url, init),
+    );
+    renderSettings("#schedules");
+
+    const notices = await screen.findByLabelText<HTMLSelectElement>(TEXT.settingsPage.window.notices);
+    expect(notices.value).toBe("tasks");
+    expect(screen.queryByText(/Waiting now/)).toBeNull();
+    fireEvent.change(notices, { target: { value: "security" } });
+
+    await waitFor(() =>
+      expect(sent(fetch, "PUT", API_ROUTES.hostUpdateSettings)).toEqual([
+        { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00", notices: "security" },
+      ]),
+    );
+    expect(await screen.findByText(TEXT.settingsPage.window.waitingNow(3, 1, 1))).toBeTruthy();
+  });
+
   it("keeps both times when one is changed right after the other", async () => {
     const fetch = serve();
     // The server keeps what it is sent, as the real one does.

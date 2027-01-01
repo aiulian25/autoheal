@@ -31,7 +31,10 @@ const taskCard = (task: TaskSummaryView): BoardCardView => ({ kind: BOARD_CARD.t
 
 const timeOf = (card: BoardCardView) =>
   card.kind === BOARD_CARD.incident ? card.incident.updatedAt : (card.task.closedAt ?? card.task.updatedAt);
-const newestFirst = (first: BoardCardView, second: BoardCardView) => timeOf(second) - timeOf(first);
+const idOf = (card: BoardCardView) => (card.kind === BOARD_CARD.incident ? card.incident.id : card.task.id);
+// Two that changed in the same moment keep one order, by id, so no card moves between one page and the next.
+const newestFirst = (first: BoardCardView, second: BoardCardView) =>
+  timeOf(second) - timeOf(first) || idOf(first).localeCompare(idOf(second));
 
 const autohealHas = (task: TaskSummaryView) => task.assignee?.kind === "agent";
 const idsOf = (incidents: readonly IncidentSummaryView[]) => new Set(incidents.map((incident) => incident.id));
@@ -48,7 +51,7 @@ const containerOf = (hostId: string | null, containerName: string) => `${hostId}
 export class BoardService {
   constructor(
     private readonly incidents: Pick<IncidentsService, "list">,
-    private readonly tasks: Pick<TasksService, "list" | "listEvery">,
+    private readonly tasks: Pick<TasksService, "listEvery">,
     private readonly inventory: Pick<InventoryService, "hosts">,
     private readonly packages: Pick<HostPackagesService, "rebootNeeded">,
     private readonly clock: () => number = Date.now,
@@ -82,7 +85,7 @@ export class BoardService {
     const since = this.clock() - BOARD_DONE_WINDOW_MILLISECONDS;
     const waiting = this.incidentsIn([INCIDENT_STATUS.awaitingApproval]);
     const working = this.incidentsIn(INCIDENT_WORKING_STATUSES);
-    const settled = this.incidentsIn(INCIDENT_SETTLED_STATUSES).filter((incident) => incident.updatedAt >= since);
+    const settled = this.incidentsIn(INCIDENT_SETTLED_STATUSES, since);
     // An incident's own task would only say it twice while an incident about its container is on the board: the
     // task links the newest one, which may be a repeat of the one that waits. Once none is, a task still open is
     // somebody's work and shows on its own.
@@ -98,8 +101,8 @@ export class BoardService {
         .filter((task) => !linkedTo(task, active) && !saidTwice(task)),
     );
     const closed = this.tasks
-      .list({ status: TASK_STATUS.done }, viewerId)
-      .filter((task) => !linkedTo(task, shown) && (task.closedAt ?? 0) >= since);
+      .listEvery({ status: TASK_STATUS.done, closedSince: since }, viewerId)
+      .filter((task) => !linkedTo(task, shown));
     const needsPerson = (task: TaskSummaryView) => this.needsPerson(task, viewerId);
     const noticed = (task: TaskSummaryView) => !autohealHas(task) && !needsPerson(task);
     return {
@@ -143,9 +146,16 @@ export class BoardService {
     return PRESSING_TASK_PRIORITIES.includes(task.priority) || waitsForDecision;
   }
 
-  private incidentsIn(statuses: readonly IncidentStatus[]): IncidentSummaryView[] {
+  // Every one in those statuses, however many: a column's total is of all of them, and a list cut at the size of a
+  // page of the incidents view would count only its first hundred. `since`: only those changed from then on.
+  private incidentsIn(statuses: readonly IncidentStatus[], since?: number): IncidentSummaryView[] {
     return statuses
-      .flatMap((status) => this.incidents.list({ status }))
-      .sort((first, second) => second.updatedAt - first.updatedAt);
+      .flatMap((status) =>
+        this.incidents.list(
+          { status, ...(since === undefined ? {} : { updatedSince: since }) },
+          Number.MAX_SAFE_INTEGER,
+        ),
+      )
+      .sort((first, second) => second.updatedAt - first.updatedAt || first.id.localeCompare(second.id));
   }
 }

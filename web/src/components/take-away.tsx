@@ -4,13 +4,16 @@ import { API_ROUTES, apiPath, type JobView } from "../../../src/shared/api.js";
 import { api } from "../api-client.js";
 import { TEXT } from "../constants.js";
 import { ErrorNotice, Loading } from "./common.js";
-import { isWaiting, useFollowedJob } from "./container-actions.js";
+import { JobProblem, isWaiting, useFollowedJob } from "./container-actions.js";
 
 const text = TEXT.addContainer;
 
-/** A job on a container that may not be there yet, followed by its id until it ends, however many come after it. */
+/**
+ * A job on a container that may not be there yet, followed by its id until it ends, however many come after it.
+ * `lost` is why it could not be looked at again, when it could not: it is still asked about, and never asked for again.
+ */
 export function useInstallJob(job: JobView | null) {
-  return useFollowedJob(job).job;
+  return useFollowedJob(job);
 }
 
 /** Takes back what Autoheal installed, asking about its data first: straight after installing, or any time later. */
@@ -33,7 +36,7 @@ export function TakeAway({
     mutationFn: (removeData: boolean) =>
       api<JobView>("POST", apiPath(API_ROUTES.hostInstallUndo, { hostId }), { name, removeData }),
   });
-  const job = useInstallJob(undo.data ?? null);
+  const { job, lost } = useInstallJob(undo.data ?? null);
   useEffect(() => {
     if (job !== null && !isWaiting(job)) void queryClient.invalidateQueries();
   }, [job?.status]);
@@ -41,6 +44,7 @@ export function TakeAway({
     return (
       <div className="stack small">
         {isWaiting(job) ? <Loading /> : <p>{job.outcome}</p>}
+        <JobProblem job={null} lost={lost} />
         {!isWaiting(job) && onDone !== undefined && (
           <button type="button" onClick={onDone}>
             {text.close}

@@ -122,7 +122,11 @@ export class ContainerBackupService {
     hostId: string,
     action: string,
     target: BackupTarget,
-    { include = [], restoreId = null }: { include?: readonly string[]; restoreId?: string | null },
+    {
+      include = [],
+      restoreId = null,
+      withoutComposeFiles = false,
+    }: { include?: readonly string[]; restoreId?: string | null; withoutComposeFiles?: boolean },
   ) {
     this.access.requireHostAdmin(hostId, actor.userId);
     const { directory, copyDirectory } = this.foldersOf(hostId);
@@ -134,6 +138,7 @@ export class ContainerBackupService {
       key: await this.newKey(hostId),
       restoreId,
       hostId,
+      ...(withoutComposeFiles ? { withoutComposeFiles: true } : {}),
     };
     return this.jobsService.request(
       { kind: "user", actor },
@@ -145,8 +150,8 @@ export class ContainerBackupService {
     );
   }
 
-  backUp(actor: Actor, hostId: string, target: BackupTarget, include: readonly string[]) {
-    return this.request(actor, hostId, JOB_ACTION.backupContainer, target, { include });
+  backUp(actor: Actor, hostId: string, target: BackupTarget, include: readonly string[], withoutComposeFiles = false) {
+    return this.request(actor, hostId, JOB_ACTION.backupContainer, target, { include, withoutComposeFiles });
   }
 
   restore(actor: Actor, hostId: string, target: BackupTarget, restoreId: string) {

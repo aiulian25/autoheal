@@ -4,7 +4,7 @@ import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import { isSameFilter, type SavedView, type ViewPreferences } from "../../../src/shared/view-preferences.js";
 import { api } from "../api-client.js";
 import { QUERY_TRUE, SEARCH_PARAMETERS, TEXT } from "../constants.js";
-import { viewPreferencesQuery } from "../queries.js";
+import { keepSavedPreferences, viewPreferencesQuery } from "../queries.js";
 import { ErrorNotice } from "./common.js";
 import type { useFilters } from "./filters.js";
 
@@ -30,7 +30,7 @@ export function SavedViewPicker({
   const views = preferences.data?.views ?? [];
   const current = { search: filters.search, problemsOnly: filters.problemsOnly, hostId: filters.hostId };
   const chosen = views.find((view) => isSameFilter(view, current));
-  const stored = (next: ViewPreferences) => queryClient.setQueryData(viewPreferencesQuery.queryKey, next);
+  const stored = (next: ViewPreferences) => keepSavedPreferences(queryClient, next, "views");
   const save = useMutation({
     mutationFn: () => api<ViewPreferences>("POST", API_ROUTES.accountSavedViews, { name, ...current }),
     onSuccess: (next) => {

@@ -204,6 +204,77 @@ describe("VolumeCheckpoints", () => {
     });
   });
 
+  // FIX-259: Docker keeps a named volume in a folder of the host; a bind of it, or above it, holds that app's data.
+  describe("a bind of the folder Docker keeps another app's named volume in", () => {
+    const found = (outcome: string) => JSON.stringify({ outcome, bytes: 0, availableBytes: 0, reason: null });
+    const WIKI_VOLUME = "/var/lib/docker/volumes/wiki_data/_data";
+    const binding = (folder: string): ContainerDetails => ({
+      Id: OLD_ID,
+      Name: "/manager",
+      State: { Running: true },
+      Config: { Image: "manager:1", Labels: { "com.docker.compose.project": "manager" } },
+      Mounts: [{ Type: "bind", Source: folder, Destination: "/host", RW: true }],
+    });
+    const usingVolume = (project: string): ContainerDetails => ({
+      Id: "wiki-id",
+      Name: "/Wiki",
+      State: { Running: true },
+      Config: { Image: "wiki:2", Labels: { "com.docker.compose.project": project } },
+      Mounts: [{ Type: "volume", Name: "wiki_data", Source: WIKI_VOLUME, Destination: "/data", RW: true }],
+    });
+    function host(other: ContainerDetails, exceptions: CheckpointException[] = []) {
+      const fake = fakeDocker(found("clear"));
+      const docker = {
+        ...fake.docker,
+        containerSummaries: async (): Promise<ContainerSummary[]> => [
+          { Id: OLD_ID, Names: ["/manager"], State: "running", Status: "Up" },
+          { Id: "wiki-id", Names: ["/Wiki"], State: "running", Status: "Up" },
+        ],
+        inspect: async (name: string) => (name === "wiki-id" ? other : fake.docker.inspect(name)),
+      };
+      const checkpoints = new VolumeCheckpoints({
+        docker,
+        helperImage: async () => HELPER_IMAGE,
+        limitBytes: LIMIT,
+        now: () => TAKEN_AT,
+        sleep: async () => {},
+        exceptions: (name) => (name === "manager" ? exceptions : []),
+      });
+      return { fake, checkpoints };
+    }
+
+    it.each([
+      ["Docker's volumes folder", "/var/lib/docker/volumes"],
+      ["that volume's own folder", WIKI_VOLUME],
+      ["the volume's folder above its data", "/var/lib/docker/volumes/wiki_data"],
+      ["Docker's root", "/var/lib/docker"],
+    ])(
+      "waits for a person when it binds %s beside another app's volume, until that mount is reviewed",
+      async (_what, folder) => {
+        const waits = host(usingVolume("wiki"));
+        expect(await waits.checkpoints.survey("manager", binding(folder))).toMatchObject({
+          reason: expect.stringContaining("also holds the data of another container (Wiki)"),
+        });
+        expect(waits.fake.created).toEqual([]);
+
+        const reviewed = host(usingVolume("wiki"), [{ target: "/host", source: folder, kind: "shared_directory" }]);
+        expect(await reviewed.checkpoints.survey("manager", binding(folder))).toBeNull();
+      },
+    );
+
+    it("counts neither its own app's volume, nor a folder that holds no volume, nor a like-named one", async () => {
+      expect(
+        await host(usingVolume("manager")).checkpoints.survey("manager", binding("/var/lib/docker/volumes")),
+      ).toBeNull();
+      expect(
+        await host(usingVolume("wiki")).checkpoints.survey("manager", binding("/var/lib/docker/image")),
+      ).toBeNull();
+      expect(
+        await host(usingVolume("wiki")).checkpoints.survey("manager", binding("/var/lib/docker/volumes/wiki_dat")),
+      ).toBeNull();
+    });
+  });
+
   describe("a directory that holds other apps' data", () => {
     const found = (outcome: string) => JSON.stringify({ outcome, bytes: 0, availableBytes: 0, reason: null });
     // A management container: its own data, and the folder of every project mounted whole.

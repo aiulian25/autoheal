@@ -23,7 +23,7 @@ import { registerPasskeyRoutes } from "./auth/passkey-routes.js";
 import { registerSecondFactorRoutes } from "./auth/second-factor-routes.js";
 import { registerCsrfProtection } from "./http/csrf.js";
 import { registerErrorHandling } from "./http/errors.js";
-import { createServer, type TlsMaterial } from "./http/fastify.js";
+import { createServer, withConnectionsKept, type TlsMaterial } from "./http/fastify.js";
 import { registerSecurity } from "./http/security.js";
 import { registerWebAssets } from "./http/web-assets.js";
 import { registerHostsRoutes } from "./hosts/hosts-routes.js";
@@ -153,7 +153,7 @@ export async function buildUserInterfaceServer(options: UserInterfaceServerOptio
   registerRunbooksRoutes(app, options.services.runbooksService, options.services.runbookSuggestions);
   registerReplayRoutes(app, options.services.replayService);
   registerAuditRoutes(app, options.services.auditLog);
-  registerBackupsRoutes(app, options.services.backupService);
+  registerBackupsRoutes(app, options.services.backupService, options.services.sealedValues);
   registerRestoreRoutes(app, options.services.restoreService);
   registerIntegrationsRoutes(app, options.services);
   registerOllamaSettingsRoutes(app, options.services);
@@ -178,7 +178,7 @@ export async function buildUserInterfaceServer(options: UserInterfaceServerOptio
 
 /** Plain HTTP on the container's loopback only, for Docker's HEALTHCHECK and the self-test command. */
 export function buildHealthServer(isHealthy: () => boolean, sshSessions: () => SshSessionReport[]) {
-  const server = Fastify({ logger: false });
+  const server = withConnectionsKept(Fastify({ logger: false, forceCloseConnections: "idle" }));
   server.get(HEALTH_PATH, async (_request, reply) => {
     const healthy = isHealthy();
     return reply.code(healthy ? HTTP_STATUS.ok : HTTP_STATUS.serviceUnavailable).send({ healthy });

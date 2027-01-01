@@ -19,6 +19,8 @@ import {
   type ProjectPage,
   INSTALL_RECIPES,
   containerNamesOf,
+  deliverableAnswer,
+  folderSharedWithDatabase,
   draftOf,
   imagesOf,
   isDeniedSource,
@@ -103,7 +105,12 @@ export class Installs {
     return dryRun ? HOST_DEPLOY_REFUSALS.dryRun : null;
   }
 
+  /** What is sent for a request: checked here, where it is made, against what the control plane takes. */
   async answer(request: InstallRequest): Promise<InstallAnswer> {
+    return deliverableAnswer(await this.answered(request), INSTALL_TEXT.tooMuch);
+  }
+
+  private async answered(request: InstallRequest): Promise<InstallAnswer> {
     const refusal = this.refusal();
     if (refusal !== null) return { error: refusal, draft: null, checks: [] };
     try {
@@ -297,6 +304,13 @@ export class Installs {
     const portTaken =
       published !== null && summaries.some((summary) => summary.Ports?.some((port) => port.PublicPort === published));
     const denied = spec.mounts.find((mount) => isDeniedSource(mount.source));
+    const databaseFolder = folderSharedWithDatabase(spec);
+    const mountProblem =
+      denied !== undefined
+        ? text.deniedMount(denied.source)
+        : databaseFolder !== null
+          ? text.sharedWithDatabase(databaseFolder)
+          : null;
     const place = said.get("place") ?? dirname(spec.folder);
     const available = (await files.filesystem(join(hostRoot, place)))?.availableBytes ?? null;
     const lowDisk = available !== null && available < LOW_DISK_BYTES;
@@ -337,8 +351,8 @@ export class Installs {
       { key: "disk", ok: !lowDisk, detail: lowDisk ? text.lowDisk : text.disk },
       {
         key: "mounts",
-        ok: denied === undefined,
-        detail: denied === undefined ? text.mounts : text.deniedMount(denied.source),
+        ok: mountProblem === null,
+        detail: mountProblem ?? text.mounts,
       },
     ];
   }

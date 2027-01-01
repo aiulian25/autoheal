@@ -13,6 +13,7 @@ import { hosts, jobs, users } from "../database/schema.js";
 import type { HostRow } from "../hosts/hosts-service.js";
 import type { MetricsStore } from "../inventory/metrics-store.js";
 import { bootOf, type JobsService } from "../jobs/jobs-service.js";
+import { recoveryNotice } from "./service-recovery.js";
 import { powerPhase, rebootProgress, type PowerProgressJob } from "./power-phase.js";
 
 export interface PowerDependencies {
@@ -41,6 +42,19 @@ export class PowerService {
       .get();
     if (job === undefined) return null;
     const session = this.dependencies.sshConnectionOf(host.id);
+    const notice = recoveryNotice(job.job.rebootServices, this.dependencies.clock());
+    if (notice)
+      return {
+        action: "reboot",
+        jobId: job.job.id,
+        phase: notice.overdue ? "failed" : "starting",
+        requestedAt: job.job.createdAt,
+        requestedBy: job.requestedBy ?? SYSTEM_ACTOR_LABEL,
+        lastSeenAt: this.lastSeenOf(host),
+        finishedAt: job.job.completedAt,
+        outcome: notice.message,
+        recovery: notice.message,
+      };
     return powerPhase(
       {
         ...job.job,
@@ -85,6 +99,7 @@ export class PowerService {
 
   /** Whether a reboot job's host came back or refused it, for whoever is following that very job. */
   rebootProgress(job: PowerProgressJob, host: HostRow, now: number) {
+    if (this.powerOf(host)?.recovery) return { cameBack: false, refused: false, heard: true };
     return rebootProgress(job, { boot: bootOf(host), lastSeenAt: this.lastSeenOf(host) }, now);
   }
 

@@ -21,9 +21,19 @@ const recoverySchema = z.object({
   original: z.string(),
   name: z.string(),
   snapshot: snapshotSchema.nullable(),
+  // The container this update made in the original's place, once it has: null before, and in a record from before
+  // this was kept.
+  replacement: z.string().nullable().default(null),
 });
-export type SelfUpdateRecovery = z.infer<typeof recoverySchema>;
-export type JournalledOutcome = SelfUpdateOutcome & { recovery?: SelfUpdateRecovery | null; dataRestored?: boolean };
+// As it is written: a record from before the replacement was kept has none, and reads as null.
+export type SelfUpdateRecovery = z.input<typeof recoverySchema>;
+export type JournalledOutcome = SelfUpdateOutcome & {
+  recovery?: SelfUpdateRecovery | null;
+  dataRestored?: boolean;
+  // Which update this is, one id each time an update is asked for: two to the same image, or begun in the same
+  // millisecond, or with the clock gone back between them, are still two. Null in a record from before it was kept.
+  attempt?: string | null;
+};
 
 const outcomeSchema = z.object({
   status: z.enum(SELF_UPDATE_STATUS),
@@ -37,6 +47,7 @@ const outcomeSchema = z.object({
   // Written before the database file moves and before anything starts on it: whichever control plane comes up then
   // has work in hand that its hosts may already have carried out, and must settle it rather than hand it out again.
   dataRestored: z.boolean().default(false),
+  attempt: z.string().max(SELF_UPDATE.attemptCharacters).nullable().default(null),
 });
 
 // Its own lines, kept with the outcome: what the control plane has done about it since, which the helper never writes.
@@ -105,7 +116,11 @@ export class SelfUpdateOutcomeFile {
 
   private settledFor(outcome: JournalledOutcome): boolean {
     const stored = outcomeIn(this.read());
-    return stored !== null && stored.settled && stored.startedAt === outcome.startedAt && stored.to === outcome.to;
+    if (stored === null || !stored.settled) return false;
+    const attempt = outcome.attempt ?? null;
+    // By the update it was made for where both say which; else, for records from before, by its start and target.
+    if (attempt !== null || stored.attempt !== null) return attempt === stored.attempt;
+    return stored.startedAt === outcome.startedAt && stored.to === outcome.to;
   }
 }
 

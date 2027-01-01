@@ -12,6 +12,8 @@ export const APPLICATION_BACKUPS = {
   plans: 32,
   // The newest runs the dashboard lists, across every host; one still open is listed however old.
   runsListed: 100,
+  // As many of the newest backups as the page is given, beside every one kept for recovery.
+  artifactsListed: 256,
   retained: 8,
   scheduleMinimumHours: 1,
   scheduleMaximumHours: 24 * 365,
@@ -183,6 +185,47 @@ export const applicationPlanDefinitionSchema = z
   })
   .strict();
 export type ApplicationPlanDefinition = z.infer<typeof applicationPlanDefinitionSchema>;
+
+/**
+ * What the runner hands an application-copy helper on its stdin for a restore or a drill: the identity that opens the
+ * artifact, where its SQLite file is, and which copy holds it. One contract for both ends, with a limit that holds
+ * every request an accepted plan can make: its paths at their longest, each character escaped at its widest (six
+ * bytes, as a control character is), a full identity and the last copy's index.
+ */
+export const APPLICATION_COPY_REQUEST = {
+  bytes: 8 * 1024,
+  identityCharacters: { least: 40, most: 128 },
+} as const;
+export const APPLICATION_COPY_REQUEST_TEXT = {
+  notValid: "The restore's request to its helper is not one the helper takes: nothing was stopped.",
+  tooLarge: (bytes: number) =>
+    `The restore's request to its helper would be ${bytes} bytes, past the ${APPLICATION_COPY_REQUEST.bytes} it takes: nothing was stopped.`,
+} as const;
+export const applicationCopyRequestSchema = z
+  .object({
+    identity: z
+      .string()
+      .min(APPLICATION_COPY_REQUEST.identityCharacters.least)
+      .max(APPLICATION_COPY_REQUEST.identityCharacters.most),
+    sqlite: applicationPlanDefinitionSchema.shape.sqlite,
+    index: z
+      .number()
+      .int()
+      .min(-1)
+      .max(APPLICATION_BACKUPS.mounts - 1),
+  })
+  .strict();
+export type ApplicationCopyRequest = z.infer<typeof applicationCopyRequestSchema>;
+/** The request as it is sent, or why it cannot be: never one the helper would turn away after writers stopped. */
+export function applicationCopyRequestText(request: ApplicationCopyRequest): { text: string } | { refused: string } {
+  const parsed = applicationCopyRequestSchema.safeParse(request);
+  if (!parsed.success) return { refused: APPLICATION_COPY_REQUEST_TEXT.notValid };
+  const text = JSON.stringify(parsed.data);
+  const bytes = Buffer.byteLength(text);
+  return bytes <= APPLICATION_COPY_REQUEST.bytes
+    ? { text }
+    : { refused: APPLICATION_COPY_REQUEST_TEXT.tooLarge(bytes) };
+}
 export interface ApplicationBackupPlan {
   id: string;
   hostId: string;

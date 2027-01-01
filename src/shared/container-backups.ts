@@ -169,6 +169,20 @@ export const backupManifestSchema = z
   })
   .strict();
 export type BackupManifest = z.infer<typeof backupManifestSchema>;
+
+/** A manifest as it is written to its file: the one way it is encoded, by whatever writes it. */
+export const manifestText = (manifest: BackupManifest) => JSON.stringify(manifest, null, 2);
+
+/**
+ * Why this text would not read back as this manifest, the way a list or a restore reads it, or null where it would:
+ * the same size limit and the same schema. A backup whose manifest would not read is never made: it could be neither
+ * offered nor restored.
+ */
+export function manifestUnreadable(text: string, id: string): string | null {
+  if (Buffer.byteLength(text) > CONTAINER_BACKUP.manifestBytes) return BACKUP_UNREADABLE.tooBig;
+  const parsed = backupManifestSchema.safeParse(JSON.parse(text));
+  return parsed.success && parsed.data.id === id ? null : BACKUP_UNREADABLE.notValid;
+}
 export type BackupMember = BackupManifest["members"][number];
 
 const sealedKey = z.string().min(40).max(4096);
@@ -190,6 +204,8 @@ export const backupJobSchema = z
     restoreId: z.string().regex(BACKUP_ID).nullable(),
     // The host it runs on, whose own folder its backups go in. None on a job from before hosts had one.
     hostId: z.uuid().nullable().default(null),
+    // A person's word that its data alone is to be saved where its Compose file and .env cannot be.
+    withoutComposeFiles: z.boolean().optional(),
   })
   .strict();
 export type BackupJobDetails = z.infer<typeof backupJobSchema>;
@@ -201,6 +217,7 @@ export const backupKeyAnswerSchema = z.object({ identity: z.string().min(40).max
 export const backupStartBodySchema = z.object({
   target: backupTargetSchema,
   include: z.array(z.string().max(CONTAINER_BACKUP.pathCharacters)).max(CONTAINER_BACKUP.files).default([]),
+  withoutComposeFiles: z.boolean().default(false),
 });
 export const backupRestoreBodySchema = z.object({
   target: backupTargetSchema,
@@ -234,6 +251,9 @@ export const backupPreviewSchema = z.object({
   // Containers that stop while it copies, its own and any sharing its data.
   stops: z.array(z.string()).max(CONTAINER_BACKUP.members),
   savesSettings: z.boolean(),
+  // Why its Compose file and .env cannot be saved, where it has them and they cannot be read now: a backup then saves
+  // its data only if a person says so. Null where they can be, or it has none.
+  settingsUnavailable: z.string().max(CONTAINER_BACKUP.pathCharacters).nullable().default(null),
   directory: z.string(),
   freeBytes: z.number().min(0).nullable(),
 });
@@ -273,6 +293,12 @@ export type BackupAnswer = z.infer<typeof backupAnswerSchema>;
 
 export const BACKUP_TEXT = {
   notThere: (name: string) => `${name} is not on this host any more.`,
+  manifestUnreadable: (why: string) =>
+    `Its record of what it holds would not read back (${why}), so it could be neither listed nor restored: nothing was kept, and nothing older was let go.`,
+  composeUnreadable: (why: string) =>
+    `Its Compose file and .env cannot be saved: ${why} Nothing was stopped or copied. Back up its data alone only if you mean to.`,
+  composeIncomplete: (project: string) => `${project}'s Compose file could not be read.`,
+  composeNotRead: (project: string, why: string) => `${project}'s files could not be read (${why}).`,
   protected: (name: string) => `${name} is protected, so Autoheal does not stop it.`,
   self: "Autoheal has its own database backup, and does not stop itself.",
   dryRun: "This host is in dry-run, so nothing is changed on it.",
@@ -299,6 +325,11 @@ export const BACKUP_TEXT = {
   notReady: (name: string) => `${name} did not come up in time.`,
   recordUnclear: (volumes: string) =>
     `A backup or restore left a record that cannot be read, or two that disagree. They are kept as they are, and what they name stays blocked: ${volumes}`,
+  // Nothing says what such a record held, so nothing a backup stopped is started beside it.
+  scopeUnknown: (volumes: string, waiting: string) =>
+    `A backup or restore left a record that says nothing of what it held: ${volumes}. Until it is looked at, nothing that was stopped is started again${waiting === "" ? "" : `: ${waiting}`}. Check those containers and their data, remove that record's volume, then restart Autoheal's runner.`,
+  takesOverLess: (names: string) =>
+    `An interrupted restore also holds ${names}, which this restore would not put back, so nothing was touched. Restore everything it held together.`,
   blocked: (names: string) =>
     `A restore of ${names} was interrupted, so they stay stopped rather than start on half-written data. Restore any backup to go on.`,
   backedUp: (size: string) => `Backup saved and checked: ${size}.`,

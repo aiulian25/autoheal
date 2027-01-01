@@ -40,6 +40,8 @@ export interface UpdateRunsDependencies {
 export interface ReviewedUpdate {
   fingerprint: string;
   members: readonly string[];
+  // The very container that was reviewed, where its host said: one made since under its name is another.
+  containerId?: string;
 }
 
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
@@ -52,7 +54,7 @@ const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 // Runs kept before reviews named their members hold the fingerprint alone.
 const storedReview = z.union([
   fingerprint.transform((value): ReviewedUpdate => ({ fingerprint: value, members: [] })),
-  z.object({ fingerprint, members: storedNames }),
+  z.object({ fingerprint, members: storedNames, containerId: z.string().min(1).max(128).optional() }),
 ]);
 const reviewsOf = (run: UpdateRunRow): Record<string, ReviewedUpdate> =>
   run.expectedResourcesJson === null
@@ -175,24 +177,39 @@ export class UpdateRunsService {
   }
 
   /**
+   * The containers this run has itself replaced so far: the ones it updated, and whatever their own reviews said
+   * updating them touches. Only these may be other instances now than a later review saw, by this run's doing.
+   */
+  private replacedSoFar(run: UpdateRunRow): ReadonlySet<string> {
+    const reviews = reviewsOf(run);
+    const updated = namesOf(run).slice(0, run.doneCount);
+    return new Set(updated.flatMap((name) => [name, ...(reviews[name]?.members ?? [])]));
+  }
+
+  /**
    * The fingerprint the next update must still match. The containers before it in this run were replaced by it, so
-   * the review a person made names containers that are now new instances: a fresh review that touches the very same
-   * containers, by name, stands in for it. One that touches others, or that the host cannot give, keeps the first,
-   * and the update refuses as before.
+   * a review a person made that names one of them names a container that is now a new instance: a fresh review that
+   * touches the very same containers, by name, stands in for it. Only then. A review naming none of them has nothing
+   * of this run's to explain a change, and a container that is itself another than the one reviewed was not changed
+   * by this run either: both keep the first fingerprint, as does a fresh review that touches others or that the host
+   * cannot give, and the update refuses where anything differs.
    */
   private async fingerprintFor(run: UpdateRunRow, name: string): Promise<string | undefined> {
     const reviewed = reviewsOf(run)[name];
     const topology = this.dependencies.topology;
     if (reviewed === undefined || reviewed.members.length === 0 || topology === undefined) return reviewed?.fingerprint;
+    const replaced = this.replacedSoFar(run);
+    if (!reviewed.members.some((member) => replaced.has(member))) return reviewed.fingerprint;
     const fresh = await topology.refresh(run.hostId, name);
-    const stillTheSame =
-      fresh !== null &&
-      fresh.refusals.length === 0 &&
-      sameNames(
-        fresh.members.map((member) => member.name),
-        reviewed.members,
-      );
-    return stillTheSame ? fresh.fingerprint : reviewed.fingerprint;
+    if (fresh === null || fresh.refusals.length > 0) return reviewed.fingerprint;
+    const sameMembers = sameNames(
+      fresh.members.map((member) => member.name),
+      reviewed.members,
+    );
+    const itselfNow = fresh.rolloutSafety?.sourceContainerId;
+    const itselfReplacedOutside =
+      !replaced.has(name) && reviewed.containerId !== undefined && itselfNow !== reviewed.containerId;
+    return sameMembers && !itselfReplacedOutside ? fresh.fingerprint : reviewed.fingerprint;
   }
 
   /**

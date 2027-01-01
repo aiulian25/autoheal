@@ -86,7 +86,44 @@ describe("the inventory", () => {
     expect(trimmed.reportTrimmed).toEqual(["networks", "host"]);
     expect(trimmed.health).not.toBeNull();
 
+    // Whole: it carries what was left out, its networks as a list, though an empty one.
+    await report("Alder", heartbeatWith({ networks: [] }));
+    expect((await host("Alder")).reportTrimmed).toBeNull();
+  });
+
+  // FIX-236: each section keeps its own mark until a report carries that section again.
+  it("keeps what was left out marked through reports that say nothing of it, and clears each as it comes back", async () => {
     await report("Alder", heartbeatWith());
+    await report("Alder", heartbeatWith({ networks: undefined, host: null, trimmed: ["networks", "host"] }));
+    const kept = (await host("Alder")).health;
+
+    // A report of containers alone, as one sent when a container changes: no networks, no health, nothing left out.
+    await report(
+      "Alder",
+      heartbeatWith({ networks: undefined, volumes: undefined, unusedImages: undefined, host: null }),
+    );
+    expect(await host("Alder")).toMatchObject({ reportTrimmed: ["networks", "host"], health: kept });
+
+    // Its networks come back as an empty list: that is an answer, and only the health is still the old one.
+    await report("Alder", heartbeatWith({ networks: [], host: null }));
+    expect((await host("Alder")).reportTrimmed).toEqual(["host"]);
+
+    // Another section is left out meanwhile: both are marked, in the order they are left out in.
+    await report("Alder", heartbeatWith({ volumes: undefined, host: null, trimmed: ["volumes"] }));
+    expect((await host("Alder")).reportTrimmed).toEqual(["volumes", "host"]);
+
+    await report("Alder", heartbeatWith({ volumes: undefined }));
+    expect((await host("Alder")).reportTrimmed).toEqual(["volumes"]);
+    await report("Alder", heartbeatWith({ volumes: [] }));
+    expect((await host("Alder")).reportTrimmed).toBeNull();
+  });
+
+  it("marks nothing for a report of containers alone when nothing was left out before it", async () => {
+    await report("Alder", heartbeatWith());
+    await report(
+      "Alder",
+      heartbeatWith({ networks: undefined, volumes: undefined, unusedImages: undefined, host: null }),
+    );
     expect((await host("Alder")).reportTrimmed).toBeNull();
   });
 

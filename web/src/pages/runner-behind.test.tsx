@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { API_ROUTES, apiPath, type HostView, type SessionView } from "../../../src/shared/api.js";
 import { JOB_ACTION, RUNNER_UPDATE_REPORT } from "../../../src/shared/constants.js";
+import { NAS_UPDATE_COMMAND } from "../../../src/shared/runner-install.js";
 import { RUNNER_UPDATE_COMMAND, RUNNER_UPDATE_SHOWN_MILLISECONDS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { timeAgo } from "../format.js";
 import { settingsQuery } from "../queries.js";
@@ -60,6 +61,9 @@ it("says the runner is behind and offers to update it from here, keeping the com
   expect(screen.getByText(text.runnerBehind("1.0.0+old", "1.2.0+new"))).toBeTruthy();
   expect(screen.getByRole("button", { name: text.updateRunner })).toBeTruthy();
   expect(screen.getByText(RUNNER_UPDATE_COMMAND)).toBeTruthy();
+  // FIX-230: and the one for a NAS, which may only have the older docker-compose.
+  expect(screen.getByText(text.orOnNas)).toBeTruthy();
+  expect(document.body.textContent).toContain(NAS_UPDATE_COMMAND);
 });
 
 it("asks that runner to update itself, naming no image, and says what happens next", async () => {

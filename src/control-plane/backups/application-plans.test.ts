@@ -503,6 +503,65 @@ describe("durable application backup plans", () => {
       expect(JSON.parse(said.details)).toEqual({ artifactId: pinned.id, hadData: false });
     });
 
+    // FIX-179: one kept for recovery takes no slot of the plan's count, wherever it falls among the others.
+    const pin = (artifactId: string, runId: string) =>
+      sqlite()
+        .prepare("UPDATE application_backup_artifacts SET retained_by_run_id=? WHERE id=?")
+        .run(runId, artifactId);
+    const statusOf = (artifactId: string) =>
+      (
+        sqlite().prepare("SELECT status FROM application_backup_artifacts WHERE id=?").get(artifactId) as {
+          status: string;
+        }
+      ).status;
+    const nextCapture = async (id: string) => {
+      plane.clock.now += 1000;
+      const { run, task } = await capturedBy(service(), id);
+      return { runId: run.id, artifactId: task.artifactId };
+    };
+
+    it("keeps both ordinary backups beside a newer one kept for recovery", async () => {
+      const id = await plan();
+      const first = await nextCapture(id);
+      const second = await nextCapture(id);
+      pin(second.artifactId, second.runId);
+
+      const third = await nextCapture(id);
+
+      expect([first, second, third].map(({ artifactId }) => statusOf(artifactId))).toEqual(["ready", "ready", "ready"]);
+    });
+
+    it("keeps the plan's count of ordinary backups beside an older one kept for recovery", async () => {
+      const id = await plan();
+      const first = await nextCapture(id);
+      pin(first.artifactId, first.runId);
+      const second = await nextCapture(id);
+      const third = await nextCapture(id);
+
+      const fourth = await nextCapture(id);
+
+      expect([first, second, third, fourth].map(({ artifactId }) => statusOf(artifactId))).toEqual([
+        "ready",
+        "failed",
+        "ready",
+        "ready",
+      ]);
+    });
+
+    it("is still listed, to be released, however many backups came after it", async () => {
+      const runId = await queuedThenRestored();
+      const pinned = artifactOfRun(runId);
+      const newer = sqlite().prepare(
+        "INSERT INTO application_backup_artifacts (id,plan_id,host_id,capture_run_id,key_ciphertext,recipient,status,created_at) SELECT ?,plan_id,host_id,capture_run_id,key_ciphertext,recipient,?,created_at+? FROM application_backup_artifacts WHERE id=?",
+      );
+      for (let count = 1; count <= APPLICATION_BACKUPS.artifactsListed; count += 1) {
+        newer.run(randomUUID(), "failed", count, pinned.id);
+      }
+
+      expect(artifactOfRun(runId)).toMatchObject({ retained: true, releasable: true });
+      expect(service().view().artifacts).toHaveLength(APPLICATION_BACKUPS.artifactsListed + 1);
+    });
+
     it("is not released while the run it was kept for still needs recovery", async () => {
       const { id, task } = await captured();
       // A drill its runner had taken when the database was put back: what it did is not known here.
@@ -759,6 +818,78 @@ describe("durable application backup plans", () => {
         .runs.find((item) => item.id === run.id)?.result?.message,
     ).toBe("new attempt settled");
   });
+  // FIX-144: a resume nobody collected leaves the recovery where it was, for another resume.
+  describe("a resumed recovery that its runner never collects", () => {
+    const statusOf = (runId: string) =>
+      service()
+        .view()
+        .runs.find((item) => item.id === runId)?.status;
+    const settled = (runId: string, attempt: number | undefined, artifactId: string, message: string) =>
+      service().complete(host(), { id: runId, attempt, artifactId, ok: false, message, writers: ["app"], stopped: [] });
+    const heardFromHost = () =>
+      plane.services.databaseHandle.sqlite
+        .prepare("UPDATE hosts SET last_heartbeat_at=? WHERE id=?")
+        .run(plane.clock.now, hostId);
+    // A capture collected and then lost, so it waits for a person.
+    const waitingForRecovery = async () => {
+      const run = await service().run(person(), await plan(), { operation: "capture", requestKey: randomUUID() });
+      const original = (await service().take(host()))[0]!;
+      plane.clock.now += 15 * 60000 + 1;
+      expect(statusOf(run.id)).toBe("recovery-required");
+      heardFromHost();
+      return { run, original };
+    };
+
+    it("waits for a person again once its time is up, and takes another resume as a new attempt", async () => {
+      const { run, original } = await waitingForRecovery();
+      service().resume(person(), run.id);
+      plane.clock.now += APPLICATION_BACKUPS.taskMilliseconds + 1;
+
+      expect(statusOf(run.id)).toBe("recovery-required");
+      expect(await service().take(host())).toEqual([]);
+
+      heardFromHost();
+      service().resume(person(), run.id);
+      const again = await service().take(host());
+      expect(again).toHaveLength(1);
+      expect(again[0]!.attempt).toBe(2);
+      await expect(settled(run.id, original.attempt, original.artifactId, "late old report")).rejects.toThrow(
+        "result_conflict",
+      );
+      await expect(settled(run.id, 1, original.artifactId, "the resume nobody collected")).rejects.toThrow(
+        "result_conflict",
+      );
+      await settled(run.id, again[0]!.attempt, again[0]!.artifactId, "new attempt settled");
+      expect(
+        service()
+          .view()
+          .runs.find((item) => item.id === run.id)?.result?.message,
+      ).toBe("new attempt settled");
+    });
+
+    it("waits for a person again when delivery is refused, and is handed over once", async () => {
+      const { run } = await waitingForRecovery();
+      service().resume(person(), run.id);
+      const users = plane.services.databaseHandle.sqlite;
+      users.prepare("UPDATE users SET role='viewer' WHERE id=?").run(person().userId);
+
+      expect(await service().take(host())).toEqual([]);
+      expect(statusOf(run.id)).toBe("recovery-required");
+
+      users.prepare("UPDATE users SET role='admin' WHERE id=?").run(person().userId);
+      service().resume(person(), run.id);
+      expect(await service().take(host())).toHaveLength(1);
+      expect(await service().take(host())).toEqual([]);
+    });
+
+    it("still ends a run nobody resumed as failed when its time is up", async () => {
+      const run = await service().run(person(), await plan(), { operation: "capture", requestKey: randomUUID() });
+      plane.clock.now += APPLICATION_BACKUPS.taskMilliseconds + 1;
+
+      expect(statusOf(run.id)).toBe("failed");
+    });
+  });
+
   it("refuses delivery after the requesting admin loses authority, and says so", async () => {
     const id = await plan();
     await service().run(person(), id, { operation: "capture", requestKey: randomUUID() });

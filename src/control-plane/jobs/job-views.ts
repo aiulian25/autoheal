@@ -63,9 +63,11 @@ export function jobViews(
       requestedBy: job.requestedByAgent === null ? (username ?? FORMER_USER_LABEL) : AGENT_NAMES[job.requestedByAgent],
       taskId: job.taskId,
       createdAt: job.createdAt,
+      deliveredAt: job.deliveredAt,
       completedAt: job.completedAt,
       outcome: job.outcome,
       output: job.output,
+      checkCause: job.packageCheckCause,
       packages: packagesOf(job.packagesJson),
       recoveryBackupId: job.recoveryBackupId,
       tagChange:

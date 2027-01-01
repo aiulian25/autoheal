@@ -264,26 +264,49 @@ actions:
                       preannounce: false
                     continue_on_error: true
               - stop: Answered aloud
-          # Asked aloud and not answered: heard, and a phone gets the buttons.
-          - *heard
+          # Asked aloud, and something was heard that is no answer: it was said, so it is heard, and a phone gets the
+          # buttons.
+          - if:
+              - condition: template
+                value_template: "{{ answer is defined }}"
+            then:
+              - *heard
+              - if:
+                  - condition: template
+                    value_template: "{{ phone != '' }}"
+                then:
+                  # A send that fails ends the run: nothing after it depends on it.
+                  - &ask_on_phone
+                    action: "{{ notify }}"
+                    data:
+                      title: Autoheal
+                      message: "{{ trigger.json.text }}"
+                      data:
+                        tag: "autoheal-{{ trigger.json.id }}"
+                        actions:
+                          - action: "AUTOHEAL_YES_{{ trigger.json.code }}"
+                            title: "{{ restart_button if trigger.json.kind == 'reboot' else yes_button }}"
+                          - action: "AUTOHEAL_NO_{{ trigger.json.code }}"
+                            title: !input no_button
+              - stop: Asked aloud
+          # Nothing came back: nobody made a sound, or the satellite failed before a word, and nothing here tells the
+          # two apart. So nothing says it was heard. A phone gets the buttons, and it is heard only once the phone took
+          # it: a send that fails ends the run without it, and Autoheal sends the message again later. With no phone
+          # it waits, as one not said aloud does.
           - if:
               - condition: template
                 value_template: "{{ phone != '' }}"
             then:
-              # A send that fails ends the run: nothing after it depends on it.
-              - &ask_on_phone
-                action: "{{ notify }}"
-                data:
-                  title: Autoheal
-                  message: "{{ trigger.json.text }}"
-                  data:
-                    tag: "autoheal-{{ trigger.json.id }}"
-                    actions:
-                      - action: "AUTOHEAL_YES_{{ trigger.json.code }}"
-                        title: "{{ restart_button if trigger.json.kind == 'reboot' else yes_button }}"
-                      - action: "AUTOHEAL_NO_{{ trigger.json.code }}"
-                        title: !input no_button
-          - stop: Asked aloud
+              - *ask_on_phone
+              - *heard
+              - stop: Asked on the phone
+          - &later
+            action: input_text.set_value
+            target:
+              entity_id: !input answer_box
+            data:
+              value: "autoheal later {{ trigger.json.id }} {{ now().timestamp() | int }}"
+          - stop: Not known to be heard
       # Said aloud, then heard, whatever the phone does next. An announcement that fails ends this part alone: the run
       # goes on below as for a message not said aloud now, to the phone, or to what waits without one. Nothing is
       # heard until one of them takes it.
@@ -333,8 +356,4 @@ actions:
       - *show_here
       - *heard
       - stop: Reply shown in Home Assistant
-  - action: input_text.set_value
-    target:
-      entity_id: !input answer_box
-    data:
-      value: "autoheal later {{ trigger.json.id }} {{ now().timestamp() | int }}"
+  - *later

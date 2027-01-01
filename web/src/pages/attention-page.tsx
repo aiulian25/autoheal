@@ -22,6 +22,7 @@ import {
   boardQuery,
   containersQuery,
   enrolledHostsQuery,
+  hostPackageSummariesQuery,
   hostPackagesQuery,
   ollamaServersQuery,
   overviewQuery,
@@ -46,7 +47,16 @@ export function AttentionPage() {
   const hosts = useQuery(enrolledHostsQuery);
   const containers = useQuery(containersQuery);
   const overview = useQuery(overviewQuery);
-  const packages = useQueries({ queries: (hosts.data ?? []).map((host) => hostPackagesQuery(host.id)) });
+  const summaries = useQuery(hostPackageSummariesQuery);
+  // A host's package list is read only where its counts offer something or it needs a reboot: what is listed here.
+  // Those it only lists apart are counted on its own page, and are nothing to tick or hand over. Should the counts not
+  // be read, every host is read as before.
+  const detailed = (hosts.data ?? []).filter((host) => {
+    if (summaries.isError) return true;
+    const summary = summaries.data?.get(host.id);
+    return summary !== undefined && (summary.counts.offered > 0 || summary.rebootNeeded);
+  });
+  const packages = useQueries({ queries: detailed.map((host) => hostPackagesQuery(host.id)) });
   const selection = useSelection();
   const handOver = useHandOver();
   // How many the agent took last, said until the next hand-over.
@@ -72,7 +82,7 @@ export function AttentionPage() {
   // Null until Home Assistant is set up in Settings.
   const home = overview.data?.homeAssistant ?? null;
   const packageViews = new Map(
-    hosts.data.flatMap((host, index): [string, HostPackagesView][] => {
+    detailed.flatMap((host, index): [string, HostPackagesView][] => {
       const view = packages[index]?.data;
       return view === undefined ? [] : [[host.id, view]];
     }),

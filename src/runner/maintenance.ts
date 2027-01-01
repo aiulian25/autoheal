@@ -6,6 +6,8 @@ import {
   type MaintenancePolicy,
 } from "../shared/maintenance.js";
 
+const POLICY_UNAVAILABLE = "policy-unavailable";
+
 /** A short policy lease: offline/restarted runners cannot assume no maintenance was requested. */
 export class MaintenanceGate {
   private valid = false;
@@ -25,6 +27,15 @@ export class MaintenanceGate {
   /** Whether the latest policy from the control plane was taken: until one is, every automatic action is refused. */
   get ready() {
     return this.valid;
+  }
+  /**
+   * Whether that policy can still be acted on now: taken, and no older than a policy may be. One past its time holds
+   * every container, as none at all does, until a report brings another.
+   */
+  get fresh() {
+    const elapsed = this.monotonic() - this.receivedAt;
+    const drift = this.wall() - this.wallAt - elapsed;
+    return maintenanceGuardReason(this.policy, this.valid, elapsed, drift, "") !== POLICY_UNAVAILABLE;
   }
   apply(value: unknown) {
     this.valid = false;

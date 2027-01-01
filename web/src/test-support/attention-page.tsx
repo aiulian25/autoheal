@@ -5,6 +5,9 @@ import { expect, vi } from "vitest";
 import {
   API_ROUTES,
   apiPath,
+  countPackages,
+  type HostPackageSummaryView,
+  type HostPackagesView,
   type AgentDispatchRequest,
   type BoardView,
   type ContainerView,
@@ -191,6 +194,19 @@ export const TIKA = waitingImage("tika", {
   update: { status: "current", checkedAt: Date.now(), policy: "ask", remote: null, reason: null },
 });
 
+// The counts the server gives for a host's package view, as its summaries route counts them.
+export function summaryOf(hostId: string, view: Partial<HostPackagesView>): HostPackageSummaryView {
+  return {
+    hostId,
+    revision: view.revision ?? 0,
+    checkedAt: view.checkedAt ?? 0,
+    coverage: view.coverage ?? null,
+    counts: countPackages(view.packages ?? [], view.keptBack ?? []),
+    forPerson: view.forPerson?.length ?? 0,
+    rebootNeeded: view.rebootRequired === true && view.rebootUnconfirmed !== true,
+  };
+}
+
 export function serve(
   shown: BoardView = board,
   overview: unknown = { homeAssistant: null },
@@ -205,6 +221,7 @@ export function serve(
     [API_ROUTES.containers]: [QUANTUM, waitingImage("radicale"), TIKA],
     [API_ROUTES.hostUpdateSettings]: { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" },
     [apiPath(API_ROUTES.hostPackages, { hostId: "h1" })]: packages,
+    [API_ROUTES.hostPackageSummaries]: [summaryOf("h1", packages as Partial<HostPackagesView>)],
     [API_ROUTES.ollama]: { reachable: true, model: "qwen3:30b-a3b" },
     [API_ROUTES.ollamaServers]: { extras: [], reviewServerId: null },
     [RUNS]: null,

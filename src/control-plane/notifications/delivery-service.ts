@@ -7,6 +7,7 @@ import {
   NOTIFICATION_KINDS,
   TASK_RESOURCE,
   type NotificationKind,
+  type TaskPriority,
 } from "../../shared/constants.js";
 import {
   DELIVERY_ATTEMPT_LIMIT,
@@ -176,47 +177,82 @@ export class DeliveryService {
         context.resourceId &&
         (context.resolved || context.kind === "task_resolved" || context.kind === "incident_cleared")
       ) {
-        const older = this.database
-          .select({ id: notificationEvents.id })
-          .from(notificationEvents)
-          .where(
-            and(
-              eq(notificationEvents.resourceKind, context.resourceKind),
-              eq(notificationEvents.resourceId, context.resourceId),
-              ne(notificationEvents.id, id),
-              isNull(notificationEvents.acknowledgedAt),
-            ),
-          )
-          .all();
-        if (older.length) {
-          this.database
-            .update(notificationEvents)
-            .set({ escalated: true, escalateAt: null })
-            .where(
-              inArray(
-                notificationEvents.id,
-                older.map(({ id }) => id),
-              ),
-            )
-            .run();
-          // Waiting, or on its way now: one on its way cannot be called back, but is not sent again whatever it meets.
-          this.database
-            .update(notificationDeliveries)
-            .set({ status: "cancelled", nextAttemptAt: null })
-            .where(
-              and(
-                inArray(
-                  notificationDeliveries.eventId,
-                  older.map(({ id }) => id),
-                ),
-                inArray(notificationDeliveries.status, ["queued", "sending"]),
-              ),
-            )
-            .run();
-        }
+        this.withdraw(context.resourceKind, context.resourceId, id);
       }
     });
     return id;
+  }
+
+  /**
+   * What is over is not told as news: every alert about this thing that still waits, or is on its way, is called off,
+   * and none of them escalates. By itself, whether or not anything is then said of its ending: an ending too small
+   * to announce, or one the queue has no room for, still ends what waited. `except` is the word of the ending itself.
+   * What was already sent stays as it was, as history.
+   */
+  /** The newest alert of this kind about this thing, when and how loud; null where there was none. */
+  lastAbout(
+    resourceKind: DeliveryContext["resourceKind"],
+    resourceId: string,
+    kind: DeliveryContext["kind"],
+  ): { createdAt: number; priority: TaskPriority } | null {
+    return (
+      this.database
+        .select({ createdAt: notificationEvents.createdAt, priority: notificationEvents.priority })
+        .from(notificationEvents)
+        .where(
+          and(
+            eq(notificationEvents.resourceKind, resourceKind),
+            eq(notificationEvents.resourceId, resourceId),
+            eq(notificationEvents.kind, kind),
+          ),
+        )
+        .orderBy(desc(notificationEvents.createdAt))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  /** Whether nothing of an alert has gone anywhere yet: still withdrawable as a whole, as through quiet hours. */
+  unsent(eventId: string): boolean {
+    const deliveries = this.database
+      .select({ status: notificationDeliveries.status, attempts: notificationDeliveries.attempts })
+      .from(notificationDeliveries)
+      .where(eq(notificationDeliveries.eventId, eventId))
+      .all();
+    return deliveries.length > 0 && deliveries.every(({ status, attempts }) => status === "queued" && attempts === 0);
+  }
+
+  withdraw(resourceKind: DeliveryContext["resourceKind"], resourceId: string, except: string | null = null) {
+    const older = this.database
+      .select({ id: notificationEvents.id })
+      .from(notificationEvents)
+      .where(
+        and(
+          eq(notificationEvents.resourceKind, resourceKind),
+          eq(notificationEvents.resourceId, resourceId),
+          except === null ? undefined : ne(notificationEvents.id, except),
+          isNull(notificationEvents.acknowledgedAt),
+        ),
+      )
+      .all()
+      .map(({ id }) => id);
+    if (older.length === 0) return;
+    this.database
+      .update(notificationEvents)
+      .set({ escalated: true, escalateAt: null })
+      .where(inArray(notificationEvents.id, older))
+      .run();
+    // Waiting, or on its way now: one on its way cannot be called back, but is not sent again whatever it meets.
+    this.database
+      .update(notificationDeliveries)
+      .set({ status: "cancelled", nextAttemptAt: null })
+      .where(
+        and(
+          inArray(notificationDeliveries.eventId, older),
+          inArray(notificationDeliveries.status, ["queued", "sending"]),
+        ),
+      )
+      .run();
   }
   private queue(eventId: string, channel: NotificationKind, stage: number, due: number) {
     const config = this.channels()[channel];

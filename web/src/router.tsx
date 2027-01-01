@@ -1,10 +1,12 @@
 import { useLegacyBrowserPreferences } from "./legacy-browser-preferences.js";
-import { lazy, Suspense, type ComponentType, type ReactNode } from "react";
+import { ApiError, UnreadableAnswerError } from "./api-client.js";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, lazy, Suspense, type ComponentType, type ReactNode } from "react";
 import { Navigate, Outlet, createBrowserRouter, type RouteObject } from "react-router";
 import { ErrorNotice, Loading } from "./components/common.js";
 import { Layout } from "./components/layout.js";
 import { RouteError } from "./components/route-error.js";
-import { PATHS } from "./constants.js";
+import { PATHS, SESSION_QUERY_KEY, TEXT } from "./constants.js";
 import { NotFoundPage } from "./pages/not-found-page.js";
 import { oneTimeHandoff, requiredStep, useSession } from "./session.js";
 
@@ -36,8 +38,52 @@ const AccountPage = pageFrom(() => import("./pages/account-page.js"), "AccountPa
 const SettingsPage = pageFrom(() => import("./pages/settings-page.js"), "SettingsPage");
 const PromptPage = pageFrom(() => import("./pages/prompt-page.js"), "PromptPage");
 
+// How often a session answer that could not be read is asked for again unasked: one cut off on the way is gone by
+// then, and one that stays unreadable is left to the person, with the way to ask again.
+const UNREADABLE_SESSION_RETRIES = 3;
+
 function SessionBoundary() {
   const session = useSession();
+  const client = useQueryClient();
+  const attempts = useRef(0);
+  const { error, isFetching, refetch } = session;
+  const unreachable = error instanceof TypeError || (error instanceof ApiError && error.status >= 500);
+  const unreadable = error instanceof UnreadableAnswerError;
+  const transient = unreachable || (unreadable && attempts.current < UNREADABLE_SESSION_RETRIES);
+  useEffect(() => {
+    if (!error && attempts.current) {
+      attempts.current = 0;
+      void client.invalidateQueries({ predicate: (q) => q.queryKey[0] !== SESSION_QUERY_KEY[0] });
+    }
+    if (!transient || isFetching) return;
+    const timer = window.setTimeout(
+      () => {
+        void refetch();
+      },
+      Math.min(30000, 2000 * 2 ** Math.min(attempts.current++, 4)),
+    );
+    return () => window.clearTimeout(timer);
+  }, [client, error, isFetching, refetch, transient]);
+  if (transient)
+    return (
+      <main>
+        <p role="status">{TEXT.sessionRead.reconnecting}</p>
+        <button disabled={isFetching} onClick={() => void refetch()}>
+          {TEXT.sessionRead.retryNow}
+        </button>
+      </main>
+    );
+  // Still unreadable after its tries: said as it is, and asked again only at a person's word. Only this read is ever
+  // repeated, never anything a person did.
+  if (unreadable)
+    return (
+      <main>
+        <ErrorNotice error={error} />
+        <button disabled={isFetching} onClick={() => void refetch()}>
+          {TEXT.sessionRead.retryNow}
+        </button>
+      </main>
+    );
   if (session.isPending) {
     return <Loading />;
   }

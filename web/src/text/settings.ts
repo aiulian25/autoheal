@@ -1,3 +1,4 @@
+import type { PackageCheckEvery, PackageNoticeMode } from "../../../src/shared/constants.js";
 import { API_ROUTES, type DataKind, type WidgetView } from "../../../src/shared/api.js";
 import {
   type AnyKeyScope,
@@ -248,6 +249,8 @@ export const SETTINGS_TEXT = {
       explanation: "Each day Autoheal removes finished records older than their window. The audit log is kept whole.",
       cleaned: "cleaned up",
       removed: (count: string) => `${count} removed`,
+      unfinished: (kinds: number) =>
+        `${kinds} ${kinds === 1 ? "kind" : "kinds"} not finished, tried again at the next clean-up`,
       notCleaned: "not cleaned up since the dashboard started",
       window: (days: number) => `${days} days`,
       keptWhole: "kept whole",
@@ -276,6 +279,29 @@ export const SETTINGS_TEXT = {
       securityOnTheirOwn: "security fixes on their own",
       securityWaits: "security fixes wait",
       sameTimes: "From and To must be different times: a window that ends when it starts never opens.",
+      // How often each online host's package sources are refreshed, apart from when packages are installed.
+      checkEvery: "Check for package updates",
+      checkEveryWhy:
+        "Besides the night, each online host's package lists are refreshed this often, each host a little apart. Nothing is installed outside the window above.",
+      checkEveryOptions: {
+        nightly: "At night only",
+        "30m": "Every 30 minutes",
+        "1h": "Every hour",
+        "3h": "Every 3 hours",
+      } satisfies Record<PackageCheckEvery, string>,
+      shortCheckEvery: (every: string) => `checks ${every.toLowerCase()}`,
+      // What a person is told of new updates besides the tasks, on the notification channels set up below.
+      notices: "Tell me of new package updates",
+      noticeOptions: {
+        tasks: "By their tasks alone",
+        security: "New security fixes",
+        all: "Every new update",
+      } satisfies Record<PackageNoticeMode, string>,
+      noticesWhy:
+        "One message for each new batch on a host, sent the way alerts go. What already waits is not told again, nor the same version twice.",
+      // What waits now, when notices are on: none of it is told, only what comes after.
+      waitingNow: (updates: number, security: number, hosts: number) =>
+        `Waiting now: ${updates} ${updates === 1 ? "update" : "updates"} on ${hosts} ${hosts === 1 ? "host" : "hosts"}, ${security} security. These are not told; only what comes after.`,
     },
     always: {
       title: "Always running",

@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { APT_LOCK_PREFLIGHT, APT_PREFLIGHT } from "./package-units.js";
 import { describe, expect, it } from "vitest";
 import {
   HOST_PACKAGE_CHECK_SCRIPTS,
@@ -8,7 +10,7 @@ import {
   HOST_PACKAGE_WRAPPER,
   SYSTEMD,
 } from "../shared/constants.js";
-import { packageUnit, verbFits } from "./package-units.js";
+import { packageCommand, packageUnit, verbFits } from "./package-units.js";
 
 const JOB = "0b8c3c5e-6a52-4f7e-9d3c-2f6d7a1b9e10";
 const LOG = `/var/log/autoheal/${JOB}-check.log`;
@@ -72,6 +74,10 @@ describe("the transient unit for a package job", () => {
 
   it("upgrades only the named packages, keeping config files their owner changed", () => {
     expect(commandOf(packageUnit("apt", "upgrade", JOB, ["openssl", "libc6:i386"]))).toEqual([
+      "/bin/sh",
+      "-c",
+      APT_PREFLIGHT,
+      "autoheal",
       "/usr/bin/apt-get",
       "-q",
       "-y",
@@ -110,6 +116,10 @@ describe("the transient unit for a package job", () => {
 
   it("removes what nothing needs any more, old kernels included", () => {
     expect(commandOf(packageUnit("apt", "autoremove", JOB, []))).toEqual([
+      "/bin/sh",
+      "-c",
+      APT_PREFLIGHT,
+      "autoheal",
       "/usr/bin/apt-get",
       "-q",
       "-y",
@@ -121,12 +131,92 @@ describe("the transient unit for a package job", () => {
   });
 
   it("reboots through its own script, which asks Proxmox about backups first", () => {
-    expect(commandOf(packageUnit("apt", "reboot", JOB, []))).toEqual(["/bin/sh", "-c", HOST_PACKAGE_REBOOT_SCRIPT]);
+    expect(commandOf(packageUnit("apt", "reboot", JOB, []))).toEqual([
+      "/bin/sh",
+      "-c",
+      APT_PREFLIGHT,
+      "autoheal",
+      "/bin/sh",
+      "-c",
+      HOST_PACKAGE_REBOOT_SCRIPT,
+    ]);
     expect(HOST_PACKAGE_REBOOT_SCRIPT).toMatch(/--typefilter vzdump[\s\S]*systemctl reboot$/);
   });
 
   it("keeps the command out of the wrapper script, so nothing a job names can become shell code", () => {
     expect(HOST_PACKAGE_WRAPPER).toContain('exec "$@"');
     expect(HOST_PACKAGE_WRAPPER).not.toMatch(/apt|dpkg/);
+  });
+});
+
+it("refuses a changed or unverifiable dpkg state at execution without invoking the action", () => {
+  for (const mock of ["echo half-configured", "return 1", ":"]) {
+    const script = "dpkg(){ " + mock + "; }; lslocks(){ :; }; " + APT_PREFLIGHT;
+    const result = spawnSync("/bin/sh", ["-c", script, "test", "echo", "ran"], { encoding: "utf8" });
+    expect(result.status).toBe(mock === ":" ? 0 : 3);
+    expect(result.stdout.includes("ran")).toBe(mock === ":");
+  }
+});
+
+// FIX-258: a person's reboot asked again despite half-installed packages is held only by a busy dpkg.
+describe("the reboot a person asked for despite half-installed packages", () => {
+  const ran = (preflight: string, dpkg: string, locks: string) =>
+    spawnSync("/bin/sh", ["-c", `dpkg(){ ${dpkg}; }; lslocks(){ ${locks}; }; ${preflight}`, "test", "echo", "ran"], {
+      encoding: "utf8",
+    });
+
+  it("goes ahead with a half-configured kernel module, or an unrelated one, where the usual check refuses", () => {
+    for (const audit of [
+      "echo linux-modules-nvidia-580-7.0.0-56-generic half-configured",
+      "echo alder-tools half-configured",
+    ]) {
+      expect(ran(APT_PREFLIGHT, audit, ":").status).toBe(3);
+      const despite = ran(APT_LOCK_PREFLIGHT, audit, ":");
+      expect([despite.status, despite.stdout.trim()]).toEqual([0, "ran"]);
+    }
+  });
+
+  it("is still refused while dpkg is at work", () => {
+    const busy = ran(APT_LOCK_PREFLIGHT, ":", "echo /var/lib/dpkg/lock-frontend");
+    expect([busy.status, busy.stdout.trim()]).toEqual([3, "dpkg is busy."]);
+  });
+
+  it("reboots a clean host as before", () => {
+    expect(ran(APT_LOCK_PREFLIGHT, ":", ":").stdout.trim()).toBe("ran");
+  });
+
+  it("is run as that check only when its word comes first, and on apt alone", () => {
+    expect(commandOf(packageUnit("apt", "reboot", JOB, ["--despite-half-installed"]))).toEqual([
+      "/bin/sh",
+      "-c",
+      APT_LOCK_PREFLIGHT,
+      "autoheal",
+      "/bin/sh",
+      "-c",
+      HOST_PACKAGE_REBOOT_SCRIPT,
+    ]);
+    expect(commandOf(packageUnit("dnf", "reboot", JOB, ["--despite-half-installed"]))).toEqual([
+      "/bin/sh",
+      "-c",
+      HOST_PACKAGE_REBOOT_SCRIPT,
+    ]);
+  });
+});
+
+// HPU-004: a check of the lists the host already has: the same reading, no refresh, marked so.
+describe("a check of the lists as another updater left them", () => {
+  it("reads as a check does, without refreshing, and says it is such a check", () => {
+    const [, , script] = packageCommand("apt", "rescan", []);
+    expect(script).toContain("== rescan");
+    expect(script).toContain("apt-get -s -o Debug::NoLocking=1 upgrade");
+    expect(script).toContain("apt list --upgradable");
+    expect(script).not.toContain(" update");
+    expect(HOST_PACKAGE_CHECK_SCRIPTS.apt).toContain(" update");
+  });
+
+  it("is apt's alone: dnf has none", () => {
+    expect(verbFits("apt", "rescan")).toBe(true);
+    expect(verbFits("dnf", "rescan")).toBe(false);
+    expect(() => packageCommand("dnf", "rescan", [])).toThrow("dnf has no rescan");
   });
 });

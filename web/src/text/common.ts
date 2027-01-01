@@ -19,6 +19,8 @@ export const COMMON_TEXT = {
   no: "No",
   // A name asked for in place, where a dialog used to ask.
   askInPlace: { save: "Save", cancel: "Cancel" },
+  // While who is signed in cannot be read: asked again by itself, and at once at a person's word.
+  sessionRead: { reconnecting: "Dashboard temporarily unavailable. Reconnecting…", retryNow: "Retry now" },
   // A page's cards, pinned first or hidden by a person: in this browser alone, or with the account on a host's page.
   arrange: {
     start: "Arrange cards",

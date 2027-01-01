@@ -287,6 +287,9 @@ const CONFIG_PATTERN = /^(\S+)\s+([0-9a-f]{16,})\s*$/;
 export class Stacks {
   // A second change while one is under way is refused, not queued: the asker may have given up by its turn.
   private readonly changing = new Set<string>();
+  // Stacks whose files may be part old and part new: a save that could not be finished or put back. Nothing may go on
+  // as if the files were untouched until a recovery has put them right.
+  private readonly unsettled = new Set<string>();
   // Never leaves this runner: what a reported revision is keyed with.
   private readonly driftKey = randomBytes(DRIFT_KEY_BYTES);
   private driftReport: StackDriftReport | null = null;
@@ -334,17 +337,26 @@ export class Stacks {
     const { hostScript } = this.dependencies;
     const mark = `AUTOHEAL-${randomUUID()}`;
     const journal = await hostScript(readJournalScript(stack.folder, mark), READ_TIMEOUT_MILLISECONDS);
-    if (journal.exitCode !== 0) return STACK_OUTCOMES.unfinishedSave(tail(journal.output));
+    const notPutRight = (detail: string) => {
+      this.unsettled.add(stack.project);
+      return STACK_OUTCOMES.unfinishedSave(detail);
+    };
+    if (journal.exitCode !== 0) return notPutRight(tail(journal.output));
     const text = journal.output.split(`${mark}\n`)[1];
-    if (text === undefined) return null;
+    if (text === undefined) {
+      this.unsettled.delete(stack.project);
+      return null;
+    }
     const isOurs = (path: string) =>
       !path.split("/").includes("..") &&
       (isInside(path, stack.folder) || stack.composeFiles.includes(path) || stack.environmentFile === path);
     const entries = parseJournal(text, isOurs);
-    if (entries === null) return STACK_OUTCOMES.unfinishedSave(STACK_OUTCOMES.journalNotOurs);
+    if (entries === null) return notPutRight(STACK_OUTCOMES.journalNotOurs);
     const recovered = await hostScript(recoveryScript(stack.folder, entries), READ_TIMEOUT_MILLISECONDS);
-    if (recovered.exitCode === EXIT_NOT_INSIDE) return STACK_OUTCOMES.unfinishedSave(STACK_OUTCOMES.journalNotOurs);
-    return recovered.exitCode === 0 ? null : STACK_OUTCOMES.unfinishedSave(tail(recovered.output));
+    if (recovered.exitCode === EXIT_NOT_INSIDE) return notPutRight(STACK_OUTCOMES.journalNotOurs);
+    if (recovered.exitCode !== 0) return notPutRight(tail(recovered.output));
+    this.unsettled.delete(stack.project);
+    return null;
   }
 
   /** The last look at how stacks differ from their files; null where none could be taken. */
@@ -706,7 +718,7 @@ export class Stacks {
       ({ path, hash }) => (latest.files?.files.find((file) => file.path === path)?.hash ?? null) !== hash,
     );
     if (moved !== undefined) return refused(STACK_OUTCOMES.changedMeanwhile(relativeTo(stack.folder, moved.path)));
-    return this.commit({
+    return this.commit(stack, {
       folder: stack.folder,
       writes: edited.map(({ path, text }) => ({ path, text })),
       forgetPrevious: latest.files.files
@@ -720,7 +732,7 @@ export class Stacks {
     const read = await this.read(stack);
     const kept = (read.files?.files ?? []).filter((file) => file.hasPrevious);
     if (kept.length === 0) return refused(STACK_OUTCOMES.nothingKept);
-    return this.commit({
+    return this.commit(stack, {
       folder: stack.folder,
       writes: kept.map(({ path }) => ({ path, copyOf: `${path}${PREVIOUS_SUFFIX}` })),
       forgetPrevious: [],
@@ -728,9 +740,12 @@ export class Stacks {
     });
   }
 
-  private async commit(commit: StackCommit): Promise<StackAnswer> {
+  private async commit(stack: Stack, commit: StackCommit): Promise<StackAnswer> {
     const written = await this.dependencies.hostScript(commitScript(commit), READ_TIMEOUT_MILLISECONDS);
-    if (written.exitCode === EXIT_BLOCKED) return refused(STACK_OUTCOMES.unfinishedSave(tail(written.output)));
+    if (written.exitCode === EXIT_BLOCKED) {
+      this.unsettled.add(stack.project);
+      return refused(STACK_OUTCOMES.unfinishedSave(tail(written.output)));
+    }
     if (written.exitCode !== 0) return refused(STACK_OUTCOMES.notWritten(tail(written.output)));
     // The page reads the files again itself: one trip fewer to a host where each starts a helper container.
     return { error: null };
@@ -809,16 +824,20 @@ export class Stacks {
       const kilobytes = line === undefined ? Number.NaN : Number.parseInt(line, 10);
       return Number.isNaN(kilobytes) ? null : kilobytes * BYTES_PER_KILOBYTE;
     };
+    const volumes = (await this.dependencies.docker.volumes(`${COMPOSE_PROJECT_LABEL}=${stack.project}`)).map(
+      ({ Name }) => Name,
+    );
+    // Compose removes every volume and every folder goes, listed or not: more than a review can show is not removed.
+    const pastReview = data.length > STACK_LIMITS.files || volumes.length > STACK_LIMITS.volumes;
     const facts: StackRemovalFacts = {
       containers: stack.members.map(nameOf),
       networks: [...ownNames],
       sharedNetworks: [...on].filter((name) => !ownNames.has(name)),
-      data: data.map((path) => ({ path, sizeBytes: sizeOf(path) })),
+      data: data.slice(0, STACK_LIMITS.files).map((path) => ({ path, sizeBytes: sizeOf(path) })),
       kept,
       outside: sources.filter((source) => !isInside(source, stack.folder)),
-      volumes: (await this.dependencies.docker.volumes(`${COMPOSE_PROJECT_LABEL}=${stack.project}`))
-        .map(({ Name }) => Name)
-        .slice(0, STACK_LIMITS.volumes),
+      volumes: volumes.slice(0, STACK_LIMITS.volumes),
+      dataNotRemovable: pastReview ? STACK_OUTCOMES.removalTooMuch(stack.project, data.length, volumes.length) : null,
     };
     return { error: null, removal: facts };
   }
@@ -897,11 +916,15 @@ export class Stacks {
     }
     const stack = await this.stackOf(project);
     if (stack === null) return { written: false, reason: STACK_OUTCOMES.notCompose(project) };
-    return this.whileChanging(
+    const write = await this.whileChanging(
       stack,
       (reason): SettingsWrite => ({ written: false, reason }),
       () => this.writeSettings(name, wanted, details, stack, service),
     );
+    if (write.written || !this.unsettled.has(project)) return write;
+    // Its files may hold part of a change: said as a failure, so nothing changes the container beside them.
+    const outcome = STACK_OUTCOMES.settingsHeld(name, write.reason ?? STACK_OUTCOMES.unfinishedSave(""));
+    return { written: true, result: { succeeded: false, outcome } };
   }
 
   private async writeSettings(
@@ -1487,6 +1510,10 @@ export class Stacks {
     const heldBack = bringsUp ? await this.pullRefusal(stack, reconciled, action === JOB_ACTION.stackRebuild) : null;
     if (heldBack !== null) return didNotRun(heldBack);
     const facts = action === JOB_ACTION.stackRemove && details.removeData ? await this.removalFacts(stack) : null;
+    // With no look at what would go, or more than a look can hold, nothing destructive runs.
+    if (facts !== null && facts.removal == null) return didNotRun(STACK_OUTCOMES.removalNotReviewed(stack.project));
+    const notRemovable = facts?.removal?.dataNotRemovable ?? null;
+    if (notRemovable !== null) return didNotRun(notRemovable);
     const beyond = facts?.removal == null ? [] : beyondReview(facts.removal, details.reviewed);
     if (beyond.length > 0) return didNotRun(STACK_OUTCOMES.removalChanged(stack.project, beyond.join(", ")));
     // Each folder is tried, and one that will not go is said and counted: a later one going does not hide it.

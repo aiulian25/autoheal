@@ -391,7 +391,15 @@ export function HostDials({ host }: { host: HostView }) {
       {host.health !== null && host.health.disks.length === 0 && (
         <p className="muted small">{TEXT.hosts.hostRootHint}</p>
       )}
-      {host.health?.gpuNotGiven === true && <GpuNotGiven />}
+      {host.health?.gpuNotGiven === true &&
+        (host.kind === "local" ? (
+          <p role="status">
+            NVIDIA telemetry unavailable. Keep the dashboard independent of the GPU. Use a separate runner for GPU
+            monitoring.
+          </p>
+        ) : (
+          <GpuNotGiven />
+        ))}
     </section>
   );
 }

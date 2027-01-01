@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HOST_PACKAGE_OUTCOMES, type HostPackagesSetting } from "../shared/constants.js";
-import type { HostJob } from "../shared/protocol.js";
+import { jobResultSchema, type HostJob, type JobResult } from "../shared/protocol.js";
 import type { ContainerSummary } from "./docker-client.js";
 import { LOCAL_HOST_FILES, type HostFiles } from "./host-files.js";
-import { HostPackageJobs } from "./host-package-jobs.js";
+import { HostPackageJobs, fitted } from "./host-package-jobs.js";
 import type { ContainerDetails } from "./incident-report.js";
 import { RemedyGuard } from "./remedy-guard.js";
 
@@ -81,6 +81,59 @@ interface Scenario {
   // How the host's files are read; its folder under the test's root unless given.
   files?: HostFiles;
 }
+
+describe("a package job's result, weighed before it is kept", () => {
+  const LIMIT = 1024 * 1024;
+  const weight = (result: JobResult) => Buffer.byteLength(JSON.stringify(result));
+  const update = (index: number, summary: string) => ({
+    name: `package-${index}`,
+    installed: "1.0-1",
+    candidate: "1.0-2",
+    origins: [],
+    summary,
+  });
+  const checkOf = (summary: string, output: string | null = null): JobResult => ({
+    succeeded: true,
+    outcome: "Checked.",
+    output,
+    packages: {
+      refreshed: true,
+      refreshProblem: null,
+      needsRepair: false,
+      upgradable: Array.from({ length: 1000 }, (_, index) => update(index, summary)),
+      keptBack: Array.from({ length: 1000 }, (_, index) => update(index + 1000, summary)),
+      removable: [],
+      rebootRequired: null,
+    },
+  });
+
+  it("is left whole where it fits", () => {
+    const small = checkOf("A short line.");
+    expect(fitted(small)).toBe(small);
+  });
+
+  it("loses its packages' descriptions, and not one package, where that makes it fit", () => {
+    // Three bytes a character: over what the control plane takes with them, well under without.
+    const heavy = checkOf("\u20ac".repeat(200));
+    expect(weight(heavy)).toBeGreaterThan(LIMIT);
+
+    const sent = fitted(heavy);
+
+    expect(weight(sent)).toBeLessThan(LIMIT);
+    expect(sent.succeeded).toBe(true);
+    expect(sent.packages!.upgradable.map(({ name }) => name)).toEqual(
+      heavy.packages!.upgradable.map(({ name }) => name),
+    );
+    expect(sent.packages!.keptBack).toHaveLength(1000);
+    expect(sent.packages!.upgradable.every((each) => each.summary === undefined)).toBe(true);
+  });
+
+  it("says it was too large, as a failure with no list, where nothing left out makes it fit", () => {
+    const sent = fitted(checkOf("x", "\u20ac".repeat(400_000)));
+
+    expect(sent).toEqual({ succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.tooLargeToReport, output: null });
+  });
+});
 
 describe("package jobs on the runner's host", () => {
   let hostRoot: string;
@@ -237,6 +290,31 @@ describe("package jobs on the runner's host", () => {
 
     expect(result.outcome).toBe("Refused: repairing is for dpkg; dnf hosts have nothing like it.");
     expect(created).toEqual([]);
+  });
+
+  // FIX-119: an upgrade scheduled into the host's window carries the latest moment it may start.
+  describe("an upgrade with a latest start", () => {
+    const UPGRADE = { verb: "upgrade", log: "Setting up openssl (3.0.18) ...\n", status: "success exited 0" };
+    const scheduled = (startBy?: number) =>
+      job({ action: "upgrade_packages", packages: ["openssl"], ...(startBy === undefined ? {} : { startBy }) });
+    const upgrading = () => jobsFor({ helperSays: '{"outcome":"started"}', unit: UPGRADE, running: [] });
+
+    it("starts nothing once that moment has come while this host waited, and says the window closed", async () => {
+      supportedHost();
+      for (const startBy of [clock, clock - 1]) {
+        const result = await upgrading().run(scheduled(startBy));
+        expect(result).toEqual({ succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.windowClosed, output: null });
+      }
+      expect(created).toEqual([]);
+      expect(keptOnEngine.size).toBe(0);
+    });
+
+    it("starts while there is still time, and whenever a job carries no such moment", async () => {
+      supportedHost();
+      expect((await upgrading().run(scheduled(clock + 1))).succeeded).toBe(true);
+      expect((await upgrading().run(scheduled())).succeeded).toBe(true);
+      expect(created).toHaveLength(2);
+    });
   });
 
   it("in dry-run, says what an upgrade, a repair, a removal or a reboot would do, and does none of them", async () => {
@@ -497,6 +575,126 @@ describe("package jobs on the runner's host", () => {
       expect(result.outcome).toContain("Not running again yet: npm, backup-once.");
     });
 
+    // FIX-097: a log on the host says a run happened, not that it is still owed anything.
+    const journalWith = (handedOver: string[]) => ({
+      run: <Result>(_operation: string, _target: string, work: () => Promise<Result>) => work(),
+      delegate: async () => undefined,
+      handedOver: async () => new Set(handedOver),
+    });
+
+    it("starts nothing for a run that ended on record, though what it wrote down could not be removed", async () => {
+      supportedHost();
+      afterRestart(BOTH);
+      // The upgrade finished and was settled; tika was stopped by a person since.
+      const jobs = jobsFor({ helperSays: null, running: ["paperless"], journal: journalWith([]) as never });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(started).toEqual([]);
+      expect(result.outcome).toContain("Not running again yet: tika.");
+      expect(keptOnEngine.has(KEPT)).toBe(false);
+    });
+
+    it("still starts again what an interrupted run stopped, where the run is on record as handed over", async () => {
+      supportedHost();
+      afterRestart(BOTH);
+      const jobs = jobsFor({ helperSays: null, running: ["paperless"], journal: journalWith([JOB]) as never });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(started).toEqual(["tika"]);
+      expect(result.outcome).toContain("Started again: tika.");
+    });
+
+    it("starts nothing in dry-run after a restart, and says what is not running", async () => {
+      supportedHost();
+      afterRestart(BOTH);
+      const jobs = jobsFor(
+        { helperSays: null, running: ["paperless"], journal: journalWith([JOB]) as never },
+        "apply",
+        true,
+      );
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(started).toEqual([]);
+      expect(result.outcome).toContain("Not running again yet: tika.");
+    });
+
+    const named = (count: number) => Array.from({ length: count }, (_, index) => `app-${index}`);
+
+    it("writes down every one of 512 running containers, and a runner started again reads them all", async () => {
+      supportedHost();
+      let kept: string | undefined;
+      const jobs = jobsFor({
+        helperSays: '{"outcome":"started"}',
+        unit: UPGRADED,
+        running: named(512),
+        onWait: () => {
+          kept ??= keptOnEngine.get(KEPT)?.["autoheal.package-run.running"];
+        },
+      });
+
+      expect((await jobs.run(upgrade)).succeeded).toBe(true);
+      expect(JSON.parse(kept!)).toHaveLength(512);
+
+      // The same record, found by a new runner with the last of them down.
+      afterRestart(JSON.parse(kept!) as [string, string][]);
+      const again = jobsFor({ helperSays: null, running: named(511) });
+      await (
+        await again.followable()
+      )[0]!.result;
+      expect(started).toEqual(["app-511"]);
+    });
+
+    it("does not begin a run with one more running than can be written down", async () => {
+      supportedHost();
+      const jobs = jobsFor({ helperSays: '{"outcome":"started"}', unit: UPGRADED, running: named(513) });
+
+      const result = await jobs.run(upgrade);
+
+      expect(result).toMatchObject({ succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.tooManyRunning(513, 512) });
+      expect(created).toEqual([]);
+      expect(keptOnEngine.size).toBe(0);
+    });
+
+    // FIX-227: a result that cannot be kept or sent is as good as none, and holds its place for ever.
+    it.each([12, 13, 100])(
+      "says how a run taken up again went with %i containers still down, within what a result may hold",
+      async (down) => {
+        supportedHost();
+        const names = Array.from({ length: down }, (_, index) => `container-probe-name-${index}`);
+        afterRestart(names.map((name) => [name, "made-again-since"]));
+        const jobs = jobsFor({ helperSays: null, running: [] });
+
+        const result = await (await jobs.followable())[0]!.result;
+
+        expect(jobResultSchema.safeParse(result).success).toBe(true);
+        expect(result.outcome.startsWith("The upgrade finished. Not running again yet: container-probe-name-0,")).toBe(
+          true,
+        );
+        expect(result.outcome.endsWith("The runner restarted while it ran.")).toBe(true);
+        // Every name while they fit; past that, how many there are is what is kept.
+        expect(result.outcome.includes(`(${down} in all)`)).toBe(down > 12);
+        expect(result.outcome.includes("container-probe-name-11")).toBe(true);
+        expect(started).toEqual([]);
+      },
+    );
+
+    it("keeps what did not come back whole, and cuts the package manager's own words short to make room", async () => {
+      supportedHost();
+      const wordy = `E: ${"dpkg was interrupted ".repeat(200)}`;
+      keptOnEngine.set(KEPT, { "autoheal.package-run.running": JSON.stringify([["tika", "made-again-since"]]) });
+      leaveRun("upgrade", wordy, "exit-code exited 100");
+      utimesSync(join(hostRoot, `var/log/autoheal/${JOB}-upgrade.log`), new Date(NOW), new Date(NOW));
+      const jobs = jobsFor({ helperSays: null, running: [] });
+
+      const result = await (await jobs.followable())[0]!.result;
+
+      expect(result.outcome.length).toBeLessThanOrEqual(2000);
+      expect(result.outcome.endsWith(" Not running again yet: tika. The runner restarted while it ran.")).toBe(true);
+    });
+
     it("does not begin the run where what runs cannot be written down first", async () => {
       supportedHost();
       const jobs = jobsFor({
@@ -675,6 +873,39 @@ describe("package jobs on the runner's host", () => {
     expect(result).toEqual({ succeeded: true, outcome: "Rebooting the host now.", output: null });
     expect(created[0]?.specification).toMatchObject({ Cmd: ["host-helper", "dnf", "reboot", JOB] });
     expect(heldWhileRunning[0]).toBe(true);
+  });
+
+  // HPU-004: a check of the lists as they are where apt can, the usual check where it cannot.
+  it.each([
+    ["apt-get", "apt", "rescan"],
+    ["dnf", "dnf", "check"],
+  ] as const)("checks the lists as they are on %s with the %s helper's %s", async (tool, manager, verb) => {
+    supportedHost(tool);
+    const scenario = {
+      helperSays: '{"outcome":"started"}',
+      unit: { verb, log: "", status: "success exited 0" },
+      running: [],
+      runningAfter: [],
+    };
+    await jobsFor(scenario).run(job({ action: "check_packages", rescan: true }));
+    expect(created[0]?.specification).toMatchObject({ Cmd: ["host-helper", manager, verb, JOB] });
+  });
+
+  // FIX-258: a reboot a person asked again despite half-installed packages carries that to the host's own check.
+  it("hands the helper the word for a reboot asked despite half-installed packages, and only for it", async () => {
+    supportedHost();
+    const scenario = {
+      helperSays: '{"outcome":"started"}',
+      unit: { verb: "reboot", log: "", status: "success exited 0" },
+      running: [],
+      runningAfter: [],
+    };
+
+    await jobsFor(scenario).run(job({ action: "reboot", despiteHalfInstalled: true }));
+
+    expect(created[0]?.specification).toMatchObject({
+      Cmd: ["host-helper", "apt", "reboot", JOB, "--despite-half-installed"],
+    });
   });
 
   it("takes a reboot run the shutdown stopped as the host going down", async () => {

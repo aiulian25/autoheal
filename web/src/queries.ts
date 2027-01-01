@@ -1,5 +1,6 @@
 // The reads several pages share, so each is fetched once and refreshed on one schedule.
 
+import { replaceEqualDeep, type QueryClient } from "@tanstack/react-query";
 import type { ViewPreferences } from "../../src/shared/view-preferences.js";
 import type { JarvisView } from "../../src/shared/jarvis.js";
 import type { RegistryCredentialView } from "../../src/shared/registry-credentials.js";
@@ -12,10 +13,12 @@ import {
   TASK_QUERY,
   apiPath,
   type BackupView,
+  type UnreadableSecretsView,
   type BoardView,
   type ContainerView,
   type HomeAssistantView,
   type HostMetricsView,
+  type HostPackageSummaryView,
   type HostPackagesView,
   type HostUpdateSettingsView,
   type HostView,
@@ -50,6 +53,7 @@ export const QUERY_KEYS = {
   overview: "overview",
   containers: "containers",
   hostPackages: "host-packages",
+  hostPackageSummaries: "host-package-summaries",
   hostMetrics: "host-metrics",
 } as const;
 
@@ -94,6 +98,25 @@ export const viewPreferencesQuery = {
   queryKey: ["view-preferences"],
   queryFn: () => api<ViewPreferences>("GET", API_ROUTES.accountViewPreferences),
 } as const;
+
+// The one part of a person's preferences a save changed: one of them whole, or one host's cards.
+export type PreferencesPart = Exclude<keyof ViewPreferences, "hostCards"> | { hostCards: string };
+
+/**
+ * Takes what a save answered into what every page reads. Each answer carries all the preferences as they stood when
+ * that save was taken, so one that arrives late would put back what a later save elsewhere has changed since: only
+ * the part its own save changed is taken from it.
+ */
+export function keepSavedPreferences(queryClient: QueryClient, saved: ViewPreferences, part: PreferencesPart) {
+  queryClient.setQueryData<ViewPreferences>(viewPreferencesQuery.queryKey, (known) => {
+    if (known === undefined) return saved;
+    if (typeof part === "string") return { ...known, [part]: saved[part] };
+    const hostId = part.hostCards;
+    const others = Object.entries(known.hostCards).filter(([id]) => id !== hostId);
+    const its = saved.hostCards[hostId];
+    return { ...known, hostCards: Object.fromEntries(its === undefined ? others : [...others, [hostId, its]]) };
+  });
+}
 
 export const enrolledHostsQuery = {
   ...hostsQuery,
@@ -199,11 +222,29 @@ export const containersQuery = {
 } as const;
 
 // A host's own packages: what its files say, its last check, who takes care of what, its package jobs.
+// A read that left before a newer one came back is never put over it: what a host's packages are only moves forward.
+const newerPackages = (kept: unknown, read: unknown) => {
+  const before = kept as HostPackagesView | undefined;
+  const after = read as HostPackagesView;
+  const older = before !== undefined && (after.revision ?? 0) < (before.revision ?? 0);
+  return older ? before : replaceEqualDeep(before, after);
+};
+
 export const hostPackagesQuery = (hostId: string) => ({
   queryKey: [QUERY_KEYS.hostPackages, hostId],
   queryFn: ({ signal }: Read) =>
     api<HostPackagesView>("GET", apiPath(API_ROUTES.hostPackages, { hostId }), undefined, signal),
+  structuralSharing: newerPackages,
 });
+
+// Every checked host's packages in counts, for the lists and pages that count them; read again as one changes.
+export const hostPackageSummariesQuery = {
+  queryKey: [QUERY_KEYS.hostPackageSummaries],
+  queryFn: ({ signal }: Read) =>
+    api<HostPackageSummaryView[]>("GET", API_ROUTES.hostPackageSummaries, undefined, signal),
+  select: (summaries: HostPackageSummaryView[]) => new Map(summaries.map((summary) => [summary.hostId, summary])),
+  refetchInterval: inventoryRefresh,
+};
 
 // A host's last half hour of readings: read once as its chart opens, then each new reading comes by the live stream.
 export const hostMetricsQuery = (hostId: string) => ({
@@ -220,6 +261,11 @@ export const hostUpdatesQuery = {
 } as const;
 
 // The database's backups, newest first.
+export const unreadableSecretsQuery = {
+  queryKey: ["backups", "unreadable-secrets"],
+  queryFn: () => api<UnreadableSecretsView>("GET", API_ROUTES.unreadableSecrets),
+} as const;
+
 export const backupsQuery = {
   queryKey: ["backups"],
   queryFn: () => api<BackupView[]>("GET", API_ROUTES.backups),

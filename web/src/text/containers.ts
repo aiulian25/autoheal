@@ -340,6 +340,8 @@ export const CONTAINERS_TEXT = {
       } satisfies Record<BulkAction, (count: number) => string>,
       going: (action: string, done: number, total: number) => `${action}: ${done} of ${total} done…`,
       finished: (action: string, succeeded: number, total: number) => `${action}: ${succeeded} of ${total} done.`,
+      unread: (count: number) =>
+        `How ${count === 1 ? "1 of them" : `${count} of them`} went could not be read just now, so it is not known: still asking. Nothing is asked for again.`,
       unknown: (count: number) =>
         ` The dashboard no longer lists ${count === 1 ? "one of its jobs" : `${count} of its jobs`}.`,
       updating: (count: number) => `Updating ${count} one at a time: each row shows how its update goes.`,
@@ -452,7 +454,7 @@ export const CONTAINERS_TEXT = {
     apply: "Apply",
     unchanged: "Nothing changed yet.",
     confirm: (name: string) =>
-      `Recreate ${name} with these settings? It stops for a moment. In a Compose app, its file changes too.`,
+      `Recreate ${name} with these settings? It stops for a moment. In a Compose app its file is changed too where that can be done safely; where it cannot, only the container changes, and the result says which it was.`,
     composeNote:
       "Only what you change here is touched. In a Compose app it goes into its Compose file or .env and only this container is recreated, with anything else the file already changes for it. If the file cannot be edited safely, the container still changes and the result says so.",
     hidden: "Values are shown to admins: anyone looking over your shoulder sees them too.",

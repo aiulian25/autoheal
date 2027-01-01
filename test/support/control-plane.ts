@@ -193,8 +193,8 @@ export class TestClient {
     return this.request({ method: "PATCH", url, payload });
   }
 
-  delete(url: string) {
-    return this.request({ method: "DELETE", url });
+  delete(url: string, payload?: object) {
+    return this.request({ method: "DELETE", url, payload });
   }
 
   async signIn(username: string, password: string): Promise<LightMyRequestResponse> {

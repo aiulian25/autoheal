@@ -12,6 +12,8 @@ export function registerHostPackagesRoutes(app: FastifyInstance, hostPackages: H
     hostPackages.view(parseBody(hostParameters, request.params).hostId),
   );
 
+  app.get(API_ROUTES.hostPackageSummaries, async () => hostPackages.summaries());
+
   app.get(API_ROUTES.hostUpdateSettings, async () => hostPackages.settings());
 
   app.put(API_ROUTES.hostUpdateSettings, async (request) =>

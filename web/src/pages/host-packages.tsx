@@ -13,6 +13,7 @@ import {
   HOST_PACKAGE_MANAGER,
   HOST_KIND,
   HOST_PACKAGES,
+  HOST_STATE,
   isChangingPackageAction,
   JOB_ACTION,
   LIFECYCLE_STATUS,
@@ -33,8 +34,9 @@ import {
   UpdateNote,
 } from "../components/update-card.js";
 import { JOB_REFRESH_MILLISECONDS, REFRESH_MILLISECONDS, TEXT } from "../constants.js";
-import { day } from "../format.js";
+import { day, timeOfDay } from "../format.js";
 import { liveAware } from "../live-health.js";
+import { PACKAGE_STATUS, packageStatus, type PackageStatus, type PackageStatusKind } from "../package-status.js";
 import { hostPackagesQuery, hostsQuery } from "../queries.js";
 import {
   isWaiting,
@@ -176,14 +178,12 @@ export function RebootWarning({ hostId, hostLabel }: { hostId: string; hostLabel
   if (view === undefined || hidden || !view.rebootRequired) {
     return null;
   }
-  const needed = needsRebootNow(view);
+  const needed = needsRebootNow(view) && !view.needsRepair && !view.auditUnknown;
   const details = needed
     ? TEXT.hostPackages.rebootDetails(view.facts?.rebootPackages ?? [], view.facts?.kernelWaiting ?? null)
-    : TEXT.hostPackages.waitingForHostCheck;
-  // The last reboot asked for since the host's last check: on its way, or what the host said, a refusal included.
-  const lastReboot = view.recent.find(
-    (job) => job.action === JOB_ACTION.reboot && job.createdAt >= (view.checkedAt ?? 0),
-  );
+    : (view.rebootReview ?? TEXT.hostPackages.waitingForHostCheck);
+  // Keep the last reboot across subsequent checks: on its way, or what the host said, a refusal included.
+  const lastReboot = view.recent.find((job) => job.action === JOB_ACTION.reboot);
   const rebootLine = isWaiting(lastReboot ?? null) ? TEXT.hostPackages.running : lastReboot?.outcome;
   return (
     <div className="banner warning" role="status">
@@ -246,34 +246,106 @@ function packagesLine(view: HostPackagesView, overSsh: boolean): string {
     : text.someWaitForYou(window.windowStart, window.windowEnd);
 }
 
-// Under the card's title: how many of the listed are security fixes, and when the list is from. Nothing of a check
-// where the host's .env keeps its packages off.
-function CheckedLine({ view }: { view: HostPackagesView }) {
+// Under the card's title: first what most changes how to read the counts, then the counts, each package once, and
+// when they were confirmed. A zero is a zero at that check. Nothing where the host's .env keeps its packages off.
+function CheckedLine({ view, online }: { view: HostPackagesView; online: boolean | null }) {
   const text = TEXT.hostPackages;
-  if (view.facts === null || view.facts.setting === HOST_PACKAGES.off) {
-    return null;
-  }
-  if (view.checkedAt === null) {
-    return <>{view.running?.action === JOB_ACTION.checkPackages ? text.firstCheck : text.notChecked}</>;
-  }
-  const security = view.packages.filter((item) => item.security).length;
+  const status = packageStatus(view, online);
+  if (status === null) return null;
+  if (status.kind === PACKAGE_STATUS.notChecked) return <>{text.notChecked}</>;
+  if (status.kind === PACKAGE_STATUS.firstCheck) return <>{text.firstCheck}</>;
+  const { counts } = status;
+  const standing = standingOf(status);
   return (
     <>
-      {security > 0 && (
+      {standing !== null && (
         <>
-          <span className="security-count">{text.securityFixes(security)}</span>
+          <span className="package-standing">{standing}</span>
+          {attemptedApart(view) && (
+            <>
+              {" "}
+              ({text.standing.attempted} <TimeAgo timestamp={view.attemptedAt!} />)
+            </>
+          )}
           {TEXT.separator}
         </>
       )}
-      {TEXT.updateCard.checked} <TimeAgo timestamp={view.checkedAt} />
-      {view.packages.length === 0 && (
+      {counts.available > 0 && (
+        <span className={counts.security > 0 ? "security-count" : undefined}>
+          {text.counts(counts.available, counts.security, counts.notOffered)}
+        </span>
+      )}
+      {counts.available === 0 && SOUND.has(status.kind) && <span>{text.noneAtCheck}</span>}
+      {TEXT.separator}
+      {TEXT.updateCard.checked} <TimeAgo timestamp={status.checkedAt!} />
+      {view.sourcesRefreshedAt != null && view.sourcesRefreshedAt !== status.checkedAt && (
         <>
           {TEXT.separator}
-          <span>{text.upToDate}</span>
+          {text.sourcesRefreshed} <TimeAgo timestamp={view.sourcesRefreshedAt} />
+        </>
+      )}
+      {view.nextCheckAt != null && (
+        <>
+          {TEXT.separator}
+          {text.nextCheck} <TimeAgo timestamp={view.nextCheckAt} />
         </>
       )}
     </>
   );
+}
+
+// A check whose zero may be said as found: the lists were refreshed, dpkg was sound, and nothing failed since. Once
+// the host is silent, or its packages are being checked, it is still what that check found; not while a change waits
+// for the check that confirms it.
+const SOUND: ReadonlySet<PackageStatusKind> = new Set([
+  PACKAGE_STATUS.none,
+  PACKAGE_STATUS.offline,
+  PACKAGE_STATUS.checking,
+]);
+
+// A check that brought no complete lists, at its own time, which is not the time of the lists kept.
+const attemptedApart = (view: HostPackagesView) =>
+  view.attemptProblem != null && view.attemptedAt != null && view.attemptedAt !== view.checkedAt;
+
+/** What a zero from this check may be called anywhere it is shown: found at that check, or why it is not sure. */
+export function zeroWords(status: PackageStatus): string {
+  return SOUND.has(status.kind) ? TEXT.hostPackages.noneAtCheck : (standingOf(status) ?? TEXT.hostPackages.noneAtCheck);
+}
+
+// What is said before the counts, where anything is.
+function standingOf(status: PackageStatus): string | null {
+  const words = TEXT.hostPackages.standing;
+  if (status.kind === PACKAGE_STATUS.checkFailed) {
+    return words.check_failed(status.failedCheck?.outcome ?? status.failedCheck?.status ?? "");
+  }
+  const said: Partial<Record<PackageStatusKind, string>> = {
+    [PACKAGE_STATUS.repair]: words.repair,
+    [PACKAGE_STATUS.unverified]: words.unverified,
+    [PACKAGE_STATUS.sourceFailed]: words.source_failed,
+    [PACKAGE_STATUS.offline]: words.offline,
+    [PACKAGE_STATUS.verifying]: words.verifying,
+    [PACKAGE_STATUS.unconfirmed]: words.unconfirmed,
+    [PACKAGE_STATUS.outdated]: words.outdated,
+    [PACKAGE_STATUS.checking]: words.checking,
+  };
+  return said[status.kind] ?? null;
+}
+
+/** The one way to ask for a check of a host's packages, wherever it is offered: one job at a time, as the server says. */
+export function useCheckPackages(hostId: string) {
+  const queryClient = useQueryClient();
+  const packages = useQuery(hostPackagesQuery(hostId));
+  const run = useHostPackageJob(hostId);
+  const busy = useHostPackageBusy(hostId, packages.data, packages.isError);
+  return {
+    busy,
+    error: run.error,
+    check: () => {
+      // Read at the click itself: a second click before the page draws the first as busy asks for nothing more.
+      const asking = queryClient.isMutating({ mutationKey: hostPackageJobKey(hostId) }) > 0;
+      if (!busy && !asking) run.mutate({ action: JOB_ACTION.checkPackages, names: [] });
+    },
+  };
 }
 
 /**
@@ -291,6 +363,7 @@ export function HostPackages({ hostId }: { hostId: string }) {
   const overSsh = host?.kind === HOST_KIND.ssh;
   const run = useHostPackageJob(hostId);
   const busy = useHostPackageBusy(hostId, packages.data, packages.isError);
+  const checkNow = useCheckPackages(hostId);
   const [unticked, setUnticked] = useState<ReadonlySet<string>>(new Set());
   const [followed, setFollowed] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
@@ -317,11 +390,12 @@ export function HostPackages({ hostId }: { hostId: string }) {
   // Just asked for: the job the request answered with, until the list has it.
   const followedJob = view.recent.find((job) => job.id === followed) ?? (run.data?.id === followed ? run.data : null);
   const canChange = mayChangePackages(view);
+  const blocked = busy || view.needsRepair || view.auditUnknown === true;
   const selected = view.packages.map(({ name }) => name).filter((name) => !unticked.has(name));
   const selection: Selection | null =
     canChange && view.packages.length > 0
       ? {
-          disabled: busy,
+          disabled: blocked,
           isTicked: (name) => !unticked.has(name),
           toggle: (name) =>
             setUnticked(
@@ -376,10 +450,13 @@ export function HostPackages({ hostId }: { hostId: string }) {
   // Nothing left to install or remove by the time it would be answered: nothing to ask.
   const stillAsked =
     asking !== null &&
+    (asking === PACKAGE_ASK.repair || !blocked) &&
     !(asking === PACKAGE_ASK.install && selected.length === 0) &&
     !(asking === PACKAGE_ASK.remove && view.removable.length === 0);
   const question = stillAsked ? questions[asking] : null;
   const following = isChangingJob(followedJob);
+  // Of those not offered, the ones the host holds itself: a reason the host gives, not one guessed from a name.
+  const heldHere = view.keptBack.map(({ name }) => name).filter((name) => view.holds?.includes(name) === true);
   return (
     <section
       className={`card update-card packages${total > 0 ? " waiting" : ""}`}
@@ -390,13 +467,18 @@ export function HostPackages({ hostId }: { hostId: string }) {
         titleId="host-packages-title"
         title={text.title}
         count={total}
-        line={<CheckedLine view={view} />}
+        line={<CheckedLine view={view} online={host === undefined ? null : host.state === HOST_STATE.online} />}
       >
+        {canChange && (
+          <button type="button" className="quiet" disabled={checkNow.busy} onClick={checkNow.check}>
+            {text.checkNow}
+          </button>
+        )}
         {selection !== null && (
           <button
             type="button"
             className="primary"
-            disabled={busy || selected.length === 0}
+            disabled={blocked || selected.length === 0}
             onClick={() => setAsking(PACKAGE_ASK.install)}
           >
             {text.review(selected.length)}
@@ -408,9 +490,12 @@ export function HostPackages({ hostId }: { hostId: string }) {
         {view.lifecycle !== null && view.lifecycle.status !== LIFECYCLE_STATUS.supported && (
           <Lifecycle lifecycle={view.lifecycle} />
         )}
+        {view.auditUnknown && <p role="alert">Package health is unverified. Check packages again.</p>}
         {view.needsRepair && (
           <div className="notice warning row spread">
-            <span>{text.needsRepair}</span>
+            <span>
+              {text.needsRepair} {view.affectedPackages?.join(", ")} Repair only configures installed packages.
+            </span>
             {canChange && (
               <button type="button" disabled={busy} onClick={() => setAsking(PACKAGE_ASK.repair)}>
                 {text.repair}
@@ -420,13 +505,21 @@ export function HostPackages({ hostId }: { hostId: string }) {
         )}
         {view.refreshProblem !== null && <p className="notice warning">{text.notRefreshed(view.refreshProblem)}</p>}
         {following && <PackageRun job={followedJob} view={view} onBack={() => setFollowed(null)} />}
-        {isWaiting(view.running) && <p className="muted small">{text.running}</p>}
+        {isWaiting(view.running) && (
+          <p className="muted small" role="status">
+            {view.running?.action === JOB_ACTION.checkPackages &&
+            view.running.status === "delivered" &&
+            managerOf(view) === HOST_PACKAGE_MANAGER.apt
+              ? text.refreshing(timeOfDay(view.running.deliveredAt ?? view.running.createdAt))
+              : text.running}
+          </p>
+        )}
       </div>
       {!following && selection !== null && (
         <SelectAll
           total={total}
           ticked={selected.length}
-          disabled={busy}
+          disabled={blocked}
           column={text.type}
           onToggle={() => setUnticked(toggledAll(names, unticked))}
         />
@@ -434,8 +527,10 @@ export function HostPackages({ hostId }: { hostId: string }) {
       {!following && <PackageRows view={view} packages={view.packages} selection={selection} />}
       <UpdateNote>{packagesLine(view, overSsh)}</UpdateNote>
       {view.keptBack.length > 0 && (
-        <UpdateFold icon="clock" title={text.keptBack(view.keptBack.length)}>
+        // Open where they are all there is: a list that only holds them must not read as empty.
+        <UpdateFold icon="clock" title={text.keptBack(view.keptBack.length)} open={total === 0}>
           <p className="small muted">{text.keptBackWhy}</p>
+          {heldHere.length > 0 && <p className="small muted">{text.heldOnHost(heldHere)}</p>}
           <PackageRows view={view} packages={view.keptBack} selection={null} />
         </UpdateFold>
       )}
@@ -443,7 +538,7 @@ export function HostPackages({ hostId }: { hostId: string }) {
         <Removable
           packages={view.removable}
           canRemove={canChange}
-          busy={busy}
+          busy={blocked}
           onRemove={() => setAsking(PACKAGE_ASK.remove)}
         />
       )}
@@ -481,7 +576,7 @@ export function HostPackages({ hostId }: { hostId: string }) {
           }}
         />
       )}
-      <ErrorNotice error={run.error ?? packages.error} />
+      <ErrorNotice error={run.error ?? checkNow.error ?? packages.error} />
     </section>
   );
 }

@@ -152,12 +152,14 @@ export function RecentJobs({ jobs }: { jobs: readonly JobView[] }) {
   return (
     <div className="stack" aria-label={TEXT.hostPackages.recentJobs}>
       <LatestJob job={latest} />
+      {latest.checkCause != null && <p className="small muted">{TEXT.hostPackages.checkCause[latest.checkCause]}</p>}
       <ul className="plain-list small">
         {earlier.map((job) => (
           <li key={job.id} className="row">
             <Badge value={job.status} />
             <span>{TEXT.actions.names[job.action]}</span>
             <TimeAgo timestamp={job.completedAt ?? job.createdAt} />
+            {job.checkCause != null && <span className="muted">{TEXT.hostPackages.checkCause[job.checkCause]}</span>}
             {job.outcome !== null && <span className="muted">{job.outcome}</span>}
           </li>
         ))}
@@ -216,10 +218,14 @@ function commandOf(action: ChangingPackageAction, manager: HostPackageManager, p
  * that failed or was never taken says so, with the reason and how old the list it leaves is. It followed the job in
  * time, which is all that is known of it, so it is called a check after it and not its own.
  */
-function CheckAfter({ check, checkedAt }: { check: JobView; checkedAt: number | null }) {
+function CheckAfter({ check, view }: { check: JobView; view: HostPackagesView }) {
+  const { checkedAt } = view;
   const { run } = TEXT.hostPackages;
   if (isWaiting(check)) return <p className="muted">{run.refetching}</p>;
-  if (check.status === JOB_STATUS.succeeded) return <p className="muted">{run.refetched}</p>;
+  if (check.status === JOB_STATUS.succeeded) {
+    // The check can succeed using cached lists. The package panel already shows the refresh warning.
+    return view.refreshed === false ? null : <p className="muted">{run.refetched}</p>;
+  }
   const expired = check.status === JOB_STATUS.expired;
   return (
     <p className="notice warning small" role="status">
@@ -258,15 +264,17 @@ export function PackageRun({
   const output = job.output ?? (finished ? "" : run.waiting);
   return (
     <div className="stack" role="group" aria-label={run.title}>
-      <p>{run.now[job.action](job.packages)}</p>
+      {!finished && <p>{run.now[job.action](job.packages)}</p>}
       {!finished && (
         <p className="muted small" role="status">
           {run.continues}
         </p>
       )}
-      <p className="mono small muted">
-        {run.command[job.action](commandOf(job.action, managerOf(view), job.packages))}
-      </p>
+      {!finished && (
+        <p className="mono small muted">
+          {run.command[job.action](commandOf(job.action, managerOf(view), job.packages))}
+        </p>
+      )}
       {finished ? (
         <PlainText text={output} className="log terminal" />
       ) : (
@@ -280,7 +288,7 @@ export function PackageRun({
       {finished && job.status !== JOB_STATUS.succeeded && (
         <p className="notice error">{run.failed(job.outcome ?? job.status)}</p>
       )}
-      {refetch !== undefined && <CheckAfter check={refetch} checkedAt={view.checkedAt} />}
+      {refetch !== undefined && <CheckAfter check={refetch} view={view} />}
       <div className="row">
         <button type="button" disabled={!finished} onClick={onBack}>
           {run.back}

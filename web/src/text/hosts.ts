@@ -7,6 +7,7 @@ import {
   type ImageCleanup,
   KEPT_IMAGE_DAYS,
   type LifecycleStatus,
+  type PackageCheckCause,
   RECOVERY_HOLD,
   type RecoveryHoldReason,
 } from "../../../src/shared/constants.js";
@@ -205,7 +206,6 @@ export const HOSTS_TEXT = {
       nasCopyPut: (folder: string) =>
         `It makes autoheal-image.tar.gz in your home folder there. Put that file in ${folder} on the NAS, with its file manager.`,
       nasPaste: "Then paste this in a terminal on the NAS. sudo asks for your password.",
-      nasAfter: (folder: string) => `cd ${folder} && sudo docker compose up -d`,
       nasEnv: (folder: string) => `Its .env is ${folder}/.env, and belongs to root, so edit it with sudo.`,
       worksUntil: (time: string) => `Its join code works once, until ${time}.`,
       expired: (time: string) => `Its join code expired at ${time}, unused. Make a new command and paste that one.`,
@@ -234,10 +234,15 @@ export const HOSTS_TEXT = {
         "Its runner cannot save its safety state, so it restarts nothing on its own until that is fixed. Its task says what to do.",
       [RECOVERY_HOLD.stateFull]:
         "Its runner's safety state is full, so it restarts nothing on its own until that is fixed. Its task says what to do.",
+      [RECOVERY_HOLD.resultsFull]:
+        "Its runner's result journal is full, so it acts on nothing on its own until its results reach Autoheal. Its task says what to do.",
     } satisfies Record<RecoveryHoldReason, string>,
     rebootRequired: "reboot needed",
     // Its Docker could not list its containers this time: what is shown is how they were, as of the time after it.
-    containersStale: "Docker on this host is not answering, so its containers are shown as they were",
+    // Said for either reason a runner sends no list: its Docker did not answer, or the list was more than a report
+    // holds. Its runner's log says which.
+    containersStale:
+      "This host's containers could not be listed in full: its Docker is not answering, or it has more than one report holds. They are shown as they were",
     // It had Docker and reports without it, as of the time after it.
     dockerLost: "Docker on this host could no longer be reached",
     dockerLostMeans: "Its containers are not watched or healed until it is back.",
@@ -262,7 +267,7 @@ export const HOSTS_TEXT = {
       make: "Make a new code",
       paste: (label: string, time: string) =>
         `In the runner's folder on ${label}, paste this: it puts the new code in its .env and starts the runner again. It works once, until ${time}.`,
-      nas: "On a NAS, put sudo before sed and before docker.",
+      nas: "On a NAS, paste this one instead. It runs under sudo, with whichever Compose the NAS has, and changes nothing if it has none:",
     },
     revoke: "Revoke",
     revokeTitle: (label: string) => `Take ${label} off the dashboard`,
@@ -326,11 +331,39 @@ export const HOSTS_TEXT = {
     } satisfies Record<HostPackageManager, string>,
     alwaysAsks: "Every update here waits for you.",
     notChecked: "Not checked yet.",
+    refreshing: (started: string) => `Refreshing package lists · Started at ${started}`,
     firstCheck: "Checking this host's packages for the first time…",
     notRefreshed: (problem: string) =>
       `The package lists could not be refreshed (${problem}): this is from the old ones.`,
-    needsRepair: "dpkg was left half-done: nothing installs until it is repaired.",
-    upToDate: "All installed packages are up to date.",
+    needsRepair: "dpkg needs repair. Some changes may already have taken effect.",
+    // Of a check that found nothing: true of that moment, said with its time beside it, never of now.
+    noneAtCheck: "No package updates were found at that check.",
+    counts: (available: number, security: number, notOffered: number) =>
+      [
+        `${available} available`,
+        ...(security > 0 ? [`${security} security`] : []),
+        ...(notOffered > 0 ? [`${notOffered} not offered yet`] : []),
+      ].join(" · "),
+    // Said before any count: what most changes how to read them.
+    standing: {
+      repair: "dpkg needs repair",
+      unverified: "Package health unverified",
+      source_failed: "The package lists could not be refreshed: these are from the last good ones",
+      check_failed: (outcome: string) => `The last check failed (${outcome}): these are from the one before`,
+      offline: "The host is not reporting: this is what it said when it last could",
+      verifying: "Changing packages: they are checked again once it ends",
+      unconfirmed: "Kept from before Autoheal recorded whether a check saw the whole list: check again to confirm it",
+      outdated: "Outdated: its check is overdue",
+      // When the attempt that brought no complete lists was, beside the evidence's own time.
+      attempted: "tried",
+      checking: "Checking now",
+    },
+    // Under the counts: when the sources were last refreshed (a check of the lists alone does not count), and when the
+    // next routine check is due.
+    sourcesRefreshed: "Sources refreshed",
+    nextCheck: "next check",
+    // Beside the counts; the page's header names it in full.
+    checkNow: "Check now",
     kindAndWho: (kind: string, who: string) => `${kind} · ${who}`,
     selectOne: (name: string) => `Select ${name}`,
     whoNames: {
@@ -349,7 +382,9 @@ export const HOSTS_TEXT = {
     security: "Security",
     held: "held for you",
     keptBack: (count: number) => `Not offered yet (${count})`,
-    keptBackWhy: "They need a package added or removed, or are phased in slowly.",
+    heldOnHost: (names: readonly string[]) => `Held on this host (apt-mark hold): ${names.join(", ")}.`,
+    keptBackWhy:
+      "The package manager lists them but does not offer them on its own yet: they need a package added or removed, or are phased in slowly. None is installed from here.",
     repair: "Repair dpkg",
     removeUnused: (count: number) => `Remove unused (${count})`,
     rebootNow: "Reboot now",
@@ -377,7 +412,7 @@ export const HOSTS_TEXT = {
       removeButton: (count: number) => `Remove ${count}`,
       reboot: (host: string) => `Reboot ${host} now?`,
       rebootMeans:
-        "Every container on it stops and starts again; this can take a few minutes. A Proxmox VE node is not rebooted while a backup runs.",
+        "Services stop and may need help restarting. If this host runs the dashboard, you will lose access during recovery. Confirm independent host access first. A Proxmox VE node is not rebooted while a backup runs.",
       rebootButton: "Reboot now",
     },
     removable: (count: number) => `No longer needed (${count})`,
@@ -438,6 +473,15 @@ export const HOSTS_TEXT = {
       back: "Return to package list",
     },
     recentJobs: "Package jobs",
+    // Why Autoheal asked a check, said on its row, so an old or missing result can be explained.
+    checkCause: {
+      first: "its first check",
+      after_change: "after its packages changed",
+      after_job: "after a package job",
+      lists_changed: "after its package lists changed",
+      routine: "at its interval",
+      nightly: "in its night window",
+    } satisfies Record<PackageCheckCause, string>,
     recentChanges: "What apt changed this week",
     changeBy: { unattended: "unattended-upgrades", apt: "apt" },
     upgraded: (names: string, more: number) => `upgraded ${names}${more > 0 ? ` and ${more} more` : ""}`,
@@ -546,7 +590,8 @@ export const HOSTS_TEXT = {
     updates: "Package updates",
     updatesOf: (count: number, security: number) =>
       security === 0 ? `${count} available` : `${count} available, ${security} of them security`,
-    upToDate: "All up to date",
+    // Ubuntu's own count, on a host Autoheal has not checked yet: a hint, not a check.
+    noneByNotifier: "None by Ubuntu's own count; not checked yet",
   },
   hostImages: {
     title: "Old images",

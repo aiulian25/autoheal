@@ -128,6 +128,25 @@ export const mountSourcesOf = (spec: InstallSpec) => [
   ...(spec.database === null ? [] : [DATABASE_DATA.source]),
 ];
 
+// A folder beside the Compose file as the host reads it, so `./db/` and `././db` are seen to be `./db`.
+const besideFile = (source: string) =>
+  `./${source
+    .split("/")
+    .filter((part) => part !== "" && part !== ".")
+    .join("/")}`;
+
+/**
+ * The folder of the app's that is also where its own database keeps its data, when it has one; null otherwise. Both
+ * would write into it, neither knowing of the other.
+ */
+export function folderSharedWithDatabase(spec: Pick<InstallSpec, "mounts" | "database" | "document">): string | null {
+  if (spec.database === null || spec.document != null) return null;
+  const shared = spec.mounts.find(
+    ({ source }) => source.startsWith("./") && besideFile(source) === DATABASE_DATA.source,
+  );
+  return shared?.source ?? null;
+}
+
 /** A path as the host reads it, so `//etc`, `/etc/.` or `/srv/../etc` is seen to be `/etc`. Runs in the browser too. */
 function canonicalPath(path: string): string {
   const parts: string[] = [];
@@ -530,9 +549,10 @@ export function draftOf(
   const usablePlaces = profile.places.filter((place) => place.path.split("/").filter(Boolean).length > 1);
   const taken = new Set(recipe?.mounts.map((mount) => mount.target));
   const mounts = recipe?.mounts ?? [];
+  // The database's folder is kept free whether or not the app has one yet: a person may add it on the form.
   const volumeMounts = ownFolders(
     [...new Set([...(hints?.volumes ?? []), ...facts.volumes])].filter((target) => !taken.has(target)),
-    mounts.map(({ source }) => source),
+    [...mounts.map(({ source }) => source), DATABASE_DATA.source],
   );
   const imageSecrets = facts.environment
     .filter((entry) => entry.value === "" && SECRET_NAME.test(entry.name))
@@ -640,8 +660,10 @@ const identitySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("root") }),
 ]);
 
+export const INSTALL_ANSWER_ERROR_CHARACTERS = 1024;
+
 export const installAnswerSchema = z.object({
-  error: z.string().max(1024).nullable(),
+  error: z.string().max(INSTALL_ANSWER_ERROR_CHARACTERS).nullable(),
   draft: z
     .object({
       spec: installSpecSchema,
@@ -675,6 +697,24 @@ export const installAnswerSchema = z.object({
   own: ownCheckSchema.nullable().optional(),
 });
 export type InstallAnswer = z.infer<typeof installAnswerSchema>;
+
+/**
+ * An answer as the control plane takes it: whole, or, where it holds more than a preview may, one that says so and
+ * holds nothing else. Never a part of one: a plan cut short could be acted on, and an issue cut off never seen. An
+ * answer the control plane turned away would leave whoever asked waiting until its time ran out.
+ */
+export function deliverableAnswer(
+  answer: InstallAnswer,
+  tooMuch: (where: string, limit: string) => string,
+): InstallAnswer {
+  const error = answer.error === null ? null : answer.error.slice(0, INSTALL_ANSWER_ERROR_CHARACTERS);
+  const whole = { ...answer, error };
+  const read = installAnswerSchema.safeParse(whole);
+  if (read.success) return whole;
+  const [first] = read.error.issues;
+  const said = tooMuch(first?.path.join(".") ?? "", first?.message ?? "");
+  return { error: said.slice(0, INSTALL_ANSWER_ERROR_CHARACTERS), draft: null, checks: [] };
+}
 
 export const installComposeBodySchema = z.string().max(128 * 1024);
 

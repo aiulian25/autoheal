@@ -1,3 +1,5 @@
+import { get as httpGet } from "node:http";
+import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -46,6 +48,9 @@ import {
   type TerminalInput,
   type WorkResponse,
 } from "../../shared/protocol.js";
+import { INSTALL_TEXT } from "../../shared/constants.js";
+import type { InstallAnswer } from "../../shared/install.js";
+import { OWN_COMPOSE_LIMITS } from "../../shared/own-compose.js";
 import { SecretBox } from "../database/secret-box.js";
 import { auditEvents, jobs, sessions, users } from "../database/schema.js";
 import type { ResolvedSession } from "../auth/sessions.js";
@@ -389,6 +394,56 @@ describe("reaching inside containers", () => {
       },
     );
 
+    // FIX-261: what is typed while a runner's question waits is the next question's when that runner was gone by then.
+    describe("input answered to a runner that had gone", () => {
+      // The runner's question, asked over a real connection that it then drops, as a runner restarting does.
+      const droppedQuestion = async (terminalId: string) => {
+        await controlPlane.runnerApp.listen({ host: "127.0.0.1", port: 0 });
+        const { port } = controlPlane.runnerApp.server.address() as AddressInfo;
+        const asking = httpGet({
+          host: "127.0.0.1",
+          port,
+          path: paths(terminalId).runnerInput,
+          headers: { authorization: `Bearer ${token}` },
+        });
+        asking.on("error", () => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        asking.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      };
+
+      it("gives keystrokes and a resize to the next question, once and in the order typed", async () => {
+        const { id } = (await openShell()).json<TerminalView>();
+        await started();
+        const path = paths(id);
+        await droppedQuestion(id);
+
+        expect((await admin.post(path.input, { data: "first" })).statusCode).toBe(204);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await admin.post(path.resize, { columns: 120, rows: 50 });
+        await admin.post(path.input, { data: "second" });
+
+        expect(await asked(id)).toEqual({ data: ["first", "second"], size: { columns: 120, rows: 50 }, closed: false });
+        await admin.post(path.input, { data: "third" });
+        expect((await asked(id)).data).toEqual(["third"]);
+      });
+
+      it("still tells the next question a close asked for meanwhile, and gives an ended shell nothing", async () => {
+        const { id } = (await openShell()).json<TerminalView>();
+        await started();
+        await droppedQuestion(id);
+
+        expect((await admin.delete(paths(id).terminal)).statusCode).toBe(204);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        expect(await asked(id)).toEqual({ data: [], size: null, closed: true });
+        await runner("POST", paths(id).runnerEnd, { exitCode: 0, reason: null });
+        const host = controlPlane.services.hostsService.authenticate(token)!;
+        controlPlane.services.terminals.giveBack(host, id, { data: ["late"], size: null, closed: false });
+        expect(await asked(id)).toEqual({ data: [], size: null, closed: true });
+      });
+    });
+
     it("never dispatches a waiting shell after owner revocation", async () => {
       const { id } = (await openShell()).json<TerminalView>();
       await admin.post(API_ROUTES.logout);
@@ -708,6 +763,49 @@ describe("reaching inside containers", () => {
         expect(audit).toContain("app.install_asked");
         expect(audit).toContain("API_TOKEN");
         expect(audit).not.toContain("not-for-the-log");
+      });
+
+      // FIX-234: an answer past what a preview holds is turned away, and whoever asked must not be left waiting.
+      it("turns away an answer with too many issues, and answers the person at once with what the runner says instead", async () => {
+        await allow(true);
+        const asked = admin.post(paths().draft, { image: "example/app:1" });
+        const [request] = (await runner("GET", RUNNER_ROUTES.containerAccess)).json<ContainerAccessWork>().installs!;
+        const answerPath = apiPath(RUNNER_ROUTES.installAnswer, { requestId: request!.id });
+        const issue = { level: "error", file: "compose", line: null, message: "A volume is missing.", fix: null };
+        const own = (issues: number) => ({
+          readable: true,
+          issues: Array.from({ length: issues }, () => issue),
+          parent: null,
+          parentProjects: null,
+          plan: null,
+        });
+        const before = controlPlane.clock.now;
+
+        const tooMany = { error: null, draft: null, checks: [], own: own(OWN_COMPOSE_LIMITS.issues + 1) };
+        expect((await runner("POST", answerPath, tooMany)).statusCode).toBe(400);
+        // What a runner sends in its place: short, and nothing else in it.
+        const said = { error: INSTALL_TEXT.tooMuch("own.issues", "too many"), draft: null, checks: [] };
+        expect((await runner("POST", answerPath, said)).statusCode).toBe(204);
+
+        expect((await asked).json()).toEqual(said);
+        expect(controlPlane.clock.now).toBe(before);
+      });
+
+      it("takes an answer with as many issues as a preview holds", async () => {
+        await allow(true);
+        const asked = admin.post(paths().draft, { image: "example/app:1" });
+        const [request] = (await runner("GET", RUNNER_ROUTES.containerAccess)).json<ContainerAccessWork>().installs!;
+        const issue = { level: "error", file: "compose", line: null, message: "A volume is missing.", fix: null };
+        const issues = Array.from({ length: OWN_COMPOSE_LIMITS.issues }, () => issue);
+        const said = {
+          error: null,
+          draft: null,
+          checks: [],
+          own: { readable: true, issues, parent: null, parentProjects: null, plan: null },
+        };
+        const answerPath = apiPath(RUNNER_ROUTES.installAnswer, { requestId: request!.id });
+        expect((await runner("POST", answerPath, said)).statusCode).toBe(204);
+        expect((await asked).json<InstallAnswer>().own?.issues).toHaveLength(OWN_COMPOSE_LIMITS.issues);
       });
 
       it("refuses what would write outside its rules before any job exists", async () => {

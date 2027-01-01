@@ -73,6 +73,9 @@ export function inspectSnapshot(path: string): { integrity: string; schemaVersio
  * database, which a restore replaces) and travels with it off-box.
  */
 export class BackupService {
+  // The backups a restore is using now, under review or being carried out: none of them is pruned.
+  private inUse: () => Iterable<string> = () => [];
+
   constructor(
     private readonly databaseHandle: DatabaseHandle,
     private readonly auditLog: AuditLog,
@@ -210,14 +213,21 @@ export class BackupService {
     }
   }
 
-  // Local copies only: the off-box directory is the long-term archive and keeps everything. A name
-  // comes from a manifest file, so only one shaped like a backup's is ever deleted. Only copies that are there count
-  // towards those kept, and a manifest whose file is gone is left to be looked into, never deleted.
+  /** Tells it which backups a restore is using, which no new backup's pruning takes. */
+  keepWhileUsed(inUse: () => Iterable<string>) {
+    this.inUse = inUse;
+  }
+
+  // Local copies only: the off-box directory is the long-term archive and keeps everything. The newest of each kind
+  // are kept, each kind counted apart, and never one a restore is using. A name comes from a manifest file, so only one
+  // shaped like a backup's is ever deleted. Only copies that are there count towards those kept, and a manifest whose
+  // file is gone is left to be looked into, never deleted.
   private async prune() {
-    const surplus = (await this.list())
-      .filter(({ available }) => available)
-      .slice(BACKUP_RETENTION_COUNT)
-      .filter((manifest) => BACKUP_FILE_PATTERN.test(manifest.fileName));
+    const held = new Set(this.inUse());
+    const available = (await this.list()).filter(({ available }) => available);
+    const surplus = Object.values(BACKUP_ORIGIN)
+      .flatMap((origin) => available.filter((manifest) => manifest.origin === origin).slice(BACKUP_RETENTION_COUNT))
+      .filter((manifest) => BACKUP_FILE_PATTERN.test(manifest.fileName) && !held.has(manifest.fileName));
     for (const manifest of surplus) {
       const path = join(this.backupsDirectory, manifest.fileName);
       await rm(path, { force: true });

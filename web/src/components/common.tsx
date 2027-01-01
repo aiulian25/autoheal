@@ -1,5 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { wordsOf, JSON_INDENT, PERCENT } from "../../../src/shared/constants.js";
+import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { wordsOf, JSON_INDENT, MILLISECONDS_PER_MINUTE, PERCENT } from "../../../src/shared/constants.js";
 import { NavLink } from "react-router";
 import type { ApiErrorCode } from "../../../src/shared/api.js";
 import { ApiError, ReadableError } from "../api-client.js";
@@ -38,7 +38,23 @@ export const rowClick = (open: () => void) => (event: MouseEvent<HTMLElement>) =
   }
 };
 
+// Every age on screen moves on by itself, a minute at a time, whether or not anything new was read: one timer for all.
+const ageWatchers = new Set<() => void>();
+let ageTimer: number | undefined;
+function watchAges(watcher: () => void) {
+  ageWatchers.add(watcher);
+  ageTimer ??= window.setInterval(() => ageWatchers.forEach((each) => each()), MILLISECONDS_PER_MINUTE);
+  return () => {
+    ageWatchers.delete(watcher);
+    if (ageWatchers.size > 0) return;
+    window.clearInterval(ageTimer);
+    ageTimer = undefined;
+  };
+}
+const currentMinute = () => Math.floor(Date.now() / MILLISECONDS_PER_MINUTE);
+
 export function TimeAgo({ timestamp }: { timestamp: number | null }) {
+  useSyncExternalStore(watchAges, currentMinute);
   if (timestamp === null) {
     return <span className="muted">{TEXT.none}</span>;
   }

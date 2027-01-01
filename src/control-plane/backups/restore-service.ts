@@ -38,7 +38,7 @@ import {
 import type { Actor, AuditLog } from "../audit/audit-log.js";
 import { DatabaseHandle, openReadOnly } from "../database/connection.js";
 import { LATEST_SCHEMA_VERSION } from "../database/migrations/index.js";
-import { hosts, jobs, sessions, workItems, stackRestarts } from "../database/schema.js";
+import { hosts, jobs, sessions, users, widgetKeys, workItems, stackRestarts } from "../database/schema.js";
 import { SecretBox } from "../database/secret-box.js";
 import { sealStoredSecrets, unreadableSecrets } from "../database/stored-secrets.js";
 import { keepOneOwner, ownerOf, ownerOfFile } from "../auth/single-owner.js";
@@ -78,8 +78,9 @@ async function validatedSnapshot(
       throw new DomainError(API_ERRORS.backupTooNew);
     }
     // Restoring it would bring back sign-in codes nobody can check and tokens nothing can send with.
-    if (unreadableSecretsIn(snapshotPath, secretBox) > 0) {
-      throw new DomainError(API_ERRORS.backupSecretsUnreadable);
+    const unreadable = await unreadableSecretsIn(snapshotPath, secretBox, passphrase);
+    if (unreadable.length > 0) {
+      throw new DomainError(API_ERRORS.backupSecretsUnreadable, { kinds: unreadable });
     }
     // Autoheal is one person's: a backup that cannot say whose it is would not know who may sign in.
     if (ownerOfFile(snapshotPath).kind === "unclear") {
@@ -102,10 +103,10 @@ function readTableNames(path: string): Set<string> {
   }
 }
 
-function unreadableSecretsIn(path: string, secretBox: SecretBox): number {
+async function unreadableSecretsIn(path: string, secretBox: SecretBox, passphrase: string) {
   const sqlite = openReadOnly(path);
   try {
-    return unreadableSecrets(sqlite, secretBox);
+    return await unreadableSecrets(sqlite, secretBox, passphrase);
   } finally {
     sqlite.close();
   }
@@ -128,12 +129,50 @@ type RunnerCredentials = Pick<
   | "revokedAt"
 >;
 
-function runnerCredentialsIn(sqlite: Database.Database): RunnerCredentials[] {
-  return sqlite
+type ReadOnlyKey = typeof widgetKeys.$inferSelect;
+
+/** Who may get in without signing in, as the replaced database has them: each host's runner, and each read-only key. */
+interface KeptAccess {
+  runners: RunnerCredentials[];
+  keys: ReadOnlyKey[];
+}
+
+function accessIn(sqlite: Database.Database): KeptAccess {
+  const runners = sqlite
     .prepare(
       "SELECT id,label,token_hash AS tokenHash,token_hint AS tokenHint,ssh_runner_token AS sshRunnerToken,join_code_hash AS joinCodeHash,join_code_expires_at AS joinCodeExpiresAt,status,revoked_at AS revokedAt FROM hosts",
     )
     .all() as RunnerCredentials[];
+  const keys = sqlite
+    .prepare(
+      "SELECT id,name,key_hash AS keyHash,key_hint AS keyHint,created_by AS createdBy,created_at AS createdAt,last_used_at AS lastUsedAt,revoked_at AS revokedAt,scope FROM widget_keys",
+    )
+    .all() as ReadOnlyKey[];
+  return { runners, keys };
+}
+
+/**
+ * Every read-only key the replaced database knows comes back as it has it, of every scope, Jarvis's included: one
+ * revoked since the backup stays revoked, and one made since still works. One only the backup has, as from another
+ * installation, stays as the backup says. Its maker is kept where the backup has them.
+ */
+function keepCurrentKeys(databaseHandle: DatabaseHandle, current: readonly ReadOnlyKey[]) {
+  const people = new Set(
+    databaseHandle.database
+      .select({ id: users.id })
+      .from(users)
+      .all()
+      .map(({ id }) => id),
+  );
+  for (const key of current) {
+    const createdBy = key.createdBy !== null && people.has(key.createdBy) ? key.createdBy : null;
+    const kept = { ...key, createdBy };
+    databaseHandle.database
+      .insert(widgetKeys)
+      .values(kept)
+      .onConflictDoUpdate({ target: widgetKeys.id, set: kept })
+      .run();
+  }
 }
 
 /**
@@ -171,7 +210,7 @@ function settleAfterRestore(
   secretBox: SecretBox,
   auditLog: AuditLog,
   now: number,
-  current: readonly RunnerCredentials[],
+  current: KeptAccess,
 ): number {
   // An older backup brings its secrets back in plain text: they are sealed before anything reads them.
   sealStoredSecrets(databaseHandle.sqlite, secretBox);
@@ -183,7 +222,8 @@ function settleAfterRestore(
     )
     .run(now);
   databaseHandle.database.delete(sessions).run();
-  keepCurrentCredentials(databaseHandle, current);
+  keepCurrentCredentials(databaseHandle, current.runners);
+  keepCurrentKeys(databaseHandle, current.keys);
   // An older backup may hold people from before Autoheal was one person's: its owner alone signs in.
   keepOneOwner(databaseHandle, auditLog);
   return cancelledIncidents;
@@ -201,6 +241,8 @@ export class RestoreService {
   private readonly pending = new Map<string, PendingRestore>();
   // Each person's latest restore review asked for: one asked before it, ready after it, is not kept.
   private readonly turns = new Map<string, number>();
+  // The stored backup a confirmed restore is from, while it is carried out.
+  private restoringFrom: string | null = null;
 
   constructor(
     private readonly databaseHandle: DatabaseHandle,
@@ -209,7 +251,13 @@ export class RestoreService {
     private readonly passphrase: string,
     private readonly secretBox: SecretBox,
     private readonly clock: () => number = Date.now,
-  ) {}
+  ) {
+    // A backup under review, or being restored, stays: its own safety backup must not prune the file it restores.
+    backups.keepWhileUsed(() => [
+      ...[...this.pending.values()].flatMap(({ preview }) => (preview.fileName === null ? [] : [preview.fileName])),
+      ...(this.restoringFrom === null ? [] : [this.restoringFrom]),
+    ]);
+  }
 
   async prepareStored(actor: Actor, fileName: string): Promise<RestorePreviewView> {
     return this.prepare(actor, await this.backups.pathOf(fileName), RESTORE_SOURCE.stored, fileName);
@@ -227,6 +275,7 @@ export class RestoreService {
   async confirm(actor: Actor, restoreId: string): Promise<RestoreResultView> {
     return this.databaseHandle.restore.exclusive(async () => {
       const pending = this.takePending(actor, restoreId);
+      this.restoringFrom = pending.preview.fileName;
       const rollbackPath = `${this.databaseHandle.path}${ROLLBACK_SUFFIX}`;
       this.journal.assertClean();
       const record: RestoreRecord = {
@@ -238,12 +287,15 @@ export class RestoreService {
         rollbackPath,
         safetyBackup: null,
       };
-      const { safety, dispatched, credentials } = await this.readyToSwap(actor, record).catch(
-        async (error: unknown) => {
+      const { safety, dispatched, credentials } = await this.readyToSwap(actor, record)
+        .catch(async (error: unknown) => {
           await this.abandon(record);
           throw error;
-        },
-      );
+        })
+        // Its safety backup is the one backup made meanwhile: only that pruning had to pass the file over.
+        .finally(() => {
+          this.restoringFrom = null;
+        });
       let swapped = false;
       let cancelledIncidents: number;
       try {
@@ -301,7 +353,7 @@ export class RestoreService {
     this.journal.save(record);
     await rm(record.rollbackPath, { force: true });
     this.databaseHandle.sqlite.prepare("VACUUM INTO ?").run(record.rollbackPath);
-    return { safety, dispatched: this.dispatchedWork(), credentials: runnerCredentialsIn(this.databaseHandle.sqlite) };
+    return { safety, dispatched: this.dispatchedWork(), credentials: accessIn(this.databaseHandle.sqlite) };
   }
 
   /** The snapshot cannot cancel host processes already dispatched. Retain their identities in the restored audit. */
@@ -615,13 +667,13 @@ async function clearInterruptedRestore(dataDirectory: string, databasePath: stri
  * machine. Null where it cannot be told: a database that does not read, or one an online restore was cut short over,
  * which may hold another backup's hosts rather than those in use.
  */
-function credentialsBeingReplaced(databasePath: string, dataDirectory: string): RunnerCredentials[] | null {
+function credentialsBeingReplaced(databasePath: string, dataDirectory: string): KeptAccess | null {
   if (new RestoreJournal(dataDirectory).exists()) return null;
-  if (!existsSync(databasePath)) return [];
+  if (!existsSync(databasePath)) return { runners: [], keys: [] };
   let sqlite: Database.Database | null = null;
   try {
     sqlite = openReadOnly(databasePath);
-    return runnerCredentialsIn(sqlite);
+    return accessIn(sqlite);
   } catch {
     return null;
   } finally {
@@ -636,7 +688,7 @@ function settleSnapshot(
   secretBox: SecretBox,
   schemaVersion: number,
   now: number,
-  current: readonly RunnerCredentials[],
+  current: KeptAccess,
 ): number {
   const handle = new DatabaseHandle(snapshotPath);
   try {
@@ -676,7 +728,14 @@ export async function restoreOffline(
   // start the backup's sessions, approvals and schedules, live again. Cut short before, the database is as it was.
   let cancelledIncidents: number;
   try {
-    cancelledIncidents = settleSnapshot(snapshotPath, auditLogFactory, secretBox, schemaVersion, now, current ?? []);
+    cancelledIncidents = settleSnapshot(
+      snapshotPath,
+      auditLogFactory,
+      secretBox,
+      schemaVersion,
+      now,
+      current ?? { runners: [], keys: [] },
+    );
     // SQLite folds its write-ahead log into the file as it closes. One it could not holds what settling changed, and
     // would not go with the file.
     if (existsSync(`${snapshotPath}${SQLITE_WAL_SUFFIX}`)) throw new Error(RESTORE_MESSAGES.notWhole);

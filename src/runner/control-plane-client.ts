@@ -476,6 +476,21 @@ export class ControlPlaneClient {
     return this.post(apiPath(RUNNER_ROUTES.terminalEnd, { terminalId }), end);
   }
 
+  /**
+   * Whether an approved action is still to be carried out, asked just before it is: a yes commits it on the control
+   * plane's side. A control plane from before this could be asked has no such answer and is taken as a yes, as it
+   * always was; any other failure to ask is thrown, and nothing is done on it.
+   */
+  async startWork(workItemId: string): Promise<boolean> {
+    try {
+      const answer = await this.post(apiPath(RUNNER_ROUTES.workStart, { workItemId }), {});
+      return (answer as { start?: unknown } | null)?.start === true;
+    } catch (error) {
+      if (error instanceof ControlPlaneError && error.status === HTTP_STATUS.notFound) return true;
+      throw error;
+    }
+  }
+
   reportWorkResult(workItemId: string, outcome: Outcome): Promise<unknown> {
     return this.postResult(apiPath(RUNNER_ROUTES.workResult, { workItemId }), outcome);
   }

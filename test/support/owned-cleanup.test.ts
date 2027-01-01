@@ -173,6 +173,43 @@ describe("a drill that fails part-way", () => {
     });
   });
 
+  // FIX-221: the sandbox's own exit, run by itself: what a run ends with once its removal could not be seen to finish.
+  describe("the SSH sandbox's exit, when its removal cannot be seen to finish", () => {
+    const script = readFileSync("test/ssh-sandbox/run.sh", "utf8");
+    const exitPart = script.slice(script.indexOf("TEARDOWN_UNVERIFIED="), script.indexOf("trap cleanup EXIT"));
+    // The exit as the script has it, over stand-ins: every command on the outer engine fails or succeeds as told.
+    const endedWith = (body: number, outerAnswers: number) => {
+      const work = mkdtempSync(join(tmpdir(), "autoheal-sandbox-exit-"));
+      const lines = [
+        `work=${JSON.stringify(work)}`,
+        "compose=(docker compose)",
+        'own=("container autoheal-ssh-sandbox")',
+        // Compose's "down" answers as told; a look for what was made finds nothing.
+        `outer() { [[ "$*" == *" inspect "* ]] && return 1; return ${outerAnswers}; }`,
+        exitPart,
+        "trap cleanup EXIT",
+        `exit ${body}`,
+      ];
+      return spawnSync("bash", ["-c", lines.join("\n")], { encoding: "utf8" });
+    };
+
+    it("fails a run that went well when its removal did not finish, saying what may be left", () => {
+      const ended = endedWith(0, 1);
+
+      expect(ended.status).not.toBe(0);
+      expect(ended.stderr).toContain("LEFT BEHIND: docker compose down did not finish");
+    });
+
+    it("keeps the code a run already failed with", () => {
+      expect(endedWith(17, 1).status).toBe(17);
+    });
+
+    it("ends as the run did when everything is seen to be gone", () => {
+      expect([endedWith(0, 0).status, endedWith(17, 0).status]).toEqual([0, 17]);
+      expect(endedWith(0, 0).stderr).not.toContain("LEFT BEHIND");
+    });
+  });
+
   describe.each(DRILLS)("$script", (drill) => {
     it("removes none of what it did not make, failing where it first makes something", () => {
       const { status, left } = ran(drill, drill.first);

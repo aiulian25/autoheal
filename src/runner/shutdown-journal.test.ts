@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { RecoveryNeeded, ShutdownJournal } from "./shutdown-journal.js";
+import { ClearingIncomplete, RecoveryNeeded, ShutdownJournal, type ShutdownRecord } from "./shutdown-journal.js";
 import type { DockerVolume } from "./docker-client.js";
 import { HOST_RUN_FOLLOW_WINDOW_MILLISECONDS, RUNNER_MESSAGES } from "../shared/constants.js";
 const barrier = () => {
@@ -104,11 +104,14 @@ describe("shutdown write-ahead records", () => {
     const recovered = new ShutdownJournal(storage);
     await recovered.assertClean();
     await recovered.hostLaunchesSettled();
+    expect([...(await recovered.handedOver())]).toEqual(["host-job-1"]);
     await expect(recovered.reconcileHostRuns([])).rejects.toThrow("status files are unavailable");
     const result = finish.promise.then(() => ({ succeeded: true, outcome: "done", output: null }));
     await recovered.reconcileHostRuns([{ jobId: "host-job-1", result }]);
     finish.release();
     await running;
+    // Ended on record: nothing is owed to it any more, whatever its log still says.
+    expect([...(await new ShutdownJournal(storage).handedOver())]).toEqual([]);
   });
   it("retains a finished tombstone on cleanup failure without hiding the operation result", async () => {
     const storage = store();
@@ -241,7 +244,7 @@ describe("shutdown write-ahead records", () => {
         "1 unfinished operation needs clearing before this runner can start: host:job-3",
       );
       expect(await past.blocking()).toMatchObject([{ operation: "host:job-3", phase: "delegated" }]);
-      expect(await past.clearBlocking()).toHaveLength(1);
+      expect(await past.clearBlocking(await past.blocking())).toHaveLength(1);
       expect(await storage.volumes()).toEqual([]);
       await past.reconcileHostRuns([]);
     });
@@ -296,6 +299,132 @@ describe("shutdown write-ahead records", () => {
       await expect((await settled(storage)).assertClean()).rejects.toThrow(
         "needs clearing before this runner can start",
       );
+    });
+  });
+
+  // FIX-238: a person clears what they were shown, and nothing else.
+  describe("clearing what a person was shown", () => {
+    const install = (storage: ReturnType<typeof store>, at: number) => {
+      const journal = new ShutdownJournal(storage, { clock: () => at });
+      const docker = journal.docker({ pull: (_image: string) => new Promise(() => undefined) });
+      void journal.run("job:job-7:install", "wiki", () => docker.pull!("wiki"));
+    };
+    const handOver = async (storage: ReturnType<typeof store>, at: number) => {
+      const journal = new ShutdownJournal(storage, { clock: () => at });
+      let handed!: () => void;
+      const done = new Promise<void>((resolve) => (handed = resolve));
+      void journal.run("host:job-8", "", async () => {
+        await journal.delegate("job-8");
+        handed();
+        await new Promise(() => undefined);
+      });
+      await done;
+    };
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const at = (storage: ReturnType<typeof store>, moment: number) =>
+      new ShutdownJournal(storage, { clock: () => moment });
+    const START = Date.UTC(2026, 11, 31, 8, 0);
+
+    it("clears only what was listed, though a hand-over crossed its limit between the listing and the clearing", async () => {
+      const storage = store();
+      install(storage, START);
+      await handOver(storage, START);
+      await settle();
+      const listed = await at(storage, START + HOST_RUN_FOLLOW_WINDOW_MILLISECONDS - 1).blocking();
+      expect(listed.map(({ operation }) => operation)).toEqual(["job:job-7:install"]);
+
+      const later = at(storage, START + HOST_RUN_FOLLOW_WINDOW_MILLISECONDS);
+      expect(await later.clearBlocking(listed)).toMatchObject([{ operation: "job:job-7:install" }]);
+
+      expect((await later.blocking()).map(({ operation }) => operation)).toEqual(["host:job-8"]);
+      // Listed once past its limit, it is cleared like any other.
+      expect(await later.clearBlocking(await later.blocking())).toMatchObject([{ operation: "host:job-8" }]);
+      expect(await later.blocking()).toEqual([]);
+    });
+
+    it("leaves a record that came up after the listing", async () => {
+      const storage = store();
+      install(storage, START);
+      await settle();
+      const listed = await at(storage, START).blocking();
+      const another = new ShutdownJournal(storage);
+      void another.run("job:job-9:edit", "db", () => new Promise(() => undefined));
+      await settle();
+
+      expect(await at(storage, START).clearBlocking(listed)).toHaveLength(1);
+
+      expect((await at(storage, START).blocking()).map(({ operation }) => operation)).toEqual(["job:job-9:edit"]);
+    });
+
+    it.each([
+      ["moved on a step", (shown: ShutdownRecord) => ({ ...shown, step: shown.step - 1 })],
+      ["shown with another target", (shown: ShutdownRecord) => ({ ...shown, target: "other" })],
+      ["shown as another operation", (shown: ShutdownRecord) => ({ ...shown, operation: "job:job-7:update" })],
+      ["gone, or never there", (shown: ShutdownRecord) => ({ ...shown, id: randomUUID() })],
+    ])("clears nothing where a record shown has %s, and says to look again", async (_what, as) => {
+      const storage = store();
+      install(storage, START);
+      await settle();
+      const [shown] = await at(storage, START).blocking();
+      const before = await storage.volumes();
+
+      await expect(at(storage, START).clearBlocking([as(shown!)])).rejects.toThrow(RUNNER_MESSAGES.recoveryChanged);
+
+      expect(await storage.volumes()).toEqual(before);
+    });
+
+    // An action that had stepped on to Docker before it was cut short: its first record and the one after it.
+    const twoSteps = async () => {
+      const storage = store();
+      const journal = new ShutdownJournal(storage);
+      const docker = journal.docker({ pull: (_image: string) => new Promise(() => undefined) });
+      void journal.run("job:job-1:update", "app", () => docker.pull!("redis"));
+      await settle();
+      return storage;
+    };
+    const failingRemoval = (storage: ReturnType<typeof store>, which: (name: string) => boolean) => ({
+      ...storage,
+      removeVolume: async (name: string) => {
+        if (which(name)) throw new Error("volume is in use");
+        return storage.removeVolume(name);
+      },
+    });
+
+    it.each([
+      ["its first record", (name: string) => name.endsWith("-0")],
+      ["the one after it", (name: string) => name.endsWith("-1")],
+    ])(
+      "never leaves an untouched-looking record for a restart to discard when removing %s fails",
+      async (_which, which) => {
+        const storage = await twoSteps();
+        const journal = new ShutdownJournal(failingRemoval(storage, which));
+        const shown = await journal.blocking();
+        expect(shown).toMatchObject([{ operation: "job:job-1:update", step: 1 }]);
+
+        const stopped = await journal.clearBlocking(shown).catch((error: unknown) => error);
+
+        expect(stopped).toBeInstanceOf(ClearingIncomplete);
+        expect((stopped as ClearingIncomplete).cleared).toMatchObject([{ operation: "job:job-1:update" }]);
+        // What is left reads as done: nothing for a start to take as untouched and settle by itself, nothing blocking.
+        const next = new ShutdownJournal(storage);
+        expect(await next.pending()).toEqual([]);
+        await next.settleUntouched();
+        await next.assertClean();
+      },
+    );
+
+    it("clears nothing, and keeps the record as it was, where its end cannot be written down", async () => {
+      const storage = await twoSteps();
+      const before = await storage.volumes();
+      const refusing = { ...storage, createVolume: async () => Promise.reject(new Error("no space left on device")) };
+      const journal = new ShutdownJournal(refusing);
+
+      const stopped = await journal.clearBlocking(await journal.blocking()).catch((error: unknown) => error);
+
+      expect(stopped).toBeInstanceOf(ClearingIncomplete);
+      expect((stopped as ClearingIncomplete).cleared).toEqual([]);
+      expect(await storage.volumes()).toEqual(before);
+      await expect(new ShutdownJournal(storage).assertClean()).rejects.toThrow("needs clearing");
     });
   });
 });

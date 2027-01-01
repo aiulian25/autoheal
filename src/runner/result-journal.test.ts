@@ -169,6 +169,7 @@ describe("durable action results", () => {
     const run = vi.fn(async () => ({ succeeded: true, outcome: "done", output: null }));
     const dependencies: ApprovedWorkDependencies = {
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => ({
           items: [],
           jobs: [{ id: "job", action: "start", containerName: "app", requestedBy: "admin", expiresAt: 100 }],
@@ -262,6 +263,7 @@ it("retains an approved outcome despite a failed notification and retries it aft
   const reportWorkResult = vi.fn(async () => {});
   const deps: ApprovedWorkDependencies = {
     controlPlane: {
+      startWork: async () => true,
       takeWork: async () => ({
         items: [
           {
@@ -333,6 +335,7 @@ it("resumes a host result from an interrupted reservation without launching the 
   const work = new ApprovedWork(
     {
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => ({ items: [], jobs: [] }),
         reportWorkResult: async () => {},
         reportJobResult,
@@ -377,6 +380,7 @@ it("reports a host run that outlived its runner with its own end, though a start
   const work = new ApprovedWork(
     {
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => ({ items: [], jobs: [] }),
         reportWorkResult: async () => {},
         reportJobResult,
@@ -418,6 +422,7 @@ it("closes a host job left behind with no run to follow, so the host's next jobs
   const work = new ApprovedWork(
     {
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => ({ items: [], jobs: [] }),
         reportWorkResult: async () => {},
         reportJobResult,
@@ -462,6 +467,7 @@ it("answers at once a job the journal will not admit, and never starts it", asyn
   const work = new ApprovedWork(
     {
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => ({ items: [], jobs: [restart] }),
         reportWorkResult: async () => {},
         reportJobResult,
@@ -560,4 +566,113 @@ it("keeps taking actions when an old snapshot is in use for a moment, and remove
   expect(await journal.reserve("job", "second", "other")).toBe(true);
   expect(f.volumes.size).toBe(1);
   expect((await ResultJournal.open(f.store)).count(["job"])).toBe(2);
+});
+
+// FIX-245: a journal whose old revisions Docker would not let go never writes past its bound, and comes back from one
+// over it once removals work again.
+describe("revisions kept while Docker will not remove them", () => {
+  const BOUND = 32;
+  const journalVolumes = (f: ReturnType<typeof guardStateFixture>) =>
+    [...f.volumes.keys()].filter((name) => name.startsWith("autoheal-results-"));
+  const removalsRefused = (f: ReturnType<typeof guardStateFixture>) => {
+    const remove = f.store.removeVolume;
+    f.store.removeVolume = async () => {
+      throw new Error("volume is in use");
+    };
+    return () => {
+      f.store.removeVolume = remove;
+    };
+  };
+  // What a version that wrote before checking left: `count` sound revisions, the newest holding `ids` finished.
+  const leftByOlderVersion = (f: ReturnType<typeof guardStateFixture>, count: number, ids: readonly string[]) => {
+    for (let revision = 1; revision <= count; revision += 1) {
+      const entries = ids.map((id) => ({ id, target: `app-${id}`, kind: "job", report: reportFor("job", id) }));
+      const record = JSON.stringify({ version: 1, revision, entries: revision === count ? entries : [] });
+      const name = `autoheal-results-${revision}`;
+      f.volumes.set(name, { Name: name, Labels: { "autoheal.result.journal": "1", "autoheal.result.record": record } });
+    }
+  };
+
+  it("takes actions up to its bound, then refuses the next without writing it, and goes on once removals work", async () => {
+    const f = guardStateFixture();
+    const journal = await ResultJournal.open(f.store);
+    const restore = removalsRefused(f);
+    for (let index = 0; index < 15; index += 1) {
+      expect(await journal.reserve("job", `job-${index}`, `app-${index}`)).toBe(true);
+      await journal.complete({
+        kind: "job",
+        id: `job-${index}`,
+        result: reportFor("job", `job-${index}`).result as never,
+      });
+    }
+    expect(journalVolumes(f)).toHaveLength(31);
+    expect(await journal.reserve("job", "job-15", "app-15")).toBe(true);
+    expect(journalVolumes(f)).toHaveLength(BOUND);
+
+    await expect(journal.reserve("job", "job-16", "app-16")).rejects.toThrow("persistence failed");
+    expect(journalVolumes(f)).toHaveLength(BOUND);
+
+    // Storage works again: a runner that starts reads all of it, keeps the newest, and goes on.
+    restore();
+    const reopened = await ResultJournal.open(f.store);
+    expect(journalVolumes(f)).toHaveLength(1);
+    expect(reopened.finished()).toHaveLength(15);
+    expect(reopened.held()).toBe(16);
+    expect(await reopened.reserve("job", "job-16", "app-16")).toBe(true);
+  });
+
+  it.each([31, 32, 33])(
+    "opens %i sound revisions left by an older version once removals work, keeping the newest's results",
+    async (count) => {
+      const f = guardStateFixture();
+      leftByOlderVersion(f, count, ["one", "two"]);
+
+      const journal = await ResultJournal.open(f.store);
+
+      expect(journal.finished().map(({ id }) => id)).toEqual(["one", "two"]);
+      expect(journalVolumes(f)).toHaveLength(1);
+    },
+  );
+
+  it("refuses to open, on every try, while it is over its bound and Docker still will not remove, losing nothing", async () => {
+    const f = guardStateFixture();
+    leftByOlderVersion(f, 33, ["one"]);
+    const restore = removalsRefused(f);
+    for (let tries = 0; tries < 2; tries += 1) {
+      await expect(ResultJournal.open(f.store)).rejects.toThrow("unavailable or corrupt");
+      expect(journalVolumes(f)).toHaveLength(33);
+    }
+    restore();
+    expect((await ResultJournal.open(f.store)).finished()).toHaveLength(1);
+  });
+
+  it("refuses, removing nothing, a set over its bound with one unsound, or past what it recovers", async () => {
+    const broken = guardStateFixture();
+    leftByOlderVersion(broken, 33, ["one"]);
+    broken.volumes.set("autoheal-results-7", {
+      Name: "autoheal-results-7",
+      Labels: { "autoheal.result.journal": "1", "autoheal.result.record": "{" },
+    });
+    await expect(ResultJournal.open(broken.store)).rejects.toThrow("unavailable or corrupt");
+    expect(journalVolumes(broken)).toHaveLength(33);
+
+    const tooMany = guardStateFixture();
+    leftByOlderVersion(tooMany, 2 * BOUND + 1, ["one"]);
+    await expect(ResultJournal.open(tooMany.store)).rejects.toThrow("unavailable or corrupt");
+    expect(journalVolumes(tooMany)).toHaveLength(2 * BOUND + 1);
+  });
+
+  it("is archived whole once storage works again, after two archives failed on it", async () => {
+    const f = guardStateFixture();
+    leftByOlderVersion(f, 33, ["one", "two"]);
+    const restore = removalsRefused(f);
+    const archiving = () => ResultJournal.open(f.store, undefined, true);
+    await expect(archiving()).rejects.toThrow();
+    await expect(archiving()).rejects.toThrow();
+    restore();
+    const journal = await archiving();
+    const finished = journal.finished();
+    expect(await journal.forget(finished)).toBe(2);
+    expect((await ResultJournal.open(f.store)).held()).toBe(0);
+  });
 });

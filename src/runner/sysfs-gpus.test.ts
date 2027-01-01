@@ -157,3 +157,99 @@ describe("GPUs read from the kernel's files", () => {
     expect(nameInPciIds(null, "8086", "7d67")).toBeNull();
   });
 });
+
+// FIX-232: one reader lives as long as its runner, and a slot can come to hold another card meanwhile.
+describe("a slot that comes to hold another card", () => {
+  const SLOT = "0000:03:00.0";
+  const intel = { ...arc, [`${CARD}/device/uevent`]: uevent("xe", "8086:E212", SLOT) };
+  const amd = {
+    [`${CARD}/device/uevent`]: uevent("amdgpu", "1002:73BF", SLOT),
+    [`${CARD}/device/gpu_busy_percent`]: "37\n",
+    [`${CARD}/device/mem_info_vram_used`]: "1048576\n",
+    [`${CARD}/device/mem_info_vram_total`]: "16777216\n",
+  };
+  const integrated = (device: string, idleMilliseconds: number, status = "active") => ({
+    [`${CARD}/device/uevent`]: uevent("i915", `8086:${device}`, "0000:00:02.0"),
+    [`${CARD}/device/power/runtime_status`]: status,
+    [`${CARD}/gt/gt0/rc6_residency_ms`]: String(idleMilliseconds),
+    "/usr/share/misc/pci.ids": PCI_IDS,
+  });
+  // The machine's files as they are now, whatever they were at the last look, and which of them were read.
+  const machine = (start: Record<string, string>) => {
+    const state = { tree: start, now: 0, reads: [] as string[] };
+    const files = {
+      readText: async (path: string) => (state.reads.push(path), filesOf(state.tree).readText(path)),
+      list: async (directory: string) => filesOf(state.tree).list(directory),
+    } as unknown as HostFiles;
+    const reader = () => new SysfsGpus("/", files, "/sys", () => state.now);
+    return { state, reader, gpus: reader() };
+  };
+
+  it("names and reads the new card as a reader started now does, when it is there at the very next look", async () => {
+    const { state, reader, gpus } = machine(intel);
+    expect((await gpus.read())[0]?.name).toBe("Intel Arc Pro B50");
+
+    state.tree = amd;
+
+    const read = await gpus.read();
+    expect(read).toEqual(await reader().read());
+    expect(read[0]).toMatchObject({ name: "AMD Radeon RX 6800/6800 XT / 6900 XT", utilizationPercent: 37 });
+  });
+
+  it("does the same after a look that found the slot empty", async () => {
+    const { state, reader, gpus } = machine(intel);
+    await gpus.read();
+    state.tree = {};
+    expect(await gpus.read()).toEqual([]);
+
+    state.tree = amd;
+
+    expect(await gpus.read()).toEqual(await reader().read());
+  });
+
+  it("starts the new card's busy share afresh: the card before's idle counter says nothing of it", async () => {
+    const { state, reader, gpus } = machine(integrated("7D67", 600_000));
+    await gpus.read();
+
+    // Another model on the same driver, in the same slot, its own counter starting low.
+    state.now = 5000;
+    state.tree = integrated("A7A0", 0);
+    const [replaced] = await gpus.read();
+    const [fresh] = await reader().read();
+
+    expect(replaced).toEqual(fresh);
+    expect(replaced?.utilizationPercent).toBe(0);
+    expect(replaced?.name).not.toBe("Intel Arrow Lake-S");
+  });
+
+  it("keeps the same card's name and counter history from look to look, asking for its name once", async () => {
+    const { state, gpus } = machine(integrated("7D67", 1000));
+    const namesAsked = () => state.reads.filter((path) => path.endsWith("pci.ids")).length;
+    const [first] = await gpus.read();
+    const asked = namesAsked();
+
+    state.now = 5000;
+    state.tree = integrated("7D67", 2000);
+    const [second] = await gpus.read();
+
+    expect(second).toMatchObject({ name: first!.name, utilizationPercent: 80 });
+    expect(namesAsked()).toBe(asked);
+  });
+
+  it("keeps a card's name through sleep and waking, and counts its busy share from the waking on", async () => {
+    const { state, gpus } = machine(integrated("7D67", 1000));
+    const [awake] = await gpus.read();
+
+    state.now = 60_000;
+    state.tree = integrated("7D67", 1000, "suspended");
+    expect((await gpus.read())[0]).toMatchObject({ name: awake!.name, utilizationPercent: 0 });
+
+    state.now = 120_000;
+    state.tree = integrated("7D67", 1000);
+    expect((await gpus.read())[0]).toMatchObject({ name: awake!.name, utilizationPercent: 0 });
+
+    state.now = 125_000;
+    state.tree = integrated("7D67", 2000);
+    expect((await gpus.read())[0]?.utilizationPercent).toBe(80);
+  });
+});

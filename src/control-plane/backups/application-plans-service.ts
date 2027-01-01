@@ -206,7 +206,24 @@ export class ApplicationPlansService {
     const uncollected = this.db
       .prepare("SELECT id FROM application_backup_runs WHERE status=? AND json_extract(task_json,'$.expiresAt')<=?")
       .all(APPLICATION_BACKUP_RUN_STATUS.queued, now) as { id: string }[];
-    for (const { id } of uncollected) this.fail(id, APPLICATION_BACKUP_FAILURE.expired);
+    for (const { id } of uncollected) this.endUncollected(id, APPLICATION_BACKUP_FAILURE.expired);
+  }
+  /**
+   * A queued run that no runner will collect: refused, or out of time. One a person resumed goes back to waiting for a
+   * person: its host still holds what was interrupted, and only another resume, a new attempt, lets go of that. Its
+   * retained data stays with it. Any other run ends as failed.
+   */
+  private endUncollected(runId: string, failure: ApplicationBackupFailure) {
+    const resumed = this.db
+      .prepare("SELECT 1 FROM application_backup_runs WHERE id=? AND json_extract(task_json,'$.resume')=1")
+      .get(runId);
+    if (resumed === undefined) {
+      this.fail(runId, failure);
+      return;
+    }
+    this.db
+      .prepare("UPDATE application_backup_runs SET status=?,claimed_at=NULL WHERE id=? AND status=?")
+      .run(APPLICATION_BACKUP_RUN_STATUS.recoveryRequired, runId, APPLICATION_BACKUP_RUN_STATUS.queued);
   }
   /**
    * At start: a run the dashboard was still preparing when it stopped has no writer any more. It never had a task, so no
@@ -266,8 +283,11 @@ export class ApplicationPlansService {
     }));
     const artifacts = (
       this.db
-        .prepare("SELECT * FROM application_backup_artifacts ORDER BY created_at DESC LIMIT 256")
-        .all() as ArtifactRow[]
+        // The newest, and every one kept for recovery however many came after it: its Release stays in reach.
+        .prepare(
+          "SELECT * FROM application_backup_artifacts WHERE retained_by_run_id IS NOT NULL OR id IN (SELECT id FROM application_backup_artifacts ORDER BY created_at DESC LIMIT ?) ORDER BY created_at DESC",
+        )
+        .all(APPLICATION_BACKUPS.artifactsListed) as ArtifactRow[]
     ).map((a) => ({
       id: a.id,
       planId: a.plan_id,
@@ -619,7 +639,7 @@ export class ApplicationPlansService {
     for (const row of rows) {
       if (!this.permitted(row)) {
         // A run with no requester is a scheduled capture, refused only once its plan is turned off or edited.
-        this.fail(
+        this.endUncollected(
           row.id,
           row.requested_by ? APPLICATION_BACKUP_FAILURE.requesterLostAccess : APPLICATION_BACKUP_FAILURE.planChanged,
         );
@@ -627,7 +647,7 @@ export class ApplicationPlansService {
       }
       const task = applicationBackupTaskSchema.parse(JSON.parse(row.task_json));
       if (task.expiresAt <= this.clock()) {
-        this.fail(row.id, APPLICATION_BACKUP_FAILURE.expired);
+        this.endUncollected(row.id, APPLICATION_BACKUP_FAILURE.expired);
         continue;
       }
       // A runner too old for this leaves it queued, and it expires: no older runner is sent what it cannot read.
@@ -899,8 +919,11 @@ export class ApplicationPlansService {
   private async retention(planId: string) {
     const plan = this.plan(planId);
     const retain = applicationPlanDefinitionSchema.parse(JSON.parse(plan.definition_json)).retain;
+    // One kept for recovery is out of the count: it takes no slot, and is never the one a slot is kept for.
     const rows = this.db
-      .prepare("SELECT * FROM application_backup_artifacts WHERE plan_id=? AND status=? ORDER BY created_at DESC")
+      .prepare(
+        "SELECT * FROM application_backup_artifacts WHERE plan_id=? AND status=? AND retained_by_run_id IS NULL ORDER BY created_at DESC",
+      )
       .all(planId, APPLICATION_BACKUP_ARTIFACT_STATUS.ready) as ArtifactRow[];
     // The newest that a restore can be reviewed of stays, however many newer ones cannot be: a slot is no use filled
     // by a copy nothing can put back.
@@ -908,7 +931,6 @@ export class ApplicationPlansService {
     for (const artifact of rows.slice(retain)) {
       if (
         artifact.id === newestRestorable?.id ||
-        artifact.retained_by_run_id ||
         this.db
           .prepare(
             "SELECT id FROM application_backup_runs WHERE artifact_id=? AND status IN (SELECT value FROM json_each(?))",

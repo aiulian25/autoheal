@@ -18,7 +18,7 @@ export interface DetectorDependencies {
   tasks: TasksService;
   inventory: Pick<InventoryService, "hosts" | "containers" | "unusedImages">;
   metrics: Pick<MetricsStore, "hostHistory">;
-  homeAssistant: Pick<HomeAssistantConnection, "view"> | null;
+  homeAssistant: (Pick<HomeAssistantConnection, "view"> & Partial<Pick<HomeAssistantConnection, "deviceIds">>) | null;
   ollama: Pick<OllamaMonitor, "status">;
   // The servers beside the default.
   ollamaExtras?: () => DetectorInputs["ollamaExtras"];
@@ -76,6 +76,7 @@ export class DetectorService {
       containers: inventory.containers(),
       history: (hostId) => metrics.hostHistory(hostId),
       homeAssistant: homeAssistant?.view() ?? null,
+      homeDevices: homeAssistant?.deviceIds?.() ?? null,
       ollama: ollama.status(),
       ollamaExtras: this.dependencies.ollamaExtras?.() ?? [],
       network: this.dependencies.network ?? { findings: () => [], judging: false },

@@ -141,6 +141,41 @@ describe("bounded infrastructure search", () => {
     ]);
     expect((await plane.client().get(path("Atlas"))).statusCode).toBe(401);
   });
+  // FIX-252: more rows of one name than a kind shows, stored in mixed order: the newest five, and said to be partial.
+  it.each([
+    ["incident", "incidents", "detected_at", "container_name", "Atlas-db"],
+    ["task", "tasks", "updated_at", "title", "Atlas repair"],
+  ] as const)(
+    "shows a %s's newest five of one name, whatever order they were stored in",
+    async (kind, table, at, nameColumn, name) => {
+      const sqlite = plane.services.databaseHandle.sqlite;
+      const original = sqlite.prepare(`SELECT * FROM ${table} WHERE ${nameColumn} = ?`).get(name) as Record<
+        string,
+        unknown
+      >;
+      const columns = Object.keys(original);
+      const insert = sqlite.prepare(
+        `INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map((column) => `@${column}`).join(",")})`,
+      );
+      const offsets = [7, 2, 11, 5, 9, 1, 12, 3, 10, 6, 4, 8];
+      offsets.forEach((offset, index) =>
+        insert.run({
+          ...original,
+          id: randomUUID(),
+          number: 100 + index,
+          detector_key: null,
+          [at]: plane.clock.now + offset * 1000,
+        }),
+      );
+
+      const result = (await admin.get(path(name))).json<SearchResponse>();
+
+      const shown = result.results.filter((item) => item.kind === kind);
+      expect(shown.map((item) => item.at)).toEqual([12, 11, 10, 9, 8].map((offset) => plane.clock.now + offset * 1000));
+      expect(result.partial).toBe(true);
+    },
+  );
+
   it("escapes wildcard/SQL input, bounds validation and scopes host evidence before results", async () => {
     expect((await admin.get(path("Atlas_"))).json<SearchResponse>().results.map((item) => item.title)).toEqual([
       "Atlas_literal",

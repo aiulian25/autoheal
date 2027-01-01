@@ -13,6 +13,7 @@ export type LiveEvent =
   | { kind: typeof LIVE_EVENT.job; hostId: string; jobId: string; output?: true }
   | { kind: typeof LIVE_EVENT.progress; hostId: string; jobId: string; progress: UpdateProgress }
   | { kind: typeof LIVE_EVENT.board }
+  | { kind: typeof LIVE_EVENT.packages; hostId: string; revision: number }
   // A host's latest readings, as its pages show them; its containers' usage by name, or null when too many to carry.
   | {
       kind: typeof LIVE_EVENT.metrics;

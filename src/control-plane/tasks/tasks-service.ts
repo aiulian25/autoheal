@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   API_ERRORS,
@@ -102,6 +102,8 @@ export interface TaskListFilter {
   label?: string | undefined;
   hostId?: string | undefined;
   search?: string | undefined;
+  // Only those closed at or after this moment.
+  closedSince?: number | undefined;
 }
 
 // Who did something to a task: a person, or Autoheal (its detectors and automation).
@@ -857,6 +859,9 @@ export class TasksService {
     if (filter.search !== undefined) {
       const words = `%${escapeLike(filter.search.toLowerCase())}%`;
       conditions.push(sql`lower(${tasks.title}) like ${words} escape ${LIKE_ESCAPE}`);
+    }
+    if (filter.closedSince !== undefined) {
+      conditions.push(gte(tasks.closedAt, filter.closedSince));
     }
     return conditions.filter((condition) => condition !== undefined);
   }

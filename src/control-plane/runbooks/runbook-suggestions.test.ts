@@ -175,6 +175,70 @@ describe("runbook drafts from recurring escalations", () => {
       await controlPlane.services.replayService.whenFinished(started.json<{ id: string }>().id);
     };
 
+    // FIX-124: a run that ended without answering for every incident is no score.
+    describe("beside a newer replay of the same draft that did not answer for every incident", () => {
+      const sqlite = () => controlPlane.services.databaseHandle.sqlite;
+      // A later run of the same draft on the same incidents, ended as a restart leaves one, holding the first
+      // `kept` of the earlier run's answers, the first of them `copies` times.
+      const cutShort = (earlierId: string, kept: number, copies = 1) => {
+        const run = sqlite().prepare("SELECT * FROM replay_runs WHERE id = ?").get(earlierId) as Record<
+          string,
+          unknown
+        >;
+        const later = { ...run, id: `${earlierId.slice(0, -4)}0000`, created_at: Number(run.created_at) + 60_000 };
+        const columns = Object.keys(later);
+        sqlite()
+          .prepare(`INSERT INTO replay_runs (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`)
+          .run(...Object.values(later));
+        const results = sqlite()
+          .prepare("SELECT * FROM replay_results WHERE replay_run_id = ? ORDER BY id")
+          .all(earlierId) as Record<string, unknown>[];
+        const copied = [...Array.from({ length: copies - 1 }, () => results[0]!), ...results.slice(0, kept)];
+        for (const { id: _id, ...result } of copied) {
+          const fields = Object.keys(result);
+          sqlite()
+            .prepare(`INSERT INTO replay_results (${fields.join(",")}) VALUES (${fields.map(() => "?").join(",")})`)
+            .run(...Object.values({ ...result, replay_run_id: later.id }));
+        }
+        return String(later.id);
+      };
+      const scored = async () => {
+        for (const days of [6, 4, 1]) await settle("paperless", days, restartTika);
+        const [suggestion] = await suggested();
+        ollama.handler = answersAsTheFix;
+        return drafted(suggestion!.key);
+      };
+
+      it.each([
+        ["no answer at all", 0],
+        ["an answer for one of the three", 1],
+      ])("keeps the score of the last one that did, with %s", async (_what, kept) => {
+        const view = await scored();
+        const whole = { id: view.replay!.id, status: "finished", matched: 3, incidents: 3 };
+        expect((await suggested())[0]!.replay).toEqual(whole);
+
+        cutShort(view.replay!.id, kept);
+
+        expect((await suggested())[0]!.replay).toEqual(whole);
+      });
+
+      it("counts an incident answered twice once, and takes that run when it answered for all three", async () => {
+        const view = await scored();
+
+        const later = cutShort(view.replay!.id, 3, 2);
+
+        expect((await suggested())[0]!.replay).toEqual({ id: later, status: "finished", matched: 3, incidents: 3 });
+      });
+
+      it("does not take two answers for one incident as answers for two", async () => {
+        const view = await scored();
+
+        cutShort(view.replay!.id, 2, 2);
+
+        expect((await suggested())[0]!.replay).toMatchObject({ id: view.replay!.id, matched: 3 });
+      });
+    });
+
     it("stays the case's own when its draft is replayed on other incidents, or beside another draft", async () => {
       for (const days of [6, 4, 1]) await settle("paperless", days, restartTika);
       const [suggestion] = await suggested();

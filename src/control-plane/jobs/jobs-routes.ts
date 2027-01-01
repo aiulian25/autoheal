@@ -74,6 +74,8 @@ const hostActionBody = z.union([
   z.object({ action: z.literal(JOB_ACTION.removeVolumes), volumeRemoval: volumeRemovalSchema }),
   // As a reminder's button asks for it: only while the host says it needs one. A person's own reboot leaves this out.
   z.object({ action: z.literal(JOB_ACTION.reboot), onlyIfNeeded: z.literal(true) }),
+  // A person's own reboot, asked for again once told that the host's packages are half-installed.
+  z.object({ action: z.literal(JOB_ACTION.reboot), despiteHalfInstalled: z.literal(true) }),
   z.object({
     action: z.enum(HOST_PACKAGE_ACTIONS),
     packages: z.array(packageNameSchema).max(HOST_PACKAGE_LIMIT).default([]),
@@ -128,6 +130,9 @@ export function registerJobsRoutes(
     if ("onlyIfNeeded" in body) {
       return hostPackages.requestNeededReboot(author, hostId);
     }
+    if ("despiteHalfInstalled" in body) {
+      return hostPackages.requestRebootDespiteHalfInstalled(author, hostId);
+    }
     if ("packages" in body) {
       return hostPackages.request(author, hostId, body.action, body.packages);
     }
@@ -171,7 +176,9 @@ export function registerJobsRoutes(
               JOB_ACTION.update,
               previews[name]!,
             );
-            return [name, { fingerprint: answer.fingerprint, members: answer.members.map((member) => member.name) }];
+            const containerId = answer.rolloutSafety?.sourceContainerId;
+            const members = answer.members.map((member) => member.name);
+            return [name, { fingerprint: answer.fingerprint, members, ...(containerId ? { containerId } : {}) }];
           }),
         )
       : undefined;

@@ -18,7 +18,7 @@ import {
   SELF_UPDATE_UNREADABLE,
 } from "../../shared/constants.js";
 import { runSelfUpdate } from "../../commands/self-update.js";
-import { SelfUpdateDatabaseFiles, type SelfUpdateDatabase } from "./self-update-database.js";
+import { NO_DATABASE, SelfUpdateDatabaseFiles, type SelfUpdateDatabase } from "./self-update-database.js";
 import { selfUpdate, type SelfUpdateTiming } from "./self-update-helper.js";
 import { SelfUpdateOutcomeFile, outcomeIn, type JournalledOutcome } from "./self-update-outcome.js";
 
@@ -80,6 +80,10 @@ describe("Autoheal's update helper", () => {
     rmSync(data, { recursive: true, force: true });
   });
 
+  // A container as the helper names it: by its name, or by its identity once it has checked whose it is.
+  const containerBy = (reference: string) =>
+    engine.containers.get(reference) ?? [...engine.containers.values()].find(({ Id }) => Id === reference);
+
   // Docker as the helper finds it, noting the order of what matters; the new image migrates as it starts.
   class WatchedDocker extends DockerClient {
     migrates = false;
@@ -87,20 +91,20 @@ describe("Autoheal's update helper", () => {
     stubborn: string | null = null;
 
     override async stop(reference: string, grace: number) {
-      const image = engine.containers.get(reference)?.Image;
+      const image = containerBy(reference)?.Image;
       events.push(`stop ${image}`);
       if (image === this.stubborn) return;
       return super.stop(reference, grace);
     }
 
     override async start(reference: string) {
-      const image = engine.containers.get(reference)?.Image;
+      const image = containerBy(reference)?.Image;
       events.push(`start ${image} on ${schema()}`);
       if (image === NEW_IMAGE && this.migrates) schema(NEW_SCHEMA);
       await super.start(reference);
       if (image === NEW_IMAGE && this.stubborn === NEW_IMAGE) {
         // Up, but never healthy: the case where something could still be writing.
-        const container = engine.containers.get(reference)!;
+        const container = containerBy(reference)!;
         container.State = { ...container.State, Running: true, Health: { Status: "unhealthy" } };
       }
     }
@@ -130,6 +134,47 @@ describe("Autoheal's update helper", () => {
   // Each phase is recorded as it begins, so one status can be written more than once.
   const statuses = () => steps.map(({ status }) => status).filter((status, index, all) => status !== all[index - 1]);
   const lastStep = () => steps.at(-1)!;
+
+  // FIX-237: the attempt the dashboard named as it asked is on every step, the one a rollback is settled for.
+  it("keeps on every step the attempt the dashboard named, and makes none up where its record named none", async () => {
+    const ATTEMPT = "77777777-7777-4777-8777-777777777777";
+    const asked = (attempt: string | null): JournalledOutcome => ({
+      status: SELF_UPDATE_STATUS.updating,
+      from: OLD_IMAGE,
+      to: NEW_IMAGE,
+      reference: "autoheal:local",
+      startedAt: 1,
+      finishedAt: null,
+      message: SELF_UPDATE_TEXT.started,
+      attempt,
+      recovery: {
+        version: SELF_UPDATE.recoveryVersion,
+        phase: SELF_UPDATE_PHASE.preparing,
+        original: containerIdOf(NAME),
+        name: NAME,
+        snapshot: null,
+      },
+    });
+    engine.failingImages.add(NEW_IMAGE);
+
+    await update(new WatchedDocker(engine.socketPath), asked(ATTEMPT));
+    expect(steps.length).toBeGreaterThan(2);
+    expect(steps.every((step) => step.attempt === ATTEMPT)).toBe(true);
+
+    steps = [];
+    await update(new WatchedDocker(engine.socketPath), asked(null));
+    expect(steps.every((step) => step.attempt === null)).toBe(true);
+  });
+
+  it("puts on record which container it made, before that one starts", async () => {
+    await update();
+
+    const made = engine.containers.get(NAME)!.Id;
+    const firstNaming = steps.findIndex((step) => step.recovery?.replacement === made);
+    expect(firstNaming).toBeGreaterThan(-1);
+    expect(events.indexOf(`start ${NEW_IMAGE} on ${OLD_SCHEMA}`)).toBeGreaterThan(-1);
+    expect(steps.slice(0, firstNaming).every((step) => (step.recovery?.replacement ?? null) === null)).toBe(true);
+  });
 
   it("replaces the control plane's container on the new image, with what it was given, and removes the old once it held", async () => {
     const outcome = await update();
@@ -202,7 +247,7 @@ describe("Autoheal's update helper", () => {
       // Start is accepted and the container still does not run: the case a bare start() would call a success.
       class RefusingRestart extends RefusingRename {
         override async start(reference: string) {
-          if (engine.containers.get(reference)?.Image === OLD_IMAGE) {
+          if (containerBy(reference)?.Image === OLD_IMAGE) {
             events.push("start ignored");
             return;
           }
@@ -219,6 +264,153 @@ describe("Autoheal's update helper", () => {
       expect(existsSync(snapshotFile())).toBe(true);
       expect(lastStep().recovery).toMatchObject({ phase: SELF_UPDATE_PHASE.rollingBack, name: NAME });
       expect(engine.containers.get(NAME)).toMatchObject({ Image: OLD_IMAGE, State: { Running: false } });
+    });
+  });
+
+  // FIX-080: that it is going back is written down first, and that write can fail as any other can.
+  describe("when it cannot write down that it is going back", () => {
+    const noRoom = new Error("ENOSPC: no space left on device, write");
+    const notSaved = SELF_UPDATE_TEXT.progressNotSaved(describeError(noRoom));
+    // No room for the record from the moment it turns back; how it ended can be written, or not, as a test says.
+    const recordUntilItTurnsBack =
+      (endingToo = false) =>
+      (step: JournalledOutcome) => {
+        if (step.recovery?.phase === SELF_UPDATE_PHASE.rollingBack) throw noRoom;
+        if (endingToo && step.recovery === null) throw noRoom;
+        steps.push(step);
+      };
+    class RefusingCreate extends WatchedDocker {
+      override async create(): Promise<string> {
+        events.push("create refused");
+        throw new Error("no space left on device");
+      }
+    }
+    // Made, and the answer lost: the helper only hears that it failed, and has no id for what was made.
+    class LostCreateAnswer extends WatchedDocker {
+      override async create(...given: Parameters<DockerClient["create"]>): Promise<string> {
+        await super.create(...given);
+        events.push("create done, answer lost");
+        throw new Error("socket hang up");
+      }
+    }
+    class RefusingRename extends WatchedDocker {
+      override async rename(from: string, to: string) {
+        if (to !== PREVIOUS) return super.rename(from, to);
+        throw new Error(`conflict: a container named ${to} is already in use`);
+      }
+    }
+    class LostRenameAnswer extends WatchedDocker {
+      override async rename(from: string, to: string) {
+        await super.rename(from, to);
+        if (to === PREVIOUS) throw new Error("socket hang up");
+      }
+    }
+    // Asked to start, and the answer lost: it may be running, and writing.
+    class LostStartAnswer extends WatchedDocker {
+      override async start(reference: string) {
+        await super.start(reference);
+        if (containerBy(reference)?.Image === NEW_IMAGE) throw new Error("socket hang up");
+      }
+    }
+    const MODES = [
+      ["the dashboard's", () => watchedDatabase()],
+      ["a runner's, which has no database", () => NO_DATABASE],
+    ] as const;
+    const originalIsBack = () => {
+      expect([...engine.containers.keys()]).toEqual([NAME]);
+      expect(engine.containers.get(NAME)).toMatchObject({
+        Id: containerIdOf(NAME),
+        Image: OLD_IMAGE,
+        State: { Running: true },
+      });
+      expect(engine.removals).not.toContain(containerIdOf(NAME));
+      expect(events).not.toContain("restore?");
+      expect(schema()).toBe(OLD_SCHEMA);
+    };
+
+    describe.each(MODES)("for %s container", (_whose, database) => {
+      it.each([
+        ["Docker refused to make the new one", RefusingCreate],
+        ["Docker would not park the original", RefusingRename],
+        ["Docker parked the original and its answer was lost", LostRenameAnswer],
+        ["Docker made the new one and its answer was lost", LostCreateAnswer],
+      ])("puts the original back, running under its name, when %s", async (_what, Docker) => {
+        const outcome = await selfUpdate(
+          new Docker(engine.socketPath),
+          REQUEST,
+          recordUntilItTurnsBack(),
+          database(),
+          null,
+          TIMING,
+        );
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.failed);
+        expect(outcome.message).toContain(notSaved);
+        expect(outcome.finishedAt).not.toBeNull();
+        originalIsBack();
+        // How it ended could be written, and is: nothing is left for a later helper to take up.
+        expect(lastStep()).toMatchObject({ status: SELF_UPDATE_STATUS.failed, recovery: null, dataRestored: false });
+      });
+
+      it("still says how it ended when that cannot be written down either", async () => {
+        const outcome = await selfUpdate(
+          new RefusingCreate(engine.socketPath),
+          REQUEST,
+          recordUntilItTurnsBack(true),
+          database(),
+          null,
+          TIMING,
+        );
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.failed);
+        expect(outcome.message).toContain("no space left on device");
+        originalIsBack();
+      });
+
+      it("leaves everything as it is once the new one was asked to start: it may have written", async () => {
+        const outcome = await selfUpdate(
+          new LostStartAnswer(engine.socketPath),
+          REQUEST,
+          recordUntilItTurnsBack(),
+          database(),
+          null,
+          TIMING,
+        );
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        expect(outcome.message).toContain(SELF_UPDATE_TEXT.mayHaveWritten);
+        expect(outcome.message).toContain(notSaved);
+        expect(outcome.finishedAt).toBeNull();
+        // Nothing stopped, removed, renamed or put back: the original is kept aside, and what was made is still there.
+        expect(engine.removals).toEqual([]);
+        expect(events).not.toContain("restore?");
+        expect(engine.containers.get(PREVIOUS)).toMatchObject({ Id: containerIdOf(NAME), State: { Running: false } });
+        expect(engine.containers.get(NAME)).toMatchObject({ Image: NEW_IMAGE });
+        // The last thing on record is the step before, which a later helper takes up from.
+        expect(lastStep().recovery).toMatchObject({ phase: SELF_UPDATE_PHASE.replacing });
+      });
+    });
+
+    it("puts no database back when the promise that it will go back cannot be written, and says it is blocked", async () => {
+      const docker = new WatchedDocker(engine.socketPath);
+      docker.migrates = true;
+      engine.failingImages.add(NEW_IMAGE);
+      // Room for every step but the one that says the database is going back.
+      const record = (step: JournalledOutcome) => {
+        if (step.dataRestored) throw noRoom;
+        steps.push(step);
+      };
+
+      const outcome = await selfUpdate(docker, REQUEST, record, watchedDatabase(), null, TIMING);
+
+      expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+      expect(outcome.message).toContain(notSaved);
+      expect(events).not.toContain("restore?");
+      expect(schema()).toBe(NEW_SCHEMA);
+      expect(existsSync(snapshotFile())).toBe(true);
+      // The old one is not started on a database it cannot open.
+      expect(engine.containers.get(PREVIOUS)).toMatchObject({ State: { Running: false } });
+      expect(lastStep().recovery).toMatchObject({ phase: SELF_UPDATE_PHASE.rollingBack });
     });
   });
 
@@ -353,7 +545,7 @@ describe("Autoheal's update helper", () => {
       engine.failingImages.add(NEW_IMAGE);
       class Writing extends WatchedDocker {
         override async start(reference: string) {
-          if (engine.containers.get(reference)?.Image === NEW_IMAGE) {
+          if (containerBy(reference)?.Image === NEW_IMAGE) {
             const sqlite = new Database(path);
             sqlite.exec("INSERT INTO kept VALUES ('written by the new one')");
             sqlite.close();
@@ -372,7 +564,7 @@ describe("Autoheal's update helper", () => {
       engine.failingImages.add(NEW_IMAGE);
       class Damaging extends WatchedDocker {
         override async start(reference: string) {
-          if (engine.containers.get(reference)?.Image === NEW_IMAGE) writeFileSync(path, "not a database");
+          if (containerBy(reference)?.Image === NEW_IMAGE) writeFileSync(path, "not a database");
           return super.start(reference);
         }
       }
@@ -660,6 +852,103 @@ describe("Autoheal's update helper", () => {
 
       expect(outcome.status).toBe(SELF_UPDATE_STATUS.succeeded);
       expect(existsSync(snapshotFile())).toBe(false);
+    });
+
+    // FIX-208: with the original still kept aside, only this update's own containers are acted on.
+    describe("with the original kept aside and something under its name", () => {
+      const resumedWith = (earlier: Awaited<ReturnType<typeof stopPartway>>, replacement?: string) =>
+        update(new WatchedDocker(engine.socketPath), {
+          ...earlier,
+          recovery: replacement === undefined ? { ...earlier.recovery } : { ...earlier.recovery, replacement },
+        });
+      const untouched = () => {
+        expect(engine.containers.has(PREVIOUS)).toBe(true);
+        expect(engine.removals).toEqual([]);
+        expect(existsSync(snapshotFile())).toBe(true);
+        expect(lastStep().recovery).not.toBeNull();
+      };
+
+      it("does not call another's healthy container this update's, and removes nothing", async () => {
+        const earlier = await stopPartway();
+        engine.add(runningContainer(NAME, { Image: EARLIER_IMAGE }));
+
+        const outcome = await resumedWith(earlier);
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        expect(outcome.message).toContain(SELF_UPDATE_TEXT.notThisUpdates(NAME));
+        expect(engine.containers.get(NAME)).toMatchObject({ Image: EARLIER_IMAGE, State: { Running: true } });
+        untouched();
+      });
+
+      it("does not stop or remove another's container that is not well", async () => {
+        const earlier = await stopPartway();
+        engine.add(
+          runningContainer(NAME, { Image: EARLIER_IMAGE, State: { Running: true, Health: { Status: "unhealthy" } } }),
+        );
+
+        const outcome = await resumedWith(earlier);
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        expect(events.filter((event) => event.startsWith("stop "))).toEqual([]);
+        expect(engine.containers.get(NAME)).toMatchObject({ Image: EARLIER_IMAGE, State: { Running: true } });
+        untouched();
+      });
+
+      it("does not take a container on the asked image for the one its record names", async () => {
+        const earlier = await stopPartway();
+        engine.add(runningContainer(NAME, { Image: NEW_IMAGE }));
+
+        const outcome = await resumedWith(earlier, containerIdOf("the-one-this-update-made"));
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        untouched();
+      });
+
+      it("stops watching, and removes nothing, when what holds its name changes meanwhile", async () => {
+        const earlier = await stopPartway();
+        engine.add(runningContainer(NAME, { Image: NEW_IMAGE }));
+        // Swapped by hand a moment into the watch: the same name, another container.
+        setTimeout(() => {
+          engine.containers.delete(NAME);
+          engine.add(runningContainer(NAME, { Id: containerIdOf("put-there-by-hand"), Image: EARLIER_IMAGE }));
+        }, TIMING.watchMilliseconds / 3);
+
+        const outcome = await resumedWith(earlier);
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        expect(engine.containers.get(NAME)).toMatchObject({ Image: EARLIER_IMAGE, State: { Running: true } });
+        untouched();
+      });
+
+      it("does not remove another container found under the kept name once the new one held", async () => {
+        const earlier = await stopPartway();
+        engine.add(runningContainer(NAME, { Image: NEW_IMAGE }));
+        // A moment into the watch the one set aside is gone, and its name is someone else's.
+        setTimeout(() => {
+          engine.containers.delete(PREVIOUS);
+          engine.add(runningContainer(PREVIOUS, { Id: containerIdOf("someone-elses"), Image: EARLIER_IMAGE }));
+        }, TIMING.watchMilliseconds / 3);
+
+        const outcome = await resumedWith(earlier);
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.blocked);
+        expect(outcome.message).toContain(SELF_UPDATE_TEXT.notTheOriginal(PREVIOUS));
+        expect(engine.containers.get(PREVIOUS)).toMatchObject({ Image: EARLIER_IMAGE, State: { Running: true } });
+        expect(engine.removals).toEqual([]);
+        expect(existsSync(snapshotFile())).toBe(true);
+      });
+
+      it("still finishes the one its record names, and a record from before that was kept by its image", async () => {
+        const earlier = await stopPartway();
+        const made = runningContainer(NAME, { Image: NEW_IMAGE });
+        engine.add(made);
+
+        const outcome = await resumedWith(earlier, made.Id);
+
+        expect(outcome.status).toBe(SELF_UPDATE_STATUS.succeeded);
+        expect(engine.containers.has(PREVIOUS)).toBe(false);
+        expect(existsSync(snapshotFile())).toBe(false);
+      });
     });
 
     it("says it went back and a container started elsewhere runs, never that the new one held", async () => {

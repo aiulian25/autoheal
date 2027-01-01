@@ -40,7 +40,18 @@ describe("isBroken", () => {
     expect(isBroken(finished, "unless-stopped")).toBe(true);
     expect(isBroken(finished, "always")).toBe(true);
     expect(isBroken({ Running: false, ExitCode: 1 }, "no")).toBe(true);
-    expect(isBroken({ Running: false, ExitCode: 0, Health: { Status: "unhealthy" } }, "no")).toBe(true);
+  });
+
+  // FIX-254: the exit code decides; a last unhealthy check kept after the exit does not make the job run again.
+  it.each([
+    ["no", false],
+    ["on-failure", false],
+    ["unless-stopped", true],
+    ["always", true],
+  ])("judges a job that exits 0 after an unhealthy check under %s by its exit alone", (policy, broken) => {
+    const finishedUnhealthy = { Running: false, ExitCode: 0, Health: { Status: "unhealthy" } };
+    expect(isBroken(finishedUnhealthy, policy)).toBe(broken);
+    expect(isBroken({ ...finishedUnhealthy, ExitCode: 1 }, policy)).toBe(true);
   });
 });
 

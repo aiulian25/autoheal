@@ -1,4 +1,4 @@
-import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -486,6 +486,55 @@ describe("the review", () => {
     expect(view.comments).toHaveLength(1);
     expect(view.leftovers).toHaveLength(3);
     expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.complete);
+  });
+
+  // FIX-131: a folder that is there and cannot be listed was not looked at, which is not the same as empty.
+  describe("with a folder of the configuration that cannot be listed", () => {
+    const withPackages = (unlistable: string) => {
+      mkdirSync(join(root, "packages", "lights"), { recursive: true });
+      writeFileSync(join(root, "packages", "heating.yaml"), "automation: []\n");
+      writeFileSync(join(root, "packages", "lights", "hall.yaml"), "light: !include missing.yaml\n");
+      chmodSync(join(root, unlistable), 0o000);
+    };
+    // Given back its listing, so the folder can be removed after the test.
+    afterEach(() => {
+      for (const folder of ["packages/lights", "packages"]) {
+        try {
+          chmodSync(join(root, folder), 0o755);
+        } catch {
+          // Not made in this test.
+        }
+      }
+    });
+
+    it.each([
+      ["packages", "packages/", ["automations.yaml", "configuration.yaml"]],
+      ["packages/lights", "packages/lights/", ["automations.yaml", "configuration.yaml", "packages/heating.yaml"]],
+    ])("names %s as left out, and still reads the rest", async (unlistable, named, read) => {
+      withPackages(unlistable);
+
+      const { files, skipped } = await readYamlFiles(root);
+
+      expect(skipped).toEqual([{ path: named, why: "unreadable" }]);
+      expect(files.map(({ path }) => path).toSorted()).toEqual(read);
+    });
+
+    it("says the review is of part of the configuration, and lists the folder with what was not read", async () => {
+      withPackages("packages");
+
+      const view = await reviewWith().view();
+
+      expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.partial);
+      expect(view.skippedFiles).toEqual([{ path: "packages/", why: "unreadable" }]);
+    });
+
+    it("leaves a folder that is simply not there out of it, as before", async () => {
+      const { skipped } = await readYamlFiles(root);
+      const view = await reviewWith().view();
+
+      expect(skipped).toEqual([]);
+      expect(view.referenceCheck).toBe(HOME_REFERENCE_CHECK.complete);
+    });
   });
 
   it.each([

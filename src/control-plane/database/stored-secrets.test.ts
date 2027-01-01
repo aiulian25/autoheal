@@ -6,14 +6,19 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { TEST_BACKUP_PASSPHRASE, startTestControlPlane } from "../../../test/support/control-plane.js";
+import { API_ROUTES, STORED_SECRET_KIND } from "../../shared/api.js";
+import { APPLICATION_BACKUP_ARTIFACT_STATUS } from "../../shared/application-backups.js";
 import { IN_MEMORY_DATABASE, SETTING_KEYS } from "../../shared/constants.js";
+import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
+import { encryptBackup } from "../backups/backup-crypto.js";
 import { DatabaseHandle } from "./connection.js";
 import { identityMigration } from "./migrations/0001-identity.js";
 import { SecretBox, isSealed } from "./secret-box.js";
 import { sealStoredSecrets, unreadableSecrets } from "./stored-secrets.js";
 
 const box = SecretBox.fromPassphrase(TEST_BACKUP_PASSPHRASE);
-const otherBox = SecretBox.fromPassphrase("another-backup-passphrase-0123456789abcdef");
+const OTHER_PASSPHRASE = "another-backup-passphrase-0123456789abcdef";
+const otherBox = SecretBox.fromPassphrase(OTHER_PASSPHRASE);
 const SEED = "JBSWY3DPEHPK3PXP";
 const PENDING_SEED = "KRSXG5CTMVRXEZLU";
 
@@ -80,7 +85,7 @@ describe("the secrets the database keeps", () => {
       )
       .run();
 
-    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 8, unreadable: 0 });
+    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 8, unreadable: [] });
     const sshKey = sqlite.prepare("SELECT private_key AS key, passphrase FROM ssh_keys").get() as Record<
       string,
       string
@@ -105,12 +110,12 @@ describe("the secrets the database keeps", () => {
     const webhook = JSON.parse(settingOf(sqlite, SETTING_KEYS.webhook));
     expect([box.open(webhook.url), box.open(webhook.token), webhook.format]).toEqual([hook, "bearer", "json"]);
 
-    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 0, unreadable: 0 });
+    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 0, unreadable: [] });
     expect(secretsOf(sqlite, plain).active).toBe(active);
     handle.close();
   });
 
-  it("counts what another passphrase sealed, and leaves it for a person to replace", () => {
+  it("counts what another passphrase sealed, and leaves it for a person to replace", async () => {
     const handle = new DatabaseHandle(IN_MEMORY_DATABASE);
     const sqlite = handle.sqlite;
     const foreign = otherBox.seal(SEED);
@@ -129,20 +134,27 @@ describe("the secrets the database keeps", () => {
       )
       .run(otherBox.seal("PRIVATE KEY"));
 
-    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 0, unreadable: 4 });
+    const four = [
+      { kind: STORED_SECRET_KIND.authenticator, count: 1 },
+      { kind: STORED_SECRET_KIND.integration, count: 2 },
+      { kind: STORED_SECRET_KIND.sshKey, count: 1 },
+    ];
+    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 0, unreadable: four });
     expect(secretsOf(sqlite, user).active).toBe(foreign);
-    expect(unreadableSecrets(sqlite, box)).toBe(4);
-    expect(unreadableSecrets(sqlite, otherBox)).toBe(0);
+    expect(await unreadableSecrets(sqlite, box, TEST_BACKUP_PASSPHRASE)).toEqual(four);
+    expect(await unreadableSecrets(sqlite, otherBox, OTHER_PASSPHRASE)).toEqual([]);
     handle.close();
   });
 
-  it("reads a backup from before the settings table, where plain secrets are not unreadable", () => {
+  it("reads a backup from before the settings table, where plain secrets are not unreadable", async () => {
     const sqlite = new Database(IN_MEMORY_DATABASE);
     sqlite.exec(identityMigration.sql);
     addUser(sqlite, SEED);
-    expect(unreadableSecrets(sqlite, box)).toBe(0);
+    expect(await unreadableSecrets(sqlite, box, TEST_BACKUP_PASSPHRASE)).toEqual([]);
     addUser(sqlite, otherBox.seal(SEED));
-    expect(unreadableSecrets(sqlite, box)).toBe(1);
+    expect(await unreadableSecrets(sqlite, box, TEST_BACKUP_PASSPHRASE)).toEqual([
+      { kind: STORED_SECRET_KIND.authenticator, count: 1 },
+    ]);
     sqlite.close();
   });
 
@@ -167,5 +179,107 @@ describe("the secrets the database keeps", () => {
     expect(settingOf(sqlite, SETTING_KEYS.gotify)).not.toContain("app-token");
     await controlPlane.app.close();
     await controlPlane.runnerApp.close();
+  });
+});
+
+// FIX-247: a row with the given values, every other required column given a stand-in; references are not checked.
+function insertRow(sqlite: Database.Database, table: string, values: Record<string, string | number>) {
+  const columns = sqlite
+    .prepare('SELECT name, type, "notnull" AS required, dflt_value AS fallback FROM pragma_table_info(?)')
+    .all(table) as { name: string; type: string; required: number; fallback: string | null }[];
+  const row: Record<string, string | number> = { ...values };
+  for (const { name, type, required, fallback } of columns) {
+    if (required === 1 && fallback === null && !(name in row)) row[name] = type === "INTEGER" ? 0 : `${name}-1`;
+  }
+  const names = Object.keys(row);
+  sqlite.pragma("foreign_keys = OFF");
+  sqlite
+    .prepare(`INSERT INTO ${table} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`)
+    .run(...names.map((name) => row[name]));
+}
+
+// One of each kind that is only ever written sealed, sealed with `sealed`; and an application backup's key.
+async function everySealedKind(sqlite: Database.Database, sealed: SecretBox, passphrase: string) {
+  insertRow(sqlite, "registry_credentials", { id: "r1", sealed_password: sealed.seal("registry-password") });
+  setSetting(sqlite, SETTING_KEYS.jarvis, JSON.stringify({ webhookId: sealed.seal("autoheal-hook") }));
+  insertRow(sqlite, "jarvis_items", { id: "q1", code_sealed: sealed.seal("question-code") });
+  insertRow(sqlite, "jobs", {
+    id: "j1",
+    install_payload: sealed.seal("{}"),
+    install_retry: sealed.seal("{}"),
+    edit_settings: sealed.seal("{}"),
+  });
+  const key = Buffer.from(await encryptBackup(Buffer.from("AGE-SECRET-KEY-1"), passphrase)).toString("base64");
+  insertRow(sqlite, "application_backup_artifacts", {
+    id: "a1",
+    key_ciphertext: key,
+    status: APPLICATION_BACKUP_ARTIFACT_STATUS.ready,
+  });
+}
+
+const EVERY_KIND = [
+  { kind: STORED_SECRET_KIND.registry, count: 1 },
+  { kind: STORED_SECRET_KIND.jarvisWebhook, count: 1 },
+  { kind: STORED_SECRET_KIND.jarvisQuestion, count: 1 },
+  { kind: STORED_SECRET_KIND.jobPayload, count: 3 },
+  { kind: STORED_SECRET_KIND.applicationBackupKey, count: 1 },
+];
+const byKindName = (list: readonly { kind: string }[]) => [...list].sort((a, b) => a.kind.localeCompare(b.kind));
+const dump = (sqlite: Database.Database) =>
+  ["registry_credentials", "jarvis_items", "jobs", "application_backup_artifacts", "settings"].map((table) =>
+    sqlite.prepare(`SELECT * FROM ${table}`).all(),
+  );
+
+describe("values sealed only ever, under another passphrase", () => {
+  it("are each counted by kind, at start and in a backup's check, and none is changed", async () => {
+    const handle = new DatabaseHandle(IN_MEMORY_DATABASE);
+    const sqlite = handle.sqlite;
+    await everySealedKind(sqlite, otherBox, OTHER_PASSPHRASE);
+    const before = dump(sqlite);
+
+    const atStart = sealStoredSecrets(sqlite, box);
+    const counted = await unreadableSecrets(sqlite, box, TEST_BACKUP_PASSPHRASE);
+
+    expect(atStart.sealed).toBe(0);
+    expect(byKindName(atStart.unreadable)).toEqual(
+      byKindName(EVERY_KIND.filter(({ kind }) => kind !== STORED_SECRET_KIND.applicationBackupKey)),
+    );
+    expect(byKindName(counted)).toEqual(byKindName(EVERY_KIND));
+    expect(await unreadableSecrets(sqlite, otherBox, OTHER_PASSPHRASE)).toEqual([]);
+    expect(dump(sqlite)).toEqual(before);
+    handle.close();
+  });
+
+  it("are left as they are when plain, never sealed by the conversion meant for an older Autoheal's", () => {
+    const handle = new DatabaseHandle(IN_MEMORY_DATABASE);
+    const sqlite = handle.sqlite;
+    insertRow(sqlite, "registry_credentials", { id: "r1", sealed_password: "plain" });
+    insertRow(sqlite, "jobs", { id: "j1", install_payload: "{}" });
+
+    expect(sealStoredSecrets(sqlite, box)).toEqual({ sealed: 0, unreadable: [] });
+    expect(sqlite.prepare("SELECT sealed_password AS value FROM registry_credentials").get()).toEqual({
+      value: "plain",
+    });
+    expect(sqlite.prepare("SELECT install_payload AS value FROM jobs").get()).toEqual({ value: "{}" });
+    handle.close();
+  });
+
+  it("are shown in Settings while they are there, and not once one is put in again", async () => {
+    const controlPlane = await startTestControlPlane();
+    try {
+      const admin = (await fullySignedInAdmin(controlPlane)).client;
+      const sqlite = controlPlane.services.databaseHandle.sqlite;
+      expect((await admin.get(API_ROUTES.unreadableSecrets)).json()).toEqual([]);
+
+      await everySealedKind(sqlite, otherBox, OTHER_PASSPHRASE);
+      expect(byKindName((await admin.get(API_ROUTES.unreadableSecrets)).json())).toEqual(byKindName(EVERY_KIND));
+
+      sqlite.prepare("UPDATE registry_credentials SET sealed_password = ?").run(box.seal("registry-password"));
+      const after = (await admin.get(API_ROUTES.unreadableSecrets)).json<{ kind: string }[]>();
+      expect(after.map(({ kind }) => kind)).not.toContain(STORED_SECRET_KIND.registry);
+    } finally {
+      await controlPlane.app.close();
+      await controlPlane.runnerApp.close();
+    }
   });
 });

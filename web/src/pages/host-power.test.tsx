@@ -107,6 +107,37 @@ describe("reboot and shut down, on a host's page", () => {
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "shutdown" }]));
   });
 
+  // FIX-258: refused over half-installed packages, the reboot is offered again with what it risks, never silently.
+  it("offers a reboot refused over half-installed packages again, saying which belong to the kernel it starts", async () => {
+    const fetch = show(<PowerButtons host={host} />);
+    const refusal = {
+      error: "package_unsafe",
+      affectedPackages: ["linux-modules-nvidia-580-7.0.0-56-generic", "alder-tools"],
+      bootKernel: "7.0.0-56-generic",
+      ofBootKernel: ["linux-modules-nvidia-580-7.0.0-56-generic"],
+      unverified: false,
+      rebootAnyway: true,
+    };
+    fetch.mockImplementationOnce(
+      async () =>
+        new Response(JSON.stringify(refusal), { status: 409, headers: { "content-type": "application/json" } }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.reboot }));
+    fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.confirm.go.reboot }));
+
+    const anyway = await screen.findByRole("group", { name: POWER_TEXT.anyway.title("OrionBx3") });
+    expect(anyway.className).toContain("ask-band-danger");
+    const said = within(anyway).getByRole("note").textContent;
+    expect(said).toContain(POWER_TEXT.anyway.halfInstalled(refusal.affectedPackages));
+    expect(said).toContain(POWER_TEXT.anyway.kernel(refusal.ofBootKernel, "7.0.0-56-generic"));
+    expect(said).toContain("from a terminal on the host");
+
+    fireEvent.click(within(anyway).getByRole("button", { name: POWER_TEXT.anyway.go }));
+    await waitFor(() =>
+      expect(posted(fetch)).toEqual([{ action: "reboot" }, { action: "reboot", despiteHalfInstalled: true }]),
+    );
+  });
+
   it("warns that the dashboard goes down too on the machine it runs on, and offers nothing where systemd can't be asked", async () => {
     show(<PowerButtons host={{ ...host, kind: "local" }} />, "h1");
     fireEvent.click(screen.getByRole("button", { name: POWER_TEXT.reboot }));

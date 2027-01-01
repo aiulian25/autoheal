@@ -22,7 +22,7 @@ A dashboard holds at most 32 plans and 512 MiB of application backups. A capture
 
 **Capture application backup** takes one now; **Repeat every** so many hours (at least one) takes them on a schedule, and blank means only when asked. A capture turns off each container's restart policy, stops the running ones, and requires each to exit cleanly (exit code 0, not killed for memory). It checks that the group is still the same, then copies the volumes, and refuses the backup if any file changed meanwhile. Then it puts the restart policies back and starts the containers that were running. A schedule therefore means downtime.
 
-The copy keeps numeric owners, permissions, timestamps, hard links, symbolic links, ACLs and extended attributes. It is made by a short-lived helper container from the runner's own image, with no network, a read-only root, every capability dropped and 128 MiB of memory. The unencrypted copy only exists in the helper's own memory-backed scratch folder: the helper encrypts the files and their manifest with age before anything leaves the host.
+The copy keeps numeric owners, permissions, timestamps, hard links, symbolic links, ACLs and extended attributes. It is made by a short-lived helper container from the runner's own image, with no network, a read-only root and 128 MiB of memory. Every default capability is dropped and five are given back, the ones copying files with their owners and permissions needs: `CHOWN`, `DAC_OVERRIDE`, `DAC_READ_SEARCH`, `FOWNER` and `FSETID`. The unencrypted copy only exists in the helper's own memory-backed scratch folder: the helper encrypts the files and their manifest with age before anything leaves the host.
 
 A run that its host's runner has not collected within 15 minutes is not run, and a host runs one application backup task at a time. A scheduled capture is refused while a maintenance window covers a container of the group, and one whose plan was paused or edited since is not run. A run asked for by someone who has lost admin access since is not run either, nor one the dashboard was still preparing when it stopped: it ends when the dashboard starts again, and frees its host.
 
@@ -49,6 +49,8 @@ The restore then:
 3. takes a safety backup of the data as it is;
 4. replaces all the data in the covered volumes with the backup's, and checks every file against the backup's record;
 5. puts the restart policies back and starts the containers that were running.
+
+Step 3 has to succeed before step 4 touches anything, and it is held to the same limits as any capture: the data as it is now must fit in 32 MiB and 100,000 files and folders. A backup made before those limits were counted this way still restores, but if what is there now is past them the safety backup is refused and the restore stops with the data untouched and the containers started again; bring the live data within the limits, or recover by hand.
 
 Once the restore has succeeded, the safety backup is the plan's newest backup. The runner says what it copied it from, so it can be drilled, reviewed and restored like any other, which puts back the data as it was before the restore. A safety backup whose runner did not say so, as one made before version 1.7.4 did not, is kept and shows **No record of what it was copied from: recover it by hand**: it is offered for no live restore, and it never takes the place of the plan's newest backup that can be restored.
 

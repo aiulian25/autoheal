@@ -3,7 +3,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
 import type { ViewPreferences } from "../../../src/shared/view-preferences.js";
 import { api } from "../api-client.js";
-import { viewPreferencesQuery } from "../queries.js";
+import { keepSavedPreferences, viewPreferencesQuery } from "../queries.js";
 import {
   NO_ARRANGEMENT,
   arrangedCards,
@@ -74,7 +74,7 @@ export function usePageArrangement(page: CardPage, hostId?: string): PageArrange
       api<ViewPreferences>("PUT", apiPath(API_ROUTES.accountHostCards, { hostId: host }), next),
     // One at a time for a host, in the order they were made: the last change is the last one the account takes.
     scope: { id: `${HOST_CARDS_SAVES}${hostId}` },
-    onSuccess: (saved) => queryClient.setQueryData(viewPreferencesQuery.queryKey, saved),
+    onSuccess: (saved, { host }) => keepSavedPreferences(queryClient, saved, { hostCards: host }),
   });
   const fromAccount = perHost ? preferences.data?.hostCards[hostId] : undefined;
   const ready = !perHost || preferences.data !== undefined;

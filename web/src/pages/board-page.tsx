@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../api-client.js";
 import { totalOf } from "../board.js";
 import { useEffect, useRef, useState } from "react";
@@ -116,14 +116,11 @@ function Drawer({ selection, onClose }: { selection: string; onClose: () => void
 }
 
 /** Every open problem in the column of who has it now, from noticed to done; details open beside it. */
-// The pages of a column past its first: each a page further on, as the board gives them.
-const pagesOf = (column: BoardColumnKey, pages: number) =>
-  Promise.all(
-    Array.from({ length: pages }, (_, page) => {
-      const query = new URLSearchParams({ [BOARD_COLUMN_QUERY.offset]: String((page + 1) * BOARD_COLUMN_LIMIT) });
-      return api<BoardColumnPageView>("GET", `${apiPath(API_ROUTES.boardColumn, { column })}?${query}`);
-    }),
-  );
+// One page of a column past its first, as the board gives it: `page` pages further on.
+const pageOf = (column: BoardColumnKey, page: number) => {
+  const query = new URLSearchParams({ [BOARD_COLUMN_QUERY.offset]: String(page * BOARD_COLUMN_LIMIT) });
+  return api<BoardColumnPageView>("GET", `${apiPath(API_ROUTES.boardColumn, { column })}?${query}`);
+};
 
 /** One column: its first cards, the next page of them on asking, and how many it holds in all. */
 function Column({
@@ -138,15 +135,20 @@ function Column({
   onToggle: (selection: string) => void;
 }) {
   const [pages, setPages] = useState(0);
-  // Read again with the board: its key goes under the board's.
-  const more = useQuery({
-    queryKey: ["board", "column", column.key, pages],
-    queryFn: () => pagesOf(column.key, pages),
-    enabled: pages > 0,
-    placeholderData: (previous) => previous,
+  // Each page is kept by itself, so asking for one more reads one more, not every page before it again. Read again
+  // with the board: their keys go under the board's.
+  const more = useQueries({
+    queries: Array.from({ length: pages }, (_, index) => ({
+      queryKey: ["board", "column", column.key, index + 1],
+      queryFn: () => pageOf(column.key, index + 1),
+    })),
   });
+  const failed = more.find((page) => page.isError);
+  const reading = more.some((page) => page.isFetching);
+  // A page that could not be read is asked for again before any further one.
+  const showMore = () => (failed === undefined ? setPages(pages + 1) : void failed.refetch());
   const seen = new Set<string>();
-  const cards = [...board[column.key], ...(more.data ?? []).flatMap((page) => page.cards)].filter((card) => {
+  const cards = [...board[column.key], ...more.flatMap((page) => page.data?.cards ?? [])].filter((card) => {
     const key = selectionOf(card);
     if (seen.has(key)) return false;
     seen.add(key);
@@ -168,9 +170,9 @@ function Column({
           onSelect={() => onToggle(selectionOf(card))}
         />
       ))}
-      <ErrorNotice error={more.error} />
+      <ErrorNotice error={failed?.error} />
       {cards.length < total && (
-        <button type="button" className="quiet" disabled={more.isFetching} onClick={() => setPages(pages + 1)}>
+        <button type="button" className="quiet" disabled={reading} onClick={showMore}>
           {TEXT.board.more(total - cards.length)}
         </button>
       )}

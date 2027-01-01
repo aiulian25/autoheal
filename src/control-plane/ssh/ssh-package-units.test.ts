@@ -17,6 +17,7 @@ import {
   type HostPackageManager,
   type HostPackageVerb,
 } from "../../shared/constants.js";
+import { APT_LOCK_PREFLIGHT, APT_PREFLIGHT } from "../../host-helper/package-units.js";
 import { packageUnitCommand, sshPackageUnits } from "./ssh-package-units.js";
 
 const JOB = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
@@ -90,6 +91,15 @@ describe("a package job started as root over SSH", () => {
       moved(HOST_PACKAGE_LOG_FILE(JOB, verb)),
       ...packageCommand(manager, verb, packages),
     ]);
+  });
+
+  // FIX-258: over SSH as through the helper, a reboot asked again despite half-installed packages checks only the lock.
+  it("runs a person's reboot despite half-installed packages through the lock-only check, as the helper does", () => {
+    const { runPath } = start("apt", "reboot", ["--despite-half-installed"]);
+    const run = argumentsOf(readFileSync(runPath, "utf8"));
+    expect(run).toContain(APT_LOCK_PREFLIGHT);
+    expect(run).not.toContain(APT_PREFLIGHT);
+    expect(run).not.toContain("--despite-half-installed");
   });
 
   it("leaves the status line the runner follows when the unit stops, and its scripts go", () => {

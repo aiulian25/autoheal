@@ -1,15 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import type { DockerClient } from "../../runner/docker-client.js";
 import { provenanceRefusal } from "../../runner/image-provenance.js";
 import type { ProvenanceSource } from "../../runner/image-updates.js";
-import { containerNameOf, type ContainerDetails } from "../../runner/incident-report.js";
+import { containerNameOf, type ContainerDetails, type MountSpecification } from "../../runner/incident-report.js";
 import { API_ERRORS, type SelfUpdateOutcome, type SelfUpdateView } from "../../shared/api.js";
 import {
   ACTOR_SYSTEM,
   AUDIT_ACTIONS,
   COMMAND_SELF_UPDATE,
+  DATABASE_FILE_NAME,
   DEFAULT_DATA_DIRECTORY,
   ENV_DATA_DIRECTORY,
   DEFAULT_DOCKER_SOCKET_PATH,
@@ -20,11 +22,14 @@ import {
   SELF_UPDATE_PHASE,
   SELF_UPDATE_STATUS,
   SELF_UPDATE_TEXT,
+  SQLITE_SIDE_FILES,
   SYSTEM_ACTOR_LABEL,
   TARGET_AUTOHEAL,
   HOST_HELPER,
 } from "../../shared/constants.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
+import { describeError } from "../../shared/errors.js";
+import { log } from "../../shared/log.js";
 import { DomainError } from "../domain-error.js";
 import {
   outcomeIn,
@@ -66,12 +71,49 @@ function sourceOf(container: ContainerDetails, destination: string): string | nu
 }
 
 /** The mount of a container that holds a directory, the nearest where one lies in another: null where none does. */
-function mountHolding(container: ContainerDetails, directory: string): { source: string; destination: string } | null {
+function mountHolding(container: ContainerDetails, directory: string) {
   const holding = (container.Mounts ?? [])
     .filter(({ Destination }) => directory === Destination || directory.startsWith(`${Destination}/`))
     .toSorted((one, other) => other.Destination.length - one.Destination.length)[0];
   const source = holding?.Name ?? holding?.Source;
-  return holding === undefined || source === undefined ? null : { source, destination: holding.Destination };
+  if (holding === undefined || source === undefined) return null;
+  return { source, destination: holding.Destination, type: holding.Type ?? null };
+}
+
+// The files the helper replaces by moving a new one over the old: the database and its side files, the copy it keeps of
+// it, and the update's own record. All are in the data directory itself.
+const HELPER_FILES = [
+  DATABASE_FILE_NAME,
+  ...SQLITE_SIDE_FILES.map((suffix) => `${DATABASE_FILE_NAME}${suffix}`),
+  SELF_UPDATE.snapshotFile,
+  SELF_UPDATE.outcomeFile,
+];
+const MOUNT_TYPE_TMPFS = "tmpfs";
+
+type HelperData = { bind: string } | { mount: MountSpecification };
+// The folder inside a volume that a mount is of, where it is of less than the whole volume.
+const subpathOf = (mount: MountSpecification | undefined): string | null => {
+  const options = mount?.VolumeOptions as { Subpath?: unknown } | undefined;
+  return typeof options?.Subpath === "string" && options.Subpath !== "" ? options.Subpath : null;
+};
+
+/**
+ * How the helper is given the data directory so that it reads and replaces the very files this container does: the
+ * mount that holds it, as it was made, with a volume's subpath where it has one. Null where that cannot be done, and
+ * then nothing may be stopped for an update: where one of the files it replaces is itself a mount, laid over the
+ * directory, the helper would copy and put back another file of the same name; where the directory is kept in memory,
+ * the helper would get an empty one of its own.
+ */
+function helperDataOf(container: ContainerDetails, directory: string): HelperData | null {
+  const holding = mountHolding(container, directory);
+  if (holding === null || holding.type === MOUNT_TYPE_TMPFS) return null;
+  const laidOver = (container.Mounts ?? []).some(({ Destination }) =>
+    HELPER_FILES.some((file) => Destination === `${directory}/${file}`),
+  );
+  if (laidOver) return null;
+  const asMade = (container.HostConfig?.Mounts ?? []).find(({ Target }) => Target === holding.destination);
+  if (subpathOf(asMade) !== null) return { mount: asMade! };
+  return { bind: `${holding.source}:${holding.destination}` };
 }
 
 const isClearable = (helper: ContainerDetails | null) =>
@@ -184,6 +226,7 @@ export class SelfUpdateService {
       startedAt: clock(),
       finishedAt: null,
       message: SELF_UPDATE_TEXT.started,
+      attempt: randomUUID(),
       recovery: {
         version: SELF_UPDATE.recoveryVersion,
         phase: SELF_UPDATE_PHASE.preparing,
@@ -235,7 +278,7 @@ export class SelfUpdateService {
     image: string,
     reference: string,
   ) {
-    const data = mountHolding(own, this.dataDirectory);
+    const data = helperDataOf(own, this.dataDirectory);
     // Looked at again as the helper is made: with no mount for its data it would copy and put back other files.
     if (data === null) throw new DomainError(API_ERRORS.selfUpdateUnavailable);
     return docker.create(SELF_UPDATE.helperName, {
@@ -250,8 +293,9 @@ export class SelfUpdateService {
         AutoRemove: true,
         Binds: [
           `${sourceOf(own, this.socketPath)}:${DEFAULT_DOCKER_SOCKET_PATH}`,
-          `${data.source}:${data.destination}`,
+          ...("bind" in data ? [data.bind] : []),
         ],
+        ...("mount" in data ? { Mounts: [data.mount] } : {}),
         GroupAdd: [String(this.socketGroup())],
         ReadonlyRootfs: true,
         CapDrop: ["ALL"],
@@ -303,11 +347,10 @@ export class SelfUpdateService {
     if (docker === null) {
       return SELF_UPDATE_TEXT.noSocket;
     }
-    const mounted = own !== null && mountHolding(own, this.dataDirectory) !== null;
-    if (!mounted || sourceOf(own, this.socketPath) === null) {
+    if (own === null || mountHolding(own, this.dataDirectory) === null || sourceOf(own, this.socketPath) === null) {
       return SELF_UPDATE_TEXT.noOwnContainer;
     }
-    return null;
+    return helperDataOf(own, this.dataDirectory) === null ? SELF_UPDATE_TEXT.dataNotShareable : null;
   }
 
   // The last update, put in the audit log once it has finished, by whichever control plane sees it finished first.
@@ -319,14 +362,24 @@ export class SelfUpdateService {
     }
     const { audited, settled, recovery, dataRestored, ...outcome } = stored;
     if (!audited && SELF_UPDATE_FINAL.includes(outcome.status)) {
-      auditLog.record({
-        actorKind: ACTOR_SYSTEM,
-        actorLabel: SYSTEM_ACTOR_LABEL,
-        action: AUDIT_ACTIONS.selfUpdateFinished,
-        targetKind: TARGET_AUTOHEAL,
-        details: { status: outcome.status, reference: outcome.reference, from: outcome.from, to: outcome.to },
-      });
-      outcomes.write({ ...outcome, recovery, dataRestored }, { audited: true, settled });
+      // Once for each update, whoever reads it finished first and however often the mark below is lost: its receipt is
+      // its attempt, or, for a record from before attempts were kept, its target and start.
+      auditLog.recordOnce(
+        {
+          actorKind: ACTOR_SYSTEM,
+          actorLabel: SYSTEM_ACTOR_LABEL,
+          action: AUDIT_ACTIONS.selfUpdateFinished,
+          targetKind: TARGET_AUTOHEAL,
+          details: { status: outcome.status, reference: outcome.reference, from: outcome.from, to: outcome.to },
+        },
+        outcome.attempt ?? `${outcome.to}@${outcome.startedAt}`,
+      );
+      // The mark spares the next reader a look at the log; a write that fails changes nothing but that.
+      try {
+        outcomes.write({ ...outcome, recovery, dataRestored }, { audited: true, settled });
+      } catch (error) {
+        log(describeError(error));
+      }
     }
     return outcome;
   }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { HOST_PACKAGE_OUTCOMES } from "../shared/constants.js";
+import { spawnSync } from "node:child_process";
+import { APT_REFRESH, HOST_PACKAGE_OUTCOMES } from "../shared/constants.js";
 import { incompleteCheck, parseCheck, problemIn } from "./package-check.js";
 
 // A check on the test host (test/fixtures/host-packages), as its log came out.
@@ -65,11 +66,19 @@ describe("a package check's log", () => {
       name: "autoheal-security",
       installed: "1.0",
       candidate: "1.1",
+      // HPU-003: the candidate's architecture, as apt names it.
+      architecture: "all",
       origins: ["Debian-Security:stable-security"],
     });
     // The new dependency is not an upgrade of anything installed.
     expect(check.keptBack).toEqual([
-      { name: "autoheal-kept-back", installed: "1.0", candidate: "2.0", origins: ["Debian:stable"] },
+      {
+        name: "autoheal-kept-back",
+        installed: "1.0",
+        candidate: "2.0",
+        architecture: "all",
+        origins: ["Debian:stable"],
+      },
     ]);
     expect(check.removable).toEqual([{ name: "autoheal-orphan", installed: "1.0" }]);
     expect(check.rebootRequired).toBeNull();
@@ -164,8 +173,14 @@ nonsense
       removable: [],
       rebootRequired: null,
     };
-    expect(parseCheck("apt", "")).toEqual(nothing);
-    expect(parseCheck("dnf", "")).toEqual(nothing);
+    // HPU-003: what it could not see is said, so nothing reads as a complete answer.
+    expect(parseCheck("apt", "")).toEqual({
+      ...nothing,
+      auditUnknown: true,
+      listedOnly: [],
+      gaps: ["dist-upgrade", "candidates"],
+    });
+    expect(parseCheck("dnf", "")).toEqual({ ...nothing, gaps: ["security"] });
   });
 });
 
@@ -331,11 +346,217 @@ E: Could not resolve 'deb.debian.org'
 });
 
 describe("what went wrong", () => {
-  it("is the last error line, else the last line", () => {
-    expect(problemIn("E: first\nE: second\nN: a note\n")).toBe("E: second");
+  // FIX-258: the first line that names a cause, not the package manager's closing summary of the failure.
+  it("is the first line naming a cause, else the first error line, else the last line", () => {
+    expect(problemIn("E: first\nE: second\nN: a note\n")).toBe("E: first");
+    expect(
+      problemIn(
+        [
+          "Setting up webmin (2.691) ...",
+          "dpkg: error processing package alder-tools (--configure):",
+          " dependency problems - leaving unconfigured",
+          "Errors were encountered while processing:",
+          " alder-tools",
+          "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+        ].join("\n"),
+      ),
+    ).toBe("dpkg: error processing package alder-tools (--configure):");
     expect(problemIn("working\nNot rebooting: a Proxmox backup is running on this node.\n")).toBe(
       "Not rebooting: a Proxmox backup is running on this node.",
     );
     expect(problemIn("")).toBe("");
+  });
+});
+
+// FIX-258: the incident's upgrade, as apt printed it: the cause comes long before the closing line.
+it("names the missing kernel build files, what installs them, and the first cause, ahead of apt's closing line", () => {
+  const log = [
+    "Setting up linux-modules-nvidia-580-7.0.0-56-generic (7.0.0-56.56) ...",
+    "/bin/sh: 1: ./tools/objtool/objtool: not found",
+    "ld: cannot open linker script file /usr/src/linux-headers-7.0.0-56-generic/scripts/module.lds: No such file or directory",
+    "dpkg: error processing package linux-modules-nvidia-580-7.0.0-56-generic (--configure):",
+    " installed linux-modules-nvidia-580-7.0.0-56-generic package post-installation script subprocess returned error exit status 1",
+    "Errors were encountered while processing:",
+    " linux-modules-nvidia-580-7.0.0-56-generic",
+    "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+  ].join("\n");
+  const said = problemIn(log);
+  expect(said).toContain("linux-headers-7.0.0-56-generic from a terminal on the host");
+  expect(said).toContain("/bin/sh: 1: ./tools/objtool/objtool: not found");
+  expect(said).not.toContain("Sub-process");
+});
+
+it("preserves a missing kernel prerequisite ahead of a generic exit", () => {
+  expect(
+    problemIn(
+      "objtool: not found\nld.bfd: cannot open /usr/src/linux-headers-7.0.0-56-generic/scripts/module.lds\nE: exit 1",
+    ),
+  ).toContain("7.0.0-56-generic");
+  expect(parseCheck("apt", "== dpkg-audit\n== exit 1\n")).toMatchObject({ auditUnknown: true });
+});
+
+it("counts an Ubuntu host's HWE upgrades with APT annotations and no summaries", () => {
+  const ordinary = ["libtirpc-common", "libtirpc3t64:i386"];
+  const held = ["linux-generic-hwe-24.04", "linux-image-generic-hwe-24.04", "linux-headers-generic-hwe-24.04"];
+  const rows = ordinary.map(
+    (name) => `Inst ${name} [1] (2 Ubuntu:24.04/noble-security [${name.includes(":") ? "i386" : "all"}])`,
+  );
+  const log = [
+    "== upgrade",
+    ...rows,
+    "== exit 0",
+    "== dist-upgrade",
+    ...rows,
+    ...held.map(
+      (name, i) =>
+        `Inst ${name} [7.0.0-44.44~24.04.1] (7.0.0-56.56~24.04.1 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])${i < 2 ? " []" : ""}`,
+    ),
+    "Inst linux-tools-new (1 Ubuntu:24.04/noble-updates [amd64]) []",
+    "== exit 0",
+  ].join("\n");
+  expect(incompleteCheck("apt", log)).toBeNull();
+  const check = parseCheck("apt", log);
+  expect(check.upgradable.map((p) => p.name)).toEqual(ordinary);
+  expect(check.keptBack.map((p) => p.name)).toEqual(held);
+  expect(check.keptBack[0]?.origins).toHaveLength(2);
+  for (const malformed of [log.replace(" []", " unexpected"), log.replace("[1]", "[1;bad]")]) {
+    expect(incompleteCheck("apt", malformed)).toBeTruthy();
+  }
+});
+
+// HPU-003: what is offered, what is not offered yet, what apt lists that neither would install, and what was not seen.
+describe("a check that sees everything apt lists, and says what it could not see", () => {
+  const section = (name: string, lines: string[], exit = 0) => [`== ${name}`, ...lines, `== exit ${exit}`].join("\n");
+  const ORDINARY = [
+    "Inst libtirpc-common [1.3.4+ds-1.1build1] (1.3.4+ds-1.1ubuntu0.1 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [all])",
+    "Inst libtirpc3t64 [1.3.4+ds-1.1build1] (1.3.4+ds-1.1ubuntu0.1 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])",
+  ];
+  const HWE = ["linux-generic-hwe-24.04", "linux-headers-generic-hwe-24.04", "linux-image-generic-hwe-24.04"];
+  const hweRow = (name: string, annotation = "") =>
+    `Inst ${name} [7.0.0-44.44~24.04.1] (7.0.0-56.56~24.04.1 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])${annotation}`;
+  const listRow = (name: string, version: string, architecture: string, from: string) =>
+    `${name}/noble-updates,noble-security ${version} ${architecture} [upgradable from: ${from}]`;
+  const LISTED = [
+    listRow("libtirpc-common", "1.3.4+ds-1.1ubuntu0.1", "all", "1.3.4+ds-1.1build1"),
+    listRow("libtirpc3t64", "1.3.4+ds-1.1ubuntu0.1", "amd64", "1.3.4+ds-1.1build1"),
+    ...HWE.map((name) => listRow(name, "7.0.0-56.56~24.04.1", "amd64", "7.0.0-44.44~24.04.1")),
+  ];
+  type Given = Record<string, [string[], number?]>;
+  const given = (sections: Given): Given => ({
+    upgrade: [ORDINARY],
+    "dist-upgrade": [[...ORDINARY, hweRow(HWE[0]!, " []"), hweRow(HWE[1]!, " []"), hweRow(HWE[2]!)]],
+    candidates: [["Listing...", ...LISTED]],
+    holds: [[]],
+    ...sections,
+  });
+  const log = (sections: Given) =>
+    [
+      section("dpkg-audit", []),
+      section("refresh", ["Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease"]),
+      section("generation-before", ["1767225600", "1767225700"]),
+      ...Object.entries(given(sections)).map(([name, [lines, exit = 0]]) => section(name, lines, exit)),
+      section("generation-after", ["1767225600", "1767225700"]),
+    ].join("\n");
+
+  it("gives two offered and three kept back of the five listed, every one seen, and nothing unseen (E04-05)", () => {
+    const check = parseCheck("apt", log({}));
+    expect(check.upgradable.map(({ name }) => name)).toEqual(["libtirpc-common", "libtirpc3t64"]);
+    expect(check.keptBack.map(({ name }) => name)).toEqual(HWE);
+    expect([check.listedOnly, check.gaps, check.holds]).toEqual([[], [], []]);
+  });
+
+  it("keeps a listed candidate neither simulation would install in sight, as listed only", () => {
+    const check = parseCheck("apt", log({ "dist-upgrade": [[...ORDINARY, hweRow(HWE[0]!), hweRow(HWE[1]!)]] }));
+    expect(check.listedOnly?.map(({ name }) => name)).toEqual(["linux-image-generic-hwe-24.04"]);
+    expect(check.upgradable.map(({ name }) => name)).not.toContain("linux-image-generic-hwe-24.04");
+  });
+
+  it.each([
+    ["the full simulation failed", { "dist-upgrade": [["E: Unable to correct problems"], 100] }, "dist-upgrade"],
+    ["apt's listing failed", { candidates: [["E: Could not open file"], 100] }, "candidates"],
+  ] as const)("says what it could not see where %s", (_case, sections, gap) => {
+    expect(parseCheck("apt", log(sections as never)).gaps).toEqual([gap]);
+  });
+
+  it("says the state changed while it read, and that a list was cut short", () => {
+    const changed = log({}).replace(/== generation-after\n1767225600/, "== generation-after\n1767229999");
+    expect(parseCheck("apt", changed).gaps).toEqual(["changed-during-check"]);
+    const many = Array.from(
+      { length: 1001 },
+      (_, index) => `Inst pkg${index} [1.0] (1.1 Ubuntu:24.04/noble-updates [amd64])`,
+    );
+    const oversized = parseCheck("apt", log({ upgrade: [many], "dist-upgrade": [many], candidates: [[]] }));
+    expect(oversized.upgradable).toHaveLength(1000);
+    expect(oversized.gaps).toEqual(["truncated"]);
+  });
+
+  it("takes a refresh that exited well but could not download a list as no refresh", () => {
+    const partial = log({}).replace(
+      "Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease",
+      "W: Failed to fetch http://archive.example.test/dists/noble/InRelease  Temporary failure resolving",
+    );
+    expect(parseCheck("apt", partial)).toMatchObject({
+      refreshed: false,
+      refreshProblem:
+        "W: Failed to fetch http://archive.example.test/dists/noble/InRelease  Temporary failure resolving",
+    });
+  });
+
+  // HPU-004: a check of the lists as they were says so, and what lists it read.
+  it("marks a check of the lists as they were, and keeps the lists' time it ended on", () => {
+    const rescan = `== rescan\n== exit 0\n${log({})}`;
+    expect(parseCheck("apt", rescan)).toMatchObject({ rescanned: true, listsGeneration: 1767225700_000 });
+    expect(parseCheck("apt", log({}))).not.toHaveProperty("rescanned");
+  });
+
+  it("reads the packages held on the host apart", () => {
+    expect(parseCheck("apt", log({ holds: [["linux-image-generic-hwe-24.04"]] })).holds).toEqual([
+      "linux-image-generic-hwe-24.04",
+    ]);
+  });
+});
+
+describe("APT metadata contention", () => {
+  it.each([
+    ["released", 0, 2],
+    ["persistent", 100, 4],
+    ["network", 100, 1],
+  ] as const)("bounds refresh attempts when %s", (mode, status, count) => {
+    // Exercise the exact shell control flow without starting APT or waiting.
+    const script = `
+      sleep() { echo "wait $1"; released=yes; }
+      fake_apt() {
+        # The probe for --error-on (HPU-003): this apt knows it.
+        case "$*" in *" check") return 0;; esac
+        echo "called $*"
+        if [ "${mode}" = network ]; then echo "E: offline" >&2; return 100; fi
+        if [ "${mode}" = released ] && [ "$released" = yes ]; then echo fresh; return 0; fi
+        echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 42" >&2
+        return 100
+      }
+      ${APT_REFRESH.replaceAll("apt-get", "fake_apt")}
+    `;
+    const result = spawnSync("/bin/sh", ["-c", script], { encoding: "utf8", env: { PATH: "/nonexistent" } });
+    expect(result.status).toBe(status);
+    expect(result.stdout.match(/^called .* update$/gm)).toHaveLength(count);
+    expect(result.stdout.match(/^fresh$/gm) ?? []).toHaveLength(status === 0 ? 1 : 0);
+    expect(result.stdout).not.toMatch(/install|configure|autoremove/);
+    if (mode === "persistent") expect(result.stdout.match(/^wait .*$/gm)).toEqual(["wait 2", "wait 5", "wait 10"]);
+    // HPU-003: a list that fails to download fails the refresh, where apt knows how to say so.
+    expect(result.stdout).toMatch(/^called .*--error-on=any update$/m);
+  });
+
+  it("refreshes without --error-on where an older apt does not know it", () => {
+    const script = `
+      fake_apt() {
+        case "$*" in *"--error-on=any check") echo "E: Command line option --error-on is not understood" >&2; return 100;; esac
+        echo "called $*"
+        return 0
+      }
+      ${APT_REFRESH.replaceAll("apt-get", "fake_apt")}
+    `;
+    const result = spawnSync("/bin/sh", ["-c", script], { encoding: "utf8", env: { PATH: "/nonexistent" } });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/^called -q -o DPkg::Lock::Timeout=\d+ +update$/m);
   });
 });

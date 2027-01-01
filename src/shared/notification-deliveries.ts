@@ -59,7 +59,9 @@ export interface DeliveryContext {
     | "incident_handled"
     | "incident_cleared"
     // The weekly network report: no alert, but routed, held through quiet hours and tried again like one.
-    | "network_report";
+    | "network_report"
+    // New package updates on a host, in the mode a person chose: one message for each new batch.
+    | "package_notice";
   resourceKind: DeliveryResource;
   resourceId: string | null;
   hostId?: string | null;

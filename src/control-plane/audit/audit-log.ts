@@ -10,6 +10,7 @@ import {
   type ActorKind,
   type AuditAction,
 } from "../../shared/constants.js";
+import { describeError } from "../../shared/errors.js";
 import { log } from "../../shared/log.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { auditEvents } from "../database/schema.js";
@@ -94,8 +95,30 @@ export class AuditLog {
       .run();
     // A line for the host's logs says only what was kept.
     const line = `${JSON.stringify({ type: AUDIT_STDOUT_TYPE, ...event, details })}\n`;
-    this.databaseHandle.afterCommit(() => this.writeLine(line));
+    this.databaseHandle.afterCommit(() => {
+      // The change and its row are kept whatever becomes of the line: a closed output is said, never made its failure.
+      try {
+        this.writeLine(line);
+      } catch (error) {
+        log(AUDIT_MESSAGES.lineUnwritten(entry.action, describeError(error)));
+      }
+    });
     return event.id;
+  }
+
+  /**
+   * An event that happens once, however often it is told: recorded with its receipt, unless one of the same action
+   * with that receipt is there already. Looked for and written in one transaction. True where it was recorded now.
+   */
+  recordOnce(entry: AuditEntry, receipt: string): boolean {
+    return this.databaseHandle.database.transaction(() => {
+      const told = this.databaseHandle.sqlite
+        .prepare("SELECT 1 FROM audit_events WHERE action = ? AND json_extract(details_json, '$.receipt') = ? LIMIT 1")
+        .get(entry.action, receipt);
+      if (told !== undefined) return false;
+      this.record({ ...entry, details: { ...entry.details, receipt } });
+      return true;
+    });
   }
 
   /** Newest first; `before`, the last event seen, pages back through older events. */

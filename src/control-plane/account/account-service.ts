@@ -8,7 +8,7 @@ import { verifyPassword } from "../auth/password-hashing.js";
 import type { ResolvedSession, SessionStore } from "../auth/sessions.js";
 import { totpAccountName } from "../auth/totp.js";
 import type { DatabaseHandle } from "../database/connection.js";
-import { recoveryCodes, users } from "../database/schema.js";
+import { loginAttempts, recoveryCodes, users } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 
 /** The signed-in person's own account: their name, and where they are signed in. */
@@ -68,6 +68,13 @@ export class AccountService {
         throw new DomainError(API_ERRORS.usernameTaken);
       }
       transaction.update(users).set({ username: request.username }).where(eq(users.id, user.id)).run();
+      // The account's sign-ins and the guesses at it go with it: its places stay its own, its owner's summary keeps the
+      // guesses, and the name it leaves starts clean for whoever takes it.
+      transaction
+        .update(loginAttempts)
+        .set({ username: request.username })
+        .where(eq(loginAttempts.username, user.username))
+        .run();
     });
     this.audit(session, AUDIT_ACTIONS.accountRenamed, context, { from: user.username, to: request.username });
     return this.view(session);

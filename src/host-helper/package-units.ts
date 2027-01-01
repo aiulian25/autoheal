@@ -18,6 +18,8 @@ import {
   SYSTEMD,
   type HostPackageManager,
   type HostPackageVerb,
+  HOST_PACKAGE_VERB,
+  REBOOT_DESPITE_HALF_INSTALLED,
 } from "../shared/constants.js";
 import { DbusVariant } from "./dbus-connection.js";
 
@@ -32,9 +34,27 @@ const shellScript = (body: string) => () => [SHELL_PATH, SHELL_COMMAND_OPTION, b
 const { apt, dnf } = HOST_PACKAGE_COMMANDS;
 
 // What each verb runs, by package manager; repairing is a dpkg thing, so dnf has no such verb.
+const DPKG_AUDIT = [
+  '  audit=$(dpkg --audit 2>&1) || { echo "Cannot verify dpkg. Check packages first."; exit 3; }',
+  '  [ -z "$audit" ] || { echo "Repair dpkg before continuing."; exit 3; }',
+];
+const DPKG_LOCK = [
+  "  if command -v lslocks >/dev/null; then",
+  "    locks=$(lslocks -nr -o PATH) || exit 3",
+  '    case "$locks" in */var/lib/dpkg/lock*) echo "dpkg is busy."; exit 3;; esac',
+  '  elif [ -e /var/lib/dpkg/lock ]; then echo "Cannot verify dpkg locks."; exit 3',
+  "  fi",
+];
+const preflight = (checks: readonly string[]) =>
+  ["if [ -d /var/lib/dpkg ] || command -v dpkg >/dev/null; then", ...checks, "fi", 'exec "$@"'].join("\n");
+export const APT_PREFLIGHT = preflight([...DPKG_AUDIT, ...DPKG_LOCK]);
+// A reboot a person asked for once told the packages are half-installed: never while dpkg is at work, whatever it lists.
+export const APT_LOCK_PREFLIGHT = preflight(DPKG_LOCK);
+
 const COMMANDS: Record<HostPackageManager, Partial<Record<HostPackageVerb, Command>>> = {
   apt: {
     check: shellScript(HOST_PACKAGE_CHECK_SCRIPTS.apt),
+    rescan: shellScript(HOST_PACKAGE_CHECK_SCRIPTS.aptRescan),
     upgrade: apt.upgrade,
     repair: () => apt.repair,
     autoremove: () => apt.autoremove,
@@ -62,7 +82,12 @@ export function packageCommand(
   if (command === undefined) {
     throw new Error(`${manager} has no ${verb}`);
   }
-  return command(packages);
+  const despite = verb === HOST_PACKAGE_VERB.reboot && packages[0] === REBOOT_DESPITE_HALF_INSTALLED;
+  const args = command(despite ? [] : packages);
+  if (manager !== "apt" || !["reboot", "upgrade", "autoremove"].includes(verb)) return args;
+  // The same final host check runs through SSH and the local helper. Arguments stay positional.
+  const check = despite ? APT_LOCK_PREFLIGHT : APT_PREFLIGHT;
+  return [SHELL_PATH, SHELL_COMMAND_OPTION, check, HOST_SCRIPT_NAME, ...args];
 }
 
 // One shell running one of the fixed scripts; what follows the script is "$1", "$2" and so on.

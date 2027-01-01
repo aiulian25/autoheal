@@ -57,6 +57,15 @@ import { checkpointExceptionsMigration } from "./0083-checkpoint-exceptions.js";
 import { tagChangeEndingMigration } from "./0084-tag-change-ending.js";
 import { probeAskedAtMigration } from "./0085-probe-asked-at.js";
 import { replayAnsweredByMigration } from "./0086-replay-answered-by.js";
+import { rebootServicesMigration } from "./0088-reboot-services.js";
+import { rebootOnlyIfNeededMigration } from "./0089-reboot-only-if-needed.js";
+import { workStartedAtMigration } from "./0090-work-started-at.js";
+import { jobStartByMigration } from "./0091-job-start-by.js";
+import { rebootDespiteHalfInstalledMigration } from "./0092-reboot-despite-half-installed.js";
+import { packageObservationsMigration } from "./0093-package-observations.js";
+import { packageCheckModesMigration } from "./0094-package-check-modes.js";
+import { packageNoticesMigration } from "./0095-package-notices.js";
+import { packageCheckCausesMigration } from "./0096-package-check-causes.js";
 import { hostTerminalUserMigration } from "./0087-host-terminal-user.js";
 import { searchMigration } from "./0027-search.js";
 import { notificationDeliveriesMigration } from "./0026-notification-deliveries.js";
@@ -182,6 +191,15 @@ export const MIGRATIONS: readonly Migration[] = [
   probeAskedAtMigration,
   replayAnsweredByMigration,
   hostTerminalUserMigration,
+  rebootServicesMigration,
+  rebootOnlyIfNeededMigration,
+  workStartedAtMigration,
+  jobStartByMigration,
+  rebootDespiteHalfInstalledMigration,
+  packageObservationsMigration,
+  packageCheckModesMigration,
+  packageNoticesMigration,
+  packageCheckCausesMigration,
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.length;

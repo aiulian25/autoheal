@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import { API_ERRORS } from "../../shared/api.js";
-import { AUDIT_ACTIONS, HOST_STATUS_ACTIVE } from "../../shared/constants.js";
+import { AUDIT_ACTIONS, HOST_STATUS_ACTIVE, JOB_ACTION, type JobAction } from "../../shared/constants.js";
 import {
   MAINTENANCE_LIMITS,
   MAINTENANCE_MAX_MILLISECONDS,
@@ -14,6 +14,15 @@ import { hosts, maintenanceRevision, maintenanceWindows } from "../database/sche
 import { DomainError } from "../domain-error.js";
 
 /** Bounded, expiring suppression. Normal policy, telemetry and incident evidence are never changed. */
+// Which windows hold work on `containerName`, "" for the host itself.
+function holding(containerName: string, action: JobAction | undefined) {
+  if (containerName !== "") {
+    return or(isNull(maintenanceWindows.containerName), eq(maintenanceWindows.containerName, containerName));
+  }
+  if (action === JOB_ACTION.checkPackages) return isNull(maintenanceWindows.containerName);
+  return undefined;
+}
+
 export class MaintenanceService {
   constructor(
     private readonly handle: DatabaseHandle,
@@ -57,7 +66,12 @@ export class MaintenanceService {
       windows: view.windows.map(({ containerName, startsAt, expiresAt }) => ({ containerName, startsAt, expiresAt })),
     };
   }
-  held(hostId: string, containerName: string) {
+  /**
+   * Whether a window holds Autoheal's own work. A container's is held by a window for the whole host or for it. The
+   * host's own is held by any window on it, since a change to the host reaches every container, except a look at its
+   * packages, which changes nothing: only a window for the whole host holds that.
+   */
+  held(hostId: string, containerName: string, action?: JobAction) {
     const now = this.clock();
     return (
       this.database
@@ -67,9 +81,7 @@ export class MaintenanceService {
           and(
             eq(maintenanceWindows.hostId, hostId),
             gt(maintenanceWindows.expiresAt, now),
-            containerName === ""
-              ? undefined
-              : or(isNull(maintenanceWindows.containerName), eq(maintenanceWindows.containerName, containerName)),
+            holding(containerName, action),
           ),
         )
         .get() !== undefined

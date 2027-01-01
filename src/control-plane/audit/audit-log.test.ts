@@ -99,3 +99,73 @@ describe("AuditLog", () => {
     expect(warned).not.toContain("hunter");
   });
 });
+
+// FIX-246: a line in the host's log only for a change the database kept, however the transaction was opened.
+describe("an audit line and the transaction it was recorded in", () => {
+  const entry = { actorKind: ACTOR_SYSTEM, actorLabel: "autoheal", action: AUDIT_ACTIONS.backupCreated } as const;
+  const taken = () => {
+    throw new Error("taken back");
+  };
+  const rows = (handle: DatabaseHandle) => handle.database.select().from(auditEvents).all().length;
+
+  it.each([
+    ["atomically", (handle: DatabaseHandle, work: () => void) => handle.atomically(work)],
+    ["through Drizzle", (handle: DatabaseHandle, work: () => void) => handle.database.transaction(work)],
+    ["directly", (handle: DatabaseHandle, work: () => void) => handle.sqlite.transaction(work)()],
+    ["directly, immediate", (handle: DatabaseHandle, work: () => void) => handle.sqlite.transaction(work).immediate()],
+  ])("opened %s: none when taken back, one once kept and only then", (_how, inTransaction) => {
+    const { handle, lines, auditLog } = setup();
+
+    expect(() =>
+      inTransaction(handle, () => {
+        auditLog.record(entry);
+        taken();
+      }),
+    ).toThrow("taken back");
+    expect([rows(handle), lines.length]).toEqual([0, 0]);
+
+    inTransaction(handle, () => {
+      auditLog.record(entry);
+      expect(lines).toEqual([]);
+    });
+    expect([rows(handle), lines.length]).toEqual([1, 1]);
+    handle.close();
+  });
+
+  it("writes an inner transaction's line only if it is kept, and only once the outer one is", () => {
+    const { handle, lines, auditLog } = setup();
+    handle.sqlite.transaction(() => {
+      auditLog.record({ ...entry, targetId: "outer" });
+      expect(() =>
+        handle.sqlite.transaction(() => {
+          auditLog.record({ ...entry, targetId: "taken back" });
+          taken();
+        })(),
+      ).toThrow("taken back");
+      handle.database.transaction(() => void auditLog.record({ ...entry, targetId: "kept inner" }));
+      handle.atomically(() => void auditLog.record({ ...entry, targetId: "atomically inside" }));
+      expect(lines).toEqual([]);
+    })();
+
+    const targets = lines.map((line) => (JSON.parse(line) as { targetId: string }).targetId);
+    expect(targets).toEqual(["outer", "kept inner", "atomically inside"]);
+    expect(rows(handle)).toBe(3);
+    handle.close();
+  });
+
+  it("keeps the change and its row when the line cannot be written, and says so", () => {
+    const handle = new DatabaseHandle(IN_MEMORY_DATABASE);
+    const said = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const auditLog = new AuditLog(handle, () => {
+      throw new Error("stdout is closed");
+    });
+
+    expect(() => handle.atomically(() => auditLog.record(entry))).not.toThrow();
+    expect(() => auditLog.record(entry)).not.toThrow();
+
+    expect(rows(handle)).toBe(2);
+    expect(said.mock.calls.flat().join(" ")).toContain("stdout is closed");
+    said.mockRestore();
+    handle.close();
+  });
+});

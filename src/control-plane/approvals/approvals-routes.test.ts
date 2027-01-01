@@ -6,6 +6,7 @@ import {
   type TestControlPlane,
   runnerTokenOf,
 } from "../../../test/support/control-plane.js";
+import { containerSnapshot, heartbeatWith } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { API_ROUTES, apiPath, type EnrolledHostView, type IncidentDetailView } from "../../shared/api.js";
 import { APPROVAL_EXPIRY_MILLISECONDS } from "../../shared/constants.js";
@@ -15,7 +16,9 @@ import {
   type IncidentSubmission,
   type WorkResponse,
 } from "../../shared/protocol.js";
-import { auditEvents } from "../database/schema.js";
+import { eq } from "drizzle-orm";
+import { JOB_ACTION, JOB_HOST_REVOKED, JOB_STATUS, TRACE } from "../../shared/constants.js";
+import { auditEvents, hosts, users } from "../database/schema.js";
 
 const submission: IncidentSubmission = {
   detectedAt: Date.UTC(2026, 9, 20, 11, 59),
@@ -138,6 +141,46 @@ describe("approvals", () => {
     expect(response.json()).toEqual({ error: "host_revoked" });
   });
 
+  // FIX-251: what waits for a host ends when it is revoked, and none of it is handed over should it come back.
+  it("ends a revoked host's approved work and queued actions, hands them back, and gives none on its return", async () => {
+    const database = controlPlane.services.databaseHandle.database;
+    const hp = database.select().from(hosts).where(eq(hosts.label, "HP")).get()!;
+    const owner = database.select().from(users).get()!;
+    const actor = {
+      kind: "user",
+      actor: { userId: owner.id, username: owner.username, ip: "127.0.0.1", requestId: "test" },
+    } as const;
+    const containers = ["paperless", "tika"].map((name) => containerSnapshot({ name }));
+    expect(
+      (await runner("HP", "POST", RUNNER_ROUTES.heartbeat, heartbeatWith({ containers, dryRun: false }))).statusCode,
+    ).toBe(200);
+    const answered = controlPlane.services.jobsService.request(actor, hp.id, "tika", JOB_ACTION.restart, null);
+    const handed = controlPlane.services.jobsService.take(hp);
+    expect(handed.map(({ id }) => id)).toEqual([answered.id]);
+    controlPlane.services.jobsService.complete(hp, answered.id, {
+      succeeded: true,
+      outcome: "Restarted.",
+      output: null,
+    });
+    const queued = controlPlane.services.jobsService.request(actor, hp.id, "paperless", JOB_ACTION.restart, null);
+    await approve(admin, { choice: "restart" });
+
+    await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: hp.id }));
+
+    const settled = await incident();
+    expect(settled.status).toBe("awaiting_approval");
+    expect(settled.trace.map((event) => event.kind)).toContain(TRACE.hostRevoked);
+    expect(controlPlane.services.jobsService.view(queued.id)).toMatchObject({
+      status: JOB_STATUS.expired,
+      outcome: JOB_HOST_REVOKED,
+    });
+    expect(controlPlane.services.jobsService.view(answered.id).status).toBe(JOB_STATUS.succeeded);
+    // As if let back in with its token, within both lifetimes: nothing of before is handed over.
+    database.update(hosts).set({ status: "active", revokedAt: null }).where(eq(hosts.id, hp.id)).run();
+    expect(await work()).toEqual([]);
+    expect(controlPlane.services.jobsService.take({ ...hp, status: "active", revokedAt: null })).toEqual([]);
+  });
+
   it("never moves an incident backwards when the runner's own outcome report arrives late", async () => {
     await approve(admin, { choice: "restart" });
     const late = await runner("HP", "POST", apiPath(RUNNER_ROUTES.incidentOutcome, { incidentId }), {
@@ -188,7 +231,10 @@ describe("approvals", () => {
 
       const current = await incident();
       expect(settledFields(current)).toEqual(dismissed);
-      expect(current.trace.at(-1)).toMatchObject({ kind: "work_completed" });
+      const kinds = current.trace.map((event) => event.kind);
+      expect(kinds).toContain("work_completed");
+      // A host that acted without asking first is said to have, where what a person decided since stands.
+      expect(kinds.includes("work_ran_unconfirmed")).toBe(result.executed);
     });
 
     it("leaves a newer approval to go ahead", async () => {
@@ -232,6 +278,66 @@ describe("approvals", () => {
         verdict: "restarted",
         outcome: "Restarted paperless.",
       });
+    });
+  });
+
+  // FIX-120: the host asks, as the last thing before it acts, and a yes is kept as the action having started.
+  describe("asked by its host just before it acts", () => {
+    const start = async (workItemId: string, host = "HP") =>
+      (await runner(host, "POST", apiPath(RUNNER_ROUTES.workStart, { workItemId }))).json<{ start: boolean }>().start;
+    const RESTARTED = { outcome: "Restarted paperless.", verdict: "restarted", executed: true };
+    const collected = async () => {
+      await approve(admin, { choice: "restart" });
+      return (await work())[0]!.id;
+    };
+
+    it("says yes while the approval stands, and from then on it neither expires nor can be decided again", async () => {
+      const workItemId = await collected();
+      controlPlane.clock.now += APPROVAL_EXPIRY_MILLISECONDS - 1;
+
+      expect(await start(workItemId)).toBe(true);
+      controlPlane.clock.now += 25;
+      expect(await work()).toEqual([]);
+
+      expect((await incident()).status).toBe("approved");
+      expect((await approve(admin, { choice: "dismiss" })).statusCode).toBe(409);
+      // Asked again, as after a lost answer: the same yes.
+      expect(await start(workItemId)).toBe(true);
+
+      const reported = await runner("HP", "POST", apiPath(RUNNER_ROUTES.workResult, { workItemId }), RESTARTED);
+      expect(reported.statusCode).toBe(204);
+      const settled = await incident();
+      expect(settled).toMatchObject({ status: "resolved", verdict: "restarted" });
+      expect(settled.trace.map((event) => event.kind).filter((kind) => kind.startsWith("work_"))).toEqual([
+        "work_delivered",
+        "work_started",
+        "work_completed",
+      ]);
+    });
+
+    it("says no once the approval expired, and no after a dismissal, which then stands", async () => {
+      const workItemId = await collected();
+      controlPlane.clock.now += APPROVAL_EXPIRY_MILLISECONDS;
+
+      expect(await start(workItemId)).toBe(false);
+      expect((await incident()).status).toBe("awaiting_approval");
+      expect((await approve(admin, { choice: "dismiss", note: "known issue" })).statusCode).toBe(200);
+      expect(await start(workItemId)).toBe(false);
+
+      // What its host then reports: nothing done.
+      const skipped = { outcome: "Nothing was done to paperless.", verdict: "no longer needed", executed: false };
+      await runner("HP", "POST", apiPath(RUNNER_ROUTES.workResult, { workItemId }), skipped);
+      const after = await incident();
+      expect(after.status).toBe("dismissed");
+      expect(after.trace.map((event) => event.kind)).not.toContain("work_ran_unconfirmed");
+    });
+
+    it("says no to a host the action is not for, and of an action that is not there", async () => {
+      const workItemId = await collected();
+
+      expect(await start(workItemId, "Alder")).toBe(false);
+      expect(await start("00000000-0000-4000-8000-000000000000")).toBe(false);
+      expect(await start(workItemId)).toBe(true);
     });
   });
 

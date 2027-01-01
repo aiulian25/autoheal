@@ -38,13 +38,27 @@ export async function removeOwned(docker, { prefix, containers, volumes }) {
       refused.set(name, error instanceof Error ? error.message : String(error));
     }
   };
-  const there = (name) => docker.inspect(name).catch(() => null);
+  // Whether a container is there: yes, no, or not known, with why. An engine that does not answer has not said it is
+  // gone, and what is not known to be gone is never reported as removed.
+  const UNKNOWN = Symbol("unknown");
+  const unseen = new Map();
+  const there = async (name) => {
+    try {
+      const found = (await docker.inspect(name)) !== null;
+      unseen.delete(name);
+      return found;
+    } catch (error) {
+      unseen.set(name, error instanceof Error ? error.message : String(error));
+      return UNKNOWN;
+    }
+  };
   const labelled = (label) => docker.volumes(label).catch(() => null);
   const ownJournals = (listed) =>
     listed.filter((volume) => membersOf(volume).some((member) => member.name?.startsWith(prefix)));
 
   for (const name of containers) {
-    if (!(await there(name))) continue;
+    // One that could not be looked at is still the run's own, by name: its removal is tried all the same.
+    if ((await there(name)) === false) continue;
     await docker.stop(name, STOP_SECONDS).catch(() => undefined);
     await attempt(name, () => docker.removeStopped(name));
   }
@@ -59,7 +73,10 @@ export async function removeOwned(docker, { prefix, containers, volumes }) {
   const why = (name) => (refused.has(name) ? ` (${refused.get(name)})` : "");
   const left = [];
   for (const name of containers) {
-    if (await there(name)) left.push(`container ${name}${why(name)}`);
+    const found = await there(name);
+    if (found === true) left.push(`container ${name}${why(name)}`);
+    if (found === UNKNOWN)
+      left.push(`container ${name} could not be looked at, so it may remain (${unseen.get(name)})`);
   }
   const [fixtures, journals] = [await labelled(FIXTURE_LABEL), await labelled(JOURNAL_LABEL)];
   if (fixtures === null || journals === null) {

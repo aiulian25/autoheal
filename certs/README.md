@@ -41,12 +41,15 @@ sudo chown 65532:65532 certs/control-plane-key.pem && sudo chmod 600 certs/contr
 ```
 
 ```yaml
-# docker-compose.yml, under control-plane:
+# docker-compose.yml, under control-plane: add the last line to the volumes it already has.
 volumes:
   - data:/data
   - join:/join
+  # ...every other line the file already has here stays as it is...
   - ./certs:/certs:ro
 ```
+
+Keep every volume line the file already has. The control plane's own mounts of this machine (the Docker socket, the host's files) are what let it look after the machine it runs on: replacing the list with these three lines would take them away.
 
 ```bash
 # .env

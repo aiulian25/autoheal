@@ -77,7 +77,9 @@ export interface RebootPlanDependencies {
   // What an application's replicas say about taking hosts down; absent where no group is set up.
   availability?: Pick<AvailabilityGroupsService, "problemFor" | "membershipOf">;
   // The same way in as the Reboot button: it refuses a host that cannot be asked, or that has a job still open.
-  hostPackages: Pick<HostPackagesService, "request">;
+  hostPackages: Pick<HostPackagesService, "request"> & Partial<Pick<HostPackagesService, "reviewRequired">>;
+  // Takes back a reboot its host has not collected; false where the host already has it.
+  withdrawJob: (jobId: string, outcome: string) => boolean;
   power: Pick<PowerService, "powerOf" | "rebootProgress" | "lastSeenOf">;
   probes: Pick<ProbeService, "evidence" | "nameOf">;
   rebootRequired: (hostId: string) => boolean | null;
@@ -177,7 +179,9 @@ export class RebootPlansService {
     const seenAt = this.dependencies.power.lastSeenOf(host);
     const now = this.dependencies.clock();
     if (seenAt === null || now - seenAt > REBOOT_PLAN.freshMilliseconds) return REBOOT_PLAN_TEXT.notFresh(label);
-    const phase = this.dependencies.power.powerOf(host)?.phase;
+    const power = this.dependencies.power.powerOf(host);
+    if (power?.recovery) return power.recovery;
+    const phase = power?.phase;
     if (phase !== undefined && !POWER_SETTLED.includes(phase)) return REBOOT_PLAN_TEXT.rebooting(label);
     if (phase === POWER_PHASE.off) return REBOOT_PLAN_TEXT.rebooting(label);
     if (host.docker && !host.eventStreamConnected) return REBOOT_PLAN_TEXT.stillStarting(label);
@@ -196,6 +200,8 @@ export class RebootPlansService {
   private gateProblem(plan: Pick<RebootPlanView, "body" | "createdBy">, target: { hostId: string; hostLabel: string }) {
     const targetProblem = this.hostProblem(this.hostRow(target.hostId), target.hostLabel);
     if (targetProblem !== null) return targetProblem;
+    const review = this.dependencies.hostPackages.reviewRequired?.(target.hostId);
+    if (review) return review;
     return this.restProblem(plan, target);
   }
 
@@ -206,9 +212,32 @@ export class RebootPlansService {
    * collecting, and its own reboot is the one waiting.
    */
   deliveryProblem(jobId: string): string | null {
-    const plan = this.openOrUnknown().plans.find(({ status }) => status === REBOOT_PLAN_STATUS.running);
-    const step = plan?.steps.find((one) => one.jobId === jobId && one.status === REBOOT_STEP_STATUS.asked);
-    return plan === undefined || step === undefined ? null : this.restProblem(plan, step);
+    const asked = (one: RebootStep) => one.jobId === jobId && one.status === REBOOT_STEP_STATUS.asked;
+    const plan = this.openOrUnknown().plans.find(({ steps }) => steps.some(asked));
+    const step = plan?.steps.find(asked);
+    if (plan === undefined || step === undefined) return null;
+    // A plan that stopped while its reboot waited no longer stands behind it, whatever is true of the hosts now.
+    if (plan.cancelAsked) return REBOOT_PLAN_TEXT.withdrawn(REBOOT_PLAN_TEXT.planCancelled);
+    if (plan.status !== REBOOT_PLAN_STATUS.running) {
+      return REBOOT_PLAN_TEXT.withdrawn(plan.reason ?? REBOOT_PLAN_TEXT.planPaused);
+    }
+    // As before it was asked: a group changed since, or never on record, makes it a reboot nobody reviewed.
+    if (this.groupsChanged(plan.body)) return REBOOT_PLAN_TEXT.groupsChanged;
+    return this.dependencies.hostPackages.reviewRequired?.(step.hostId) ?? this.restProblem(plan, step);
+  }
+
+  /**
+   * A reboot this plan asked for and its host has not collected is taken back as the plan stops, with it: left
+   * waiting, the host would be handed it later with nothing watching. One the host already has is kept, and followed.
+   */
+  private withdrawUncollected(plan: RebootPlanView, reason: string, becomes: RebootStep["status"]) {
+    for (const step of plan.steps) {
+      const waits = step.status === REBOOT_STEP_STATUS.asked && step.jobId !== null;
+      if (!waits || !this.dependencies.withdrawJob(step.jobId!, REBOOT_PLAN_TEXT.withdrawn(reason))) continue;
+      step.status = becomes;
+      step.jobId = null;
+      step.followingSince = null;
+    }
   }
 
   // Everything but the host itself: who approved it, the other hosts, the groups it serves in, and the plan's checks.
@@ -362,7 +391,10 @@ export class RebootPlansService {
       }
     }
     plan.status = REBOOT_PLAN_STATUS.running;
-    this.save(plan);
+    this.database.transaction(() => {
+      this.withdrawUncollected(plan, REBOOT_PLAN_TEXT.planCancelled, REBOOT_STEP_STATUS.cancelled);
+      this.save(plan);
+    });
     this.note(actor, AUDIT_ACTIONS.rebootPlanCancelled, plan);
     this.tick();
     return this.planOf(planId);
@@ -390,7 +422,11 @@ export class RebootPlansService {
   private stop(plan: RebootPlanView, reason: string) {
     plan.reason = reason.slice(0, REBOOT_PLAN.reasonCharacters);
     plan.status = plan.cancelAsked ? REBOOT_PLAN_STATUS.cancelled : REBOOT_PLAN_STATUS.paused;
-    this.save(plan);
+    // The reboot and the plan's record of it change together, or a crash between them leaves one without the other.
+    this.database.transaction(() => {
+      this.withdrawUncollected(plan, plan.reason ?? reason, REBOOT_STEP_STATUS.waiting);
+      this.save(plan);
+    });
   }
 
   private tryToAsk(plan: RebootPlanView, step: RebootStep) {

@@ -73,6 +73,34 @@ describe("pinned application backup transport", () => {
       attempt: 3,
     });
   });
+  // FIX-243: a dashboard stopping mid-download cuts the reply; the runner must see that, and a later try get it whole.
+  it("fails a download cut part-way, and gets it whole when asked again, the file served unchanged", async () => {
+    const stored = singleEntryArchive(
+      { name: "payload.age", type: TAR.types.file, mode: 0o600, uid: 0, gid: 0 },
+      Buffer.concat([Buffer.from("age-encryption.org/v1\n"), Buffer.alloc(64 * 1024, 7)]),
+    );
+    const before = Buffer.from(stored);
+    let tries = 0;
+    const { url, material } = await serve((_request, response) => {
+      tries += 1;
+      response.setHeader("content-length", String(stored.length));
+      if (tries === 1) {
+        response.write(stored.subarray(0, stored.length / 2));
+        setTimeout(() => response.destroy(), 20);
+        return;
+      }
+      response.end(stored);
+    });
+    const client = new ControlPlaneClient({ url, token, pin: material.pin });
+
+    await expect(buffer(await client.downloadApplicationBackup(taskId, artifactId, 0))).rejects.toThrow();
+    const again = await buffer(await client.downloadApplicationBackup(taskId, artifactId, 1));
+
+    expect(again).toEqual(stored);
+    expect(stored).toEqual(before);
+    expect(tries).toBe(2);
+  });
+
   it("rejects wrong pins before sending credentials or payload and destroys the source", async () => {
     let requests = 0;
     const { url } = await serve((_request, response) => {

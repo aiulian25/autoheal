@@ -45,6 +45,8 @@ interface AwaitingAssessment {
 const AUTOHEAL: TaskAuthor = { kind: "agent", agent: AGENT_AUTOHEAL };
 
 // Why a decision no longer stands by the time it is acted on.
+const asksFirst = (container: ContainerView) =>
+  container.update.policy === UPDATE_POLICY.ask || container.update.policy === UPDATE_POLICY.off;
 const STALE = { notOurs: "not_ours", asksNow: "asks_now", changed: "changed" } as const;
 type Stale = (typeof STALE)[keyof typeof STALE];
 
@@ -77,7 +79,11 @@ export class AutohealWorker {
       for (const taskId of [...this.awaiting.keys()].filter((taskId) => !queued.has(taskId))) {
         this.awaiting.delete(taskId);
       }
-      for (const task of queue) {
+      for (const queuedTask of queue) {
+        // Each one before it can take as long as Ollama does: read again, it may be closed or someone else's by now.
+        const task = this.dependencies.tasks.find(queuedTask.id);
+        const stillOurs = OPEN_TASK_STATUSES.includes(task.status) && task.assigneeAgent === AGENT_AUTOHEAL;
+        if (!stillOurs) continue;
         await this.work(task).catch((error: unknown) => log(describeError(error)));
       }
     } finally {
@@ -101,6 +107,14 @@ export class AutohealWorker {
     if (container === null || !hasUpdate(container)) {
       return;
     }
+    // Its update choice says to ask, and no person gave this to Autoheal: a task left here from an earlier choice
+    // is not a yes. It goes to its person, undecided.
+    // One the host keeps from Autoheal says so itself, below.
+    if (container.handsOff === null && asksFirst(container) && !this.byPersonsWord(task)) {
+      tasks.comment(AUTOHEAL, task.id, AUTOHEAL_TEXT.asksFirstNow(container.name));
+      this.giveBack(task);
+      return;
+    }
     if (!this.handedOver(task) && !(await this.readyToDecide(task, container))) {
       return;
     }
@@ -114,16 +128,9 @@ export class AutohealWorker {
       return;
     }
     try {
-      const step = await this.decide(task, container);
-      if (step === UPDATE_STEP.wait) {
-        tasks.release(task.id);
-        return;
-      }
-      if (step === UPDATE_STEP.giveBack) {
-        this.giveBack(task);
-        return;
-      }
-      // Deciding can take as long as Ollama does, and a person may have acted meanwhile.
+      const assessment = await this.assessmentFor(task, container);
+      // Asking can take as long as Ollama does, and a person may have acted meanwhile. Looked at before anything is
+      // decided, said or given back on its answer: a task closed or taken since is left exactly as it was set.
       const since = this.changedSince(task, container);
       if (since === STALE.notOurs) {
         tasks.release(task.id);
@@ -133,6 +140,15 @@ export class AutohealWorker {
         tasks.comment(AUTOHEAL, task.id, AUTOHEAL_TEXT.changedMeanwhile(container.name));
         if (since === STALE.asksNow) this.giveBack(task);
         else tasks.release(task.id);
+        return;
+      }
+      const step = this.decide(task, container, assessment);
+      if (step === UPDATE_STEP.wait) {
+        tasks.release(task.id);
+        return;
+      }
+      if (step === UPDATE_STEP.giveBack) {
+        this.giveBack(task);
         return;
       }
       // A yes was to one image: a newer one out since goes back to its person, to be asked about in its turn.
@@ -348,9 +364,27 @@ export class AutohealWorker {
     return waiting.answer !== null;
   }
 
-  /** Whether to update now; says why in the task either way. */
-  private async decide(task: TaskRow, container: ContainerView): Promise<UpdateStep> {
+  // A person's own go-ahead, whatever the container's update choice: a hand-over, or their giving it to Autoheal.
+  private byPersonsWord(task: TaskRow): boolean {
+    const assigned = this.dependencies.tasks.latestActivity(task.id, [TASK_ACTIVITY.assigned]);
+    return this.handedOver(task) || assigned?.data.byPerson === true;
+  }
+
+  /**
+   * Ollama's word on the update, where the decision is its to give: null where a person's hand-over, their giving it
+   * back after a hold, or the container's own choice already decides. The only wait in deciding.
+   */
+  private async assessmentFor(task: TaskRow, container: ContainerView): Promise<Assessment | null> {
     const { tasks, assessor } = this.dependencies;
+    const decidedAlready =
+      this.handedOver(task) || tasks.heldThenGivenBack(task.id) || container.update.policy === UPDATE_POLICY.always;
+    if (decidedAlready) return null;
+    return this.awaiting.get(task.id)?.answer ?? (await assessor.assess(container, this.neighboursOf(container)));
+  }
+
+  /** Whether to update now; says why in the task either way. Nothing here waits: what it reads is what is true. */
+  private decide(task: TaskRow, container: ContainerView, assessment: Assessment | null): UpdateStep {
+    const { tasks } = this.dependencies;
     // Its hand-over already said so in the task.
     if (this.handedOver(task)) {
       return this.settled(task, UPDATE_STEP.apply);
@@ -365,8 +399,8 @@ export class AutohealWorker {
       tasks.comment(AUTOHEAL, task.id, AUTOHEAL_TEXT.alwaysApplied);
       return this.settled(task, UPDATE_STEP.apply);
     }
-    const assessment =
-      this.awaiting.get(task.id)?.answer ?? (await assessor.assess(container, this.neighboursOf(container)));
+    // No word asked for, and none of the above: a person's word arrived while nothing else did. Next turn decides.
+    if (assessment === null) return UPDATE_STEP.wait;
     if (assessment.decision === null) {
       return this.withoutAssessment(task, assessment.reason);
     }

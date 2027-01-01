@@ -29,6 +29,18 @@ export interface NeighbourData {
   name: string;
   project: string | null;
   mounts: readonly DataMount[];
+  // Where Docker keeps its writable named volumes on the host (/var/lib/docker/volumes/<name>/_data): a bind of that
+  // folder, or of any folder above it, holds that app's data as much as a bind beside its own does.
+  volumeFolders?: readonly string[];
+}
+
+/** Where Docker keeps a container's writable named volumes on the host, as its mounts say. */
+export function volumeFoldersOf(details: ContainerDetails): string[] {
+  const targets = new Set(dataMountsOf(details).map(({ target }) => target));
+  return (details.Mounts ?? []).flatMap((mount) => {
+    const kept = mount.Type === MOUNT_TYPE_VOLUME && targets.has(mount.Destination) && mount.Source?.startsWith("/");
+    return kept ? [mount.Source!.replace(/\/+$/, "") || PATH_SEPARATOR] : [];
+  });
 }
 
 export const projectOf = (container: ContainerDetails) => container.Config.Labels?.[COMPOSE_PROJECT_LABEL] ?? null;
@@ -36,11 +48,14 @@ export const projectOf = (container: ContainerDetails) => container.Config.Label
 const PATH_SEPARATOR = "/";
 // Strictly inside: a folder is not inside itself, and /srv/app-two is not inside /srv/app.
 const liesInside = (inner: string, outer: string) => inner.startsWith(`${outer.replace(/\/+$/, "")}${PATH_SEPARATOR}`);
+// A volume's own folder bound whole is its data, not a folder beside it.
+const isOrLiesInside = (inner: string, outer: string) =>
+  inner === (outer.replace(/\/+$/, "") || PATH_SEPARATOR) || liesInside(inner, outer);
 const isFolderOnHost = (mount: DataMount) => mount.type === MOUNT_TYPE_BIND;
 
 /**
  * What a copy of a container's data would cover, mount by mount. A folder of the host that another app's data lies
- * inside is a shared directory, such as the folder of every project that a management container mounts whole: put
+ * inside, its binds or the folders Docker keeps its named volumes in, is a shared directory, such as the folder of every project that a management container mounts whole: put
  * back, a copy of it would overwrite those apps' files. It is left out only where a person reviewed that very mount,
  * by where it is mounted and from where, and only while it still is such a directory: anything else stays covered.
  * An app's own data inside it is a mount of its own, and stays covered either way.
@@ -55,7 +70,8 @@ export function coverageOf(
   const others = neighbours.filter((neighbour) => project === null || neighbour.project !== project);
   return mounts.map((mount) => {
     const holdsDataOf = (neighbour: NeighbourData) =>
-      neighbour.mounts.some((theirs) => isFolderOnHost(theirs) && liesInside(theirs.source, mount.source));
+      neighbour.mounts.some((theirs) => isFolderOnHost(theirs) && liesInside(theirs.source, mount.source)) ||
+      (neighbour.volumeFolders ?? []).some((folder) => isOrLiesInside(folder, mount.source));
     const sharedWith = isFolderOnHost(mount) ? others.filter(holdsDataOf).map(({ name }) => name) : [];
     const reviewedAs = (wanted: CheckpointExceptionKind) =>
       exceptions.some(
@@ -96,7 +112,12 @@ export async function coverageOnHost(
     if (summary.Id === details.Id) continue;
     const other = await docker.inspect(summary.Id);
     if (other === null) continue;
-    neighbours.push({ name: nameOf(other, summary.Id), project: projectOf(other), mounts: dataMountsOf(other) });
+    neighbours.push({
+      name: nameOf(other, summary.Id),
+      project: projectOf(other),
+      mounts: dataMountsOf(other),
+      volumeFolders: volumeFoldersOf(other),
+    });
   }
   return coverageOf(dataMountsOf(details), projectOf(details), neighbours, exceptions);
 }

@@ -96,6 +96,8 @@ function statusOf(container: ContainerDetails): string {
 /** The parts of the Docker Engine API the runner uses, on a real unix socket. */
 export class FakeDockerEngine {
   readonly volumes = new Map<string, DockerVolume>();
+  // Volumes Docker will not remove, as one a container has mounted.
+  readonly volumesInUse = new Set<string>();
   readonly containers = new Map<string, ContainerDetails>();
   readonly logs = new Map<string, string>();
   // Containers whose logs Docker refuses to give, as it does where logging is turned off.
@@ -392,6 +394,7 @@ export class FakeDockerEngine {
     }
     if (pathname.startsWith("/volumes/") && method === "DELETE") {
       const name = decodeURIComponent(pathname.slice("/volumes/".length));
+      if (this.volumesInUse.has(name)) return json(409, { message: "volume is in use" });
       if (!this.volumes.delete(name)) return json(404, { message: "No such volume" });
       response.writeHead(204);
       return response.end();

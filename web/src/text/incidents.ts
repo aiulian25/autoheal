@@ -297,7 +297,10 @@ export const INCIDENTS_TEXT = {
       waiting: (channels: string) => `Waiting to go through ${channels}.`,
       failed: (channels: string) => `Could not go through ${channels}.`,
       cancelled: (channels: string) => `Called off for ${channels}.`,
-      none: "No alert went out for it: it waits here.",
+      // No record is not no alert: records are cleared after their time, and sooner when there are too many.
+      noRecord: "No record of an alert for it is kept: one may not have gone out, or its record was cleared since.",
+      recordsGone: (days: number) =>
+        `Alert records are kept ${days} days, and it has waited longer: whether one went out can no longer be told.`,
       unknown: "Whether an alert went out could not be read: see Notifications above.",
     },
     channelsJoin: " and ",

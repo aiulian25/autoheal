@@ -70,6 +70,9 @@ export const stackRemovalFactsSchema = z.object({
   outside: z.array(reportedText()).max(REPORT_LIMITS.containers),
   // The volumes Compose made for it, which go when its data does where its files still name them.
   volumes: z.array(reportedText()).max(STACK_LIMITS.volumes).default([]),
+  // Why its data cannot be removed with it: more would go than this can list, so it cannot all be reviewed. The lists
+  // above are then only their first part. Null where everything is shown.
+  dataNotRemovable: z.string().max(REPORT_LIMITS.summaryCharacters).nullable().default(null),
 });
 export type StackRemovalFacts = z.infer<typeof stackRemovalFactsSchema>;
 

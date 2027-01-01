@@ -18,6 +18,7 @@ import {
   SYSTEMD,
   type HostPackageManager,
   type HostPackageVerb,
+  REBOOT_DESPITE_HALF_INSTALLED,
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 
@@ -25,11 +26,21 @@ export type Bus = Pick<DbusConnection, "call" | "close">;
 
 const MANAGER_VERB_AND_JOB = 3;
 const packageName = z.string().max(PACKAGE_NAME_CHARACTERS).regex(PACKAGE_NAME_PATTERN);
-// Packages name what an upgrade upgrades, and nothing else takes any; each manager has its own verbs.
+// Packages name what an upgrade upgrades, and nothing else takes any but a reboot asked for despite half-installed
+// packages, which takes that one word; each manager has its own verbs.
+const fitsVerb = ([, verb, , ...rest]: readonly string[]) => {
+  if (verb === HOST_PACKAGE_VERB.upgrade) return rest.length > 0 && !rest.includes(REBOOT_DESPITE_HALF_INSTALLED);
+  if (verb === HOST_PACKAGE_VERB.reboot)
+    return rest.length === 0 || (rest.length === 1 && rest[0] === REBOOT_DESPITE_HALF_INSTALLED);
+  return rest.length === 0;
+};
 const helperArguments = z
-  .tuple([z.enum(HOST_PACKAGE_MANAGERS), z.enum(HOST_PACKAGE_VERBS), z.uuid()], packageName)
+  .tuple(
+    [z.enum(HOST_PACKAGE_MANAGERS), z.enum(HOST_PACKAGE_VERBS), z.uuid()],
+    z.union([packageName, z.literal(REBOOT_DESPITE_HALF_INSTALLED)]),
+  )
   .refine((parsed) => parsed.length - MANAGER_VERB_AND_JOB <= HOST_PACKAGE_LIMIT)
-  .refine((parsed) => (parsed[1] === HOST_PACKAGE_VERB.upgrade) === parsed.length > MANAGER_VERB_AND_JOB)
+  .refine(fitsVerb)
   .refine((parsed) => verbFits(parsed[0], parsed[1]));
 
 const isUnitThere = (error: unknown) => error instanceof DbusError && error.errorName === SYSTEMD.unitExists;

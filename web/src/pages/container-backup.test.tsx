@@ -23,6 +23,7 @@ const PREVIEW: BackupAnswer = {
     dumps: [],
     stops: ["wikijs"],
     savesSettings: true,
+    settingsUnavailable: null,
     directory: "/var/backups/autoheal",
     freeBytes: 112 * GIB,
   },
@@ -98,6 +99,40 @@ describe("backing up", () => {
     fireEvent.click(large!);
     fireEvent.click(screen.getByRole("button", { name: text.backUpNow }));
     await waitFor(() => expect(sent[0]?.body).toEqual({ target: TARGET, include: ["/mnt/media"] }));
+  });
+
+  // FIX-239: where its Compose files cannot be saved, it says so, and saves its data alone only on a person's word.
+  it("says why its Compose files cannot be saved, and backs up its data alone only once told to", async () => {
+    const why = "wiki's files could not be read (HOST_DEPLOY is off on this host).";
+    answer = { ...PREVIEW, preview: { ...PREVIEW.preview!, savesSettings: false, settingsUnavailable: why } };
+    show(BACKUP_DIALOG.backUp, { container: null, stack: "wiki" });
+
+    expect(await screen.findByText(text.composeUnavailable(why))).toBeTruthy();
+    expect(screen.getByText(text.imageOnly)).toBeTruthy();
+    expect(screen.queryByText(text.composeAndImage)).toBeNull();
+    const backUp = screen.getByRole<HTMLButtonElement>("button", { name: text.backUpNow });
+    expect(backUp.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: text.dataOnly }));
+    expect(backUp.disabled).toBe(false);
+    fireEvent.click(backUp);
+
+    await waitFor(() =>
+      expect(sent[0]?.body).toEqual({
+        target: { container: null, stack: "wiki" },
+        include: [],
+        withoutComposeFiles: true,
+      }),
+    );
+  });
+
+  it("asks nothing of the kind where its Compose files can be saved", async () => {
+    answer = PREVIEW;
+    show(BACKUP_DIALOG.backUp);
+    await screen.findByText(text.composeAndImage);
+    expect(screen.queryByRole("checkbox", { name: text.dataOnly })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: text.backUpNow }));
+    await waitFor(() => expect(sent[0]?.body).toEqual({ target: TARGET, include: [] }));
   });
 
   it("names who else stops", async () => {

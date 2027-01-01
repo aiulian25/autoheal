@@ -9,6 +9,7 @@ import {
   VERDICT_FIXED,
   WORK_ITEM_STATUS,
   type Trigger,
+  REPLAY_RUNNING,
 } from "../../shared/constants.js";
 import type { Actor } from "../audit/audit-log.js";
 import type { DatabaseHandle } from "../database/connection.js";
@@ -67,6 +68,15 @@ const triesTheCase = (run: ReplayRunView, versionId: string, incidentIds: Readon
   run.draftVersionIds[0] === versionId &&
   run.incidentCount === incidentIds.size &&
   run.results.every(({ incidentId }) => incidentIds.has(incidentId));
+
+// A run's answers by the incident each is of, the first written where there are two.
+const answeredFor = (run: ReplayRunView) => {
+  const byIncident = new Map<string, ReplayRunView["results"][number]>();
+  for (const result of run.results) {
+    if (!byIncident.has(result.incidentId)) byIncident.set(result.incidentId, result);
+  }
+  return byIncident;
+};
 
 const newestVersion = (runbook: RunbookView) =>
   runbook.versions.reduce((newest, version) => (version.version > newest.version ? version : newest));
@@ -208,14 +218,18 @@ export class RunbookSuggestions {
     const rows = this.dependencies.databaseHandle.sqlite
       .prepare(REPLAYS_OF_VERSION)
       .all(versionId, RUNBOOK_SUGGESTION.replaysLooked) as { id: string }[];
+    // The newest that says something: one still going, or one that answered for every incident. A run that ended
+    // short of that, as one a restart cut off, is no score, and does not take the place of the last one that is.
     const run = rows
       .map(({ id }) => this.dependencies.replays.get(id))
-      .find((each) => triesTheCase(each, versionId, incidentIds));
+      .filter((each) => triesTheCase(each, versionId, incidentIds))
+      .find((each) => each.status === REPLAY_RUNNING || answeredFor(each).size === each.incidentCount);
     if (run === undefined) {
       return null;
     }
     const [newest] = found.settled;
-    const matched = run.results.filter(
+    // Each incident once, whatever was written of it twice.
+    const matched = [...answeredFor(run).values()].filter(
       (result) => result.replayAction === newest!.action && result.replayTarget === newest!.target,
     ).length;
     return { id: run.id, status: run.status, matched, incidents: run.incidentCount };

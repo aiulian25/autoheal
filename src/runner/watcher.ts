@@ -9,6 +9,8 @@ import {
   MILLISECONDS_PER_SECOND,
   OUTCOMES,
   RESTARTING_ACTIONS,
+  RESULT_JOURNAL_FULL_RETELL_MILLISECONDS,
+  RESULT_JOURNAL_WARNING_PLACES,
   TRIGGER_BY_EVENT,
   VERDICT_ESCALATED,
   VERDICT_SKIPPED,
@@ -34,6 +36,7 @@ import {
   type ContainerDetails,
 } from "./incident-report.js";
 import { neighboursOf } from "./neighbours.js";
+import { ResultJournalFull } from "./result-journal.js";
 import type { RemedyGuard } from "./remedy-guard.js";
 import { dependenciesIn } from "./topology.js";
 import type { ContainerSnapshot, IncidentNotice, IncidentSubmission, Outcome } from "../shared/protocol.js";
@@ -48,6 +51,7 @@ export interface WatcherDependencies {
   decider: {
     decide(submission: IncidentSubmission): Promise<DecisionOutcome>;
     prepareOutcome?(submission: IncidentSubmission, decided: DecisionOutcome): Promise<void>;
+    resultsLeft?(): number;
     recordOutcome(submission: IncidentSubmission, decided: DecisionOutcome, result: Outcome): Promise<void>;
   };
   executor: Pick<Executor, "carryOut" | "watches">;
@@ -93,6 +97,8 @@ function brokeSince(snapshot: ContainerSnapshot, since: number): boolean {
 /** Turns Docker events into handled incidents: wait, look again, decide, act, tell the owner. */
 export class Watcher {
   private stopping = false;
+  // When the owner was last told that the result journal is full; null while it has room.
+  private fullToldAt: number | null = null;
   private readonly settling = new Set<() => void>();
   private readonly pending = new Set<Promise<void>>();
   // Containers whose failure is being looked at, from the claim until what the look leads to is done.
@@ -329,20 +335,53 @@ export class Watcher {
     if (this.stopping) return;
     const decision = modelDecision({ ...decided.decision }, report);
     const finalDecision = { ...decided, decision };
-    await decider.prepareOutcome?.(submission, finalDecision);
+    try {
+      await decider.prepareOutcome?.(submission, finalDecision);
+    } catch (error) {
+      if (!(error instanceof ResultJournalFull)) throw error;
+      return this.journalFull(container, decision.diagnosis, finalDecision, error.capacity);
+    }
+    this.fullToldAt = null;
+    const left = decider.resultsLeft?.() ?? Number.POSITIVE_INFINITY;
     const result =
       (await this.whyNotRestart(name, container, decision)) ??
       (await executor.carryOut(decision, report.containerName));
+    const told =
+      left > RESULT_JOURNAL_WARNING_PLACES
+        ? result
+        : { ...result, outcome: `${result.outcome}${RUNNER_MESSAGES.resultJournalPlacesLeft(left)}` };
     return async () => {
       await decider.recordOutcome(submission, finalDecision, result);
       await this.tellOwner(
         containerNameOf(container),
         summariseState(container),
         decision.diagnosis,
-        result,
+        told,
         finalDecision,
       );
     };
+  }
+
+  /**
+   * No room for this action's result, so it is not taken: the owner is told the first time, and again only after a
+   * while, since every failure meanwhile meets the same. Once a result fits again the next fill is told at once.
+   */
+  private journalFull(
+    container: ContainerDetails,
+    diagnosis: string,
+    decided: DecisionOutcome,
+    capacity: number,
+  ): (() => Promise<void>) | undefined {
+    log(RUNNER_MESSAGES.resultJournalFull);
+    const now = (this.dependencies.clock ?? Date.now)();
+    if (this.fullToldAt !== null && now - this.fullToldAt < RESULT_JOURNAL_FULL_RETELL_MILLISECONDS) return undefined;
+    this.fullToldAt = now;
+    const result: Outcome = {
+      outcome: RUNNER_MESSAGES.resultJournalFullNotice(capacity),
+      verdict: VERDICT_ESCALATED,
+      executed: false,
+    };
+    return () => this.tellOwner(containerNameOf(container), summariseState(container), diagnosis, result, decided);
   }
 
   /**

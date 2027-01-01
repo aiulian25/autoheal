@@ -25,9 +25,10 @@ function BulkProgress({ asked, progress }: { asked: BulkAsked; progress: ReturnT
   if (asked.action === JOB_ACTION.update) {
     return <span className="small muted">{BULK_TEXT.updating(asked.total)}</span>;
   }
+  const open = progress.waiting + progress.unread;
   const line =
-    progress.waiting > 0
-      ? BULK_TEXT.going(label, asked.jobIds.length - progress.waiting, asked.jobIds.length)
+    open > 0
+      ? BULK_TEXT.going(label, asked.jobIds.length - open, asked.jobIds.length)
       : BULK_TEXT.finished(label, progress.succeeded, asked.total) +
         (progress.unknown > 0 ? BULK_TEXT.unknown(progress.unknown) : "");
   return (
@@ -38,6 +39,12 @@ function BulkProgress({ asked, progress }: { asked: BulkAsked; progress: ReturnT
           {job.outcome ?? job.containerName}
         </span>
       ))}
+      {progress.unread > 0 && (
+        <span role="alert">
+          <span className="text-warning">{BULK_TEXT.unread(progress.unread)}</span>
+          <ErrorNotice error={progress.error} />
+        </span>
+      )}
       <ErrorNotice error={asked.refusal} />
     </span>
   );
@@ -85,7 +92,7 @@ export function BulkBar({
         </>
       )}
       {asked !== null && <BulkProgress asked={asked} progress={progress} />}
-      {asked?.action === JOB_ACTION.remove && progress.waiting === 0 && (
+      {asked?.action === JOB_ACTION.remove && progress.waiting + progress.unread === 0 && (
         <>
           <LeftBehindOffer key={asked.jobIds.join()} hostId={hostId} projects={asked.projects} />
           <VolumesLeftOffer

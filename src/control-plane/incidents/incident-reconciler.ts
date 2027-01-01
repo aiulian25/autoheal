@@ -8,13 +8,17 @@ import {
   INCIDENT_CLEARED,
   INCIDENT_OUTCOME_LOST_MILLISECONDS,
   INCIDENT_STATUS,
+  DECISION_DEADLINE_MILLISECONDS,
 } from "../../shared/constants.js";
 import type { InventoryService } from "../inventory/inventory-service.js";
 import { logAlertNotQueued, type Notifier } from "../notifications/notifier.js";
 import { IncidentTurns, type IncidentsService } from "./incidents-service.js";
 
 export interface IncidentReconcilerDependencies {
-  incidents: Pick<IncidentsService, "pageAfter" | "idsWith" | "settleUnneeded" | "askAfterLostOutcome" | "foldRepeat">;
+  incidents: Pick<
+    IncidentsService,
+    "pageAfter" | "idsWith" | "settleUnneeded" | "askAfterLostOutcome" | "foldRepeat" | "cancelOverdueDecisions"
+  >;
   inventory: Pick<InventoryService, "hosts" | "containers">;
   notifier: Pick<Notifier, "incidentCleared">;
   clock?: () => number;
@@ -53,6 +57,7 @@ export class IncidentReconciler {
     const { incidents, inventory } = this.dependencies;
     const now = (this.dependencies.clock ?? Date.now)();
     const hosts = new Map(inventory.hosts().map((host) => [host.id, host]));
+    incidents.cancelOverdueDecisions(now - DECISION_DEADLINE_MILLISECONDS);
     // ponytail: only time tells a lost outcome from a slow repair; a runner's restart count would say it sooner.
     const lost = this.turns
       .next(INCIDENT_STATUS.decided)

@@ -11,6 +11,7 @@ import {
   type SettingsView,
   type SshKeyView,
 } from "../../../src/shared/api.js";
+import { nasApplyCommand } from "../../../src/shared/runner-install.js";
 import { TEXT } from "../constants.js";
 import { timeOfDay } from "../format.js";
 import { ConnectHostTile } from "./connect-host.js";
@@ -50,6 +51,7 @@ const enrolledWith = (installCommand: string, joinCodeExpiresAt = Date.now() + A
   imageCopyCommand: null,
   installCommand,
   rejoinCommand: "sed -i .env && docker compose up -d",
+  nasRejoinCommand: "sudo sh # the NAS rejoin",
 });
 
 // jsdom has <dialog> but neither opens nor closes one.
@@ -287,6 +289,8 @@ describe("connecting a new host from the tile at the end of the host grid", () =
 
     rerender([newHost({ state: "online" })]);
     expect(await dialog.findByText(TEXT.hosts.add.connected("DS224"))).toBeTruthy();
+    // FIX-230: what applies a changed setting there picks the Compose the NAS has, in the folder asked for.
+    expect(dialog.getByText(nasApplyCommand("/volume1/docker/autoheal"))).toBeTruthy();
     // Its code is used now: nothing says until when it works.
     expect(dialog.queryByText(TEXT.hosts.add.worksUntil(timeOfDay(enrolled.joinCodeExpiresAt)))).toBeNull();
     fireEvent.click(dialog.getByRole("button", { name: text.done }));

@@ -162,6 +162,32 @@ describe("replay", () => {
     expect(run.results.filter((result) => result.error === null)).toHaveLength(3);
   });
 
+  // FIX-125: each replayed answer is kept with the model its question was sent to.
+  it("keeps the model each answer was asked of when the model is changed in Settings partway", async () => {
+    const OTHER = "qwen3:30b-a3b";
+    ollama.models = { ...ollama.models, [OTHER]: {} };
+    const asked = ollama.requests.length;
+    let switched = false;
+    ollama.handler = async () => {
+      if (!switched) {
+        switched = true;
+        const saved = await admin.put(API_ROUTES.ollamaSettings, {
+          url: ollama.url(),
+          model: OTHER,
+          contextTokens: 16_384,
+        });
+        expect(saved.statusCode, saved.body).toBe(204);
+      }
+      return answer({ action: "restart", target: "x", diagnosis: "replayed" });
+    };
+
+    const run = await startReplay([]);
+
+    const sent = ollama.requests.slice(asked).map(({ model }) => model);
+    expect(sent).toEqual(["qwen3:4b-instruct", OTHER, OTHER]);
+    expect(run.results.map(({ answeredModel }) => answeredModel).toSorted()).toEqual(sent.toSorted());
+  });
+
   it("asks the Ollama that decides for the incidents' host, with the model in use there", async () => {
     const watching = await FakeOllama.start();
     watching.models = { "qwen3:30b-a3b": {} };

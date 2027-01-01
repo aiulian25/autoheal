@@ -185,6 +185,18 @@ describe("what a host's own files say about its packages", () => {
     expect((await facts()).databaseChangedAt).toBe(NOW - 1_000);
   });
 
+  // HPU-004: another updater's refresh of apt's lists, seen by when their folder last changed; none on dnf.
+  it("says when apt's lists last changed, and that it can check them as they are", async () => {
+    supportedHost();
+    write("var/lib/apt/lists/archive_dists_noble_InRelease");
+    utimesSync(join(hostRoot, "var/lib/apt/lists"), new Date(NOW - 30_000), new Date(NOW - 30_000));
+    expect(await facts()).toMatchObject({ listsChangedAt: NOW - 30_000, rescans: true });
+
+    rmSync(join(hostRoot, "usr/bin/apt-get"));
+    write("usr/bin/dnf");
+    expect((await facts()).listsChangedAt).toBeNull();
+  });
+
   it("says nothing it cannot know on a bare host", async () => {
     expect(await facts()).toEqual({
       setting: "apply",
@@ -198,6 +210,10 @@ describe("what a host's own files say about its packages", () => {
       timeZone: null,
       recentChanges: [],
       databaseChangedAt: null,
+      rebootMarkerAt: null,
+      // HPU-004: no apt lists to time on a bare host, and this runner can check the lists as they are.
+      listsChangedAt: null,
+      rescans: true,
     });
   });
 });

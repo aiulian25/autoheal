@@ -11,12 +11,17 @@ const PREFIX = "autoheal-results-";
 const MAX_BYTES = 256 * RUNNER_BODY_LIMIT_BYTES;
 // Snapshots on the engine at once; reaching this many, something keeps refusing their removal, and actions stop.
 const MAX_SNAPSHOTS = 32;
+// How many a journal found over its bound may hold and still be read, its newest checked and the rest let go: what a
+// version that published before checking could leave behind. Past it, a person looks.
+const RECOVERABLE_SNAPSHOTS = 2 * MAX_SNAPSHOTS;
 const identity = { id: z.string().min(1).max(128) };
+// A result keeps what a later version wrote into it beside what this one knows: saved again by this version, or put in
+// an archive, it is not cut down to what this version reads.
 const reportSchema = z.discriminatedUnion("kind", [
-  z.object({ ...identity, kind: z.literal("incident"), result: outcomeSchema }),
-  z.object({ ...identity, kind: z.literal("handled"), result: handledIncidentSchema }),
-  z.object({ ...identity, kind: z.literal("work"), result: outcomeSchema }),
-  z.object({ ...identity, kind: z.literal("job"), result: jobResultSchema }),
+  z.object({ ...identity, kind: z.literal("incident"), result: outcomeSchema.loose() }),
+  z.object({ ...identity, kind: z.literal("handled"), result: handledIncidentSchema.loose() }),
+  z.object({ ...identity, kind: z.literal("work"), result: outcomeSchema.loose() }),
+  z.object({ ...identity, kind: z.literal("job"), result: jobResultSchema.loose() }),
 ]);
 export type ResultReport = z.infer<typeof reportSchema>;
 export type ResultKind = ResultReport["kind"];
@@ -52,6 +57,25 @@ type LaterEntry = z.infer<typeof laterEntrySchema>;
 const isKnown = (entry: Entry | LaterEntry): entry is Entry => KNOWN_KINDS.includes(entry.kind);
 const isUnfinished = (entry: LaterEntry) => entry.report === null || entry.report === undefined;
 type Store = Pick<DockerClient, "volumes" | "createVolume" | "removeVolume">;
+
+// While an archive of the results is being made, it alone may write the journal: this volume says so, to any runner
+// that starts meanwhile. It carries no journal label, so it is never read as a revision.
+const ARCHIVE_CLAIM = "autoheal-results-archiving";
+const ARCHIVE_CLAIM_LABEL = "autoheal.result.archiving";
+const revisionOf = (name: string) => Number(name.slice(PREFIX.length));
+
+/** Claims the journal for an archive, before anything else of it is read. One left by an archive cut short is taken. */
+export async function claimForArchive(store: Store, at: number) {
+  await store.createVolume(ARCHIVE_CLAIM, { [ARCHIVE_CLAIM_LABEL]: String(at) });
+}
+
+/** Lets the journal go again once an archive is done with it, whichever way that went. */
+export async function releaseArchiveClaim(store: Store) {
+  await store.removeVolume(ARCHIVE_CLAIM);
+}
+
+const archiveClaimed = async (store: Store) =>
+  (await store.volumes(ARCHIVE_CLAIM_LABEL)).some((volume) => volume.Name === ARCHIVE_CLAIM);
 const keyOf = (entry: Pick<Entry, "kind" | "id">) => `${entry.kind}:${entry.id}`;
 const INTERRUPTED: Outcome = { outcome: JOB_OUTCOMES.actionInterrupted, verdict: VERDICT_ESCALATED, executed: false };
 
@@ -75,6 +99,13 @@ function interruptedReport(entry: Entry): ResultReport | null {
 /** Result delivery only. Reservations left by interrupted execution are never replayed as actions.
  * Payloads share the existing Docker administrator trust boundary; terminal/file traffic is excluded.
  */
+/** No room for another action's result: new actions pause until results are delivered or archived. */
+export class ResultJournalFull extends Error {
+  constructor(readonly capacity: number) {
+    super(RUNNER_MESSAGES.resultJournalFull);
+  }
+}
+
 export class ResultJournal {
   private entries = new Map<string, Entry>();
   private later: LaterEntry[] = [];
@@ -91,13 +122,21 @@ export class ResultJournal {
     private readonly capacity = 256,
   ) {}
 
-  static async open(store: Store, capacity = 256) {
+  /**
+   * The journal as the newest revision has it. A runner opens nothing while an archive has it claimed: what it would
+   * write could be written over, or freed under it. `archiving` is the archive's own opening.
+   */
+  static async open(store: Store, capacity = 256, archiving = false) {
+    const claimed = await archiveClaimed(store).catch((error: unknown) => {
+      throw new Error(RUNNER_MESSAGES.resultJournalUnread(describeError(error)));
+    });
+    if (claimed && !archiving) throw new Error(RUNNER_MESSAGES.resultJournalArchiving);
     const journal = new ResultJournal(store, capacity);
     const volumes = await store.volumes(LABEL).catch((error: unknown) => {
       throw new Error(RUNNER_MESSAGES.resultJournalUnread(describeError(error)));
     });
     try {
-      if (volumes.length > MAX_SNAPSHOTS) throw new Error("Excess retained snapshots");
+      if (volumes.length > RECOVERABLE_SNAPSHOTS) throw new Error("Excess retained snapshots");
       for (const volume of volumes) {
         const text = volume.Labels?.[RECORD] ?? "";
         if (Buffer.byteLength(text) > MAX_BYTES || volume.Labels?.[LABEL] !== "1") throw new Error("Invalid snapshot");
@@ -117,6 +156,9 @@ export class ResultJournal {
           journal.later = snapshot.entries.filter((entry): entry is LaterEntry => !isKnown(entry));
         }
       }
+      // Every one read and found sound, the newest among them the one in force: only now are the older ones let go.
+      if (journal.names.length > MAX_SNAPSHOTS) await journal.releaseOlder();
+      if (journal.names.length > MAX_SNAPSHOTS) throw new Error("Excess retained snapshots");
       const interrupted = [...journal.entries.values()].filter((entry) => entry.report === null).length;
       if (interrupted > 0)
         log(
@@ -140,6 +182,11 @@ export class ResultJournal {
   /** How many entries the journal holds, finished or not: what its limit is counted against. */
   held(): number {
     return this.entries.size + this.later.length;
+  }
+
+  /** How many more actions it takes before it is full and new ones pause. */
+  placesLeft(): number {
+    return Math.max(0, this.capacity - this.held());
   }
 
   /** Every result that is finished and still kept, as it was saved: what an archive is made of. */
@@ -221,10 +268,7 @@ export class ResultJournal {
         throw new Error(
           `An interrupted action on ${target} requires reconciliation; a new action ID cannot bypass it.`,
         );
-      if (this.entries.size + this.later.length >= this.capacity)
-        throw new Error(
-          "Runner result journal is full; new actions are paused. Restore result delivery before retrying; a runner with no control plane archives its results with the archive-results command.",
-        );
+      if (this.held() >= this.capacity) throw new ResultJournalFull(this.capacity);
       this.entries.set(key, { kind, id, target, report: null });
       this.owned.add(key);
       return true;
@@ -289,6 +333,25 @@ export class ResultJournal {
     });
   }
 
+  /**
+   * Lets go of every revision but the one in force, as far as Docker lets it, after reading that one back as it was
+   * written: one that does not read so is no ground for removing what came before it.
+   */
+  private async releaseOlder() {
+    if (this.store === null) return;
+    const current = `${PREFIX}${this.revision}`;
+    const found = (await this.store.volumes(LABEL)).find((volume) => volume.Name === current);
+    const sound =
+      found !== undefined &&
+      schema.safeParse(JSON.parse(found.Labels?.[RECORD] ?? "null")).data?.revision === this.revision;
+    if (!sound) throw new Error("Unverified newest snapshot");
+    const kept: string[] = [];
+    for (const old of this.names.filter((name) => name !== current)) {
+      await this.store.removeVolume(old).catch(() => kept.push(old));
+    }
+    this.names = [current, ...kept];
+  }
+
   private change<T>(apply: () => T): Promise<T> {
     const changed = this.writing.then(async () => {
       if (this.failed) throw new Error("Runner result persistence failed; new actions are blocked.");
@@ -304,16 +367,24 @@ export class ResultJournal {
           );
           if (Buffer.byteLength(text) > MAX_BYTES) throw new Error("Result journal size exceeded");
           const name = `${PREFIX}${this.revision + 1}`;
+          // Room is made before another is written, never after: one that cannot be made is no new revision.
+          if (this.names.length + 1 > MAX_SNAPSHOTS) await this.releaseOlder();
+          if (this.names.length + 1 > MAX_SNAPSHOTS) throw new Error("Excess retained snapshots");
+          // Only on the revision it read: one written since by anything else means this copy is stale, and writing on
+          // from it would lose what that other wrote.
+          const newest = Math.max(
+            this.revision,
+            ...(await this.store.volumes(LABEL)).map(({ Name }) => revisionOf(Name)),
+          );
+          if (newest !== this.revision) throw new Error("Overtaken");
           await this.store.createVolume(name, { [LABEL]: "1", [RECORD]: text });
           const saved = (await this.store.volumes(LABEL)).find((volume) => volume.Name === name);
           if (saved?.Labels?.[RECORD] !== text) throw new Error("Unverified publication");
           this.revision += 1;
           // An old snapshot Docker will not remove now (another container mounted every volume for a moment) is
           // tried again at the next change: the newest is read first anyway.
-          const kept: string[] = [];
-          for (const old of this.names) await this.store.removeVolume(old).catch(() => kept.push(old));
-          this.names = [name, ...kept];
-          if (this.names.length >= MAX_SNAPSHOTS) throw new Error("Excess retained snapshots");
+          this.names = [name, ...this.names];
+          await this.releaseOlder();
         } catch {
           this.failed = true;
           throw new Error("Runner result persistence failed; preserve journal volumes and stop new actions.");

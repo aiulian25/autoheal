@@ -541,6 +541,46 @@ it("counts a host's check of every image as one job, whichever rows were ticked,
   expect(fetch.mock.calls.some(([url]) => String(url).includes("ids=j1"))).toBe(true);
 });
 
+// FIX-158: an accepted job whose status cannot be read is neither "0 of 1 done" nor done.
+it("says a job's outcome is not known while its status cannot be read, asks for it once, and counts it once it can", async () => {
+  const check = {
+    id: "j1",
+    hostId: "h1",
+    containerName: "",
+    action: "check_updates",
+    status: "succeeded",
+    outcome: null,
+  };
+  const actions = apiPath(API_ROUTES.hostActions, { hostId: "h1" });
+  const fetch = serve({
+    [API_ROUTES.containers]: CONTAINERS,
+    [`POST ${actions}`]: check,
+    [API_ROUTES.jobs]: [check],
+  });
+  const answering = fetch.getMockImplementation()!;
+  const outage = { on: true, reads: 0 };
+  fetch.mockImplementation(async (url, init) => {
+    if (!outage.on || !String(url).includes("ids=j1")) return answering(url, init);
+    outage.reads += 1;
+    return new Response("{}", { status: 503 });
+  });
+  show(<HostContainers host={alder(false)} />);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Tick attic" }));
+  const bar = screen.getByRole("group", { name: TEXT.hostContainers.bulk.label });
+  fireEvent.click(within(bar).getByRole("button", { name: TEXT.hostContainers.bulk.buttons.check_updates() }));
+
+  expect(await within(bar).findByText(TEXT.hostContainers.bulk.unread(1), {}, { timeout: 4000 })).toBeTruthy();
+  await waitFor(() => expect(outage.reads).toBeGreaterThan(1), { timeout: 5000 });
+  const posts = () => fetch.mock.calls.filter(([url, init]) => url === actions && init?.method === "POST");
+  expect(posts()).toHaveLength(1);
+
+  outage.on = false;
+  const done = TEXT.hostContainers.bulk.finished(TEXT.actions.names.check_updates, 1, 1);
+  expect(await within(bar).findByText(done, {}, { timeout: 5000 })).toBeTruthy();
+  expect(within(bar).queryByText(TEXT.hostContainers.bulk.unread(1))).toBeNull();
+  expect(posts()).toHaveLength(1);
+}, 20_000);
+
 it("asks about several ticked containers under the bar that acts on them, naming each", async () => {
   serve({ [API_ROUTES.containers]: CONTAINERS });
   show(<HostContainers host={alder(false)} />);

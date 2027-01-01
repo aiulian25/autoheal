@@ -69,15 +69,65 @@ function leftOutOf(service: ConfigService): string[] {
   ];
 }
 
-// Each stays beside the Compose file, whatever it was: a named volume, or a folder a stranger named on this host.
-function mountsOf(name: string, service: ConfigService): ImportedCompose["mounts"] {
-  return (service.volumes ?? []).flatMap((volume) => {
+type KeptVolume = { source: string; target: string; type: "bind" | "volume" };
+const keptVolumesOf = (service: ConfigService): KeptVolume[] =>
+  (service.volumes ?? []).flatMap((volume) => {
     const { source, target, type } = volume;
     if (target === undefined || (type !== "bind" && type !== "volume")) return [];
     if (source === undefined || source.includes(COMPOSE_IMPORT.socket) || isDeniedSource(source)) return [];
-    if (source.startsWith("/")) return [{ source: `./${lastFolder(source)}`, target, service: name }];
-    return [{ source: type === "bind" ? source.replace(/^(\.\/)?/, "./") : `./${source}`, target, service: name }];
+    return [{ source, target, type }];
   });
+
+const FIRST_NUMBERED_FOLDER = 2;
+const isBesideFile = ({ source, type }: KeptVolume) => type === "bind" && !source.startsWith("/");
+const besideFile = (source: string) =>
+  `./${source
+    .split("/")
+    .filter((part) => part !== "" && part !== ".")
+    .join("/")}`;
+// What a mount's data is, apart from where it is put: the same volume or folder named by two services is one thing.
+const identityOf = (volume: KeptVolume) =>
+  `${volume.type}:${isBesideFile(volume) ? besideFile(volume.source) : volume.source}`;
+// The names a source may take beside the Compose file, best first: a folder already there keeps its own path, a named
+// volume its name, and a folder from elsewhere on the host its last name, then its last two.
+function wishesOf(volume: KeptVolume): string[] {
+  if (isBesideFile(volume)) return [besideFile(volume.source)];
+  if (volume.type === "volume") return [`./${volume.source}`];
+  const parts = volume.source.split("/").filter(Boolean);
+  return [`./${lastFolder(volume.source)}`, ...(parts.length > 1 ? [`./${parts.slice(-2).join("-")}`] : [])];
+}
+
+/**
+ * Where each of the project's sources is kept beside its Compose file, whatever it was: a named volume, or a folder a
+ * stranger named on this host. One source named by several services stays one folder, as its file meant. Two different
+ * sources never become one, however alike their names: `/srv/a/data` and `/srv/b/data` are two folders, as are a
+ * volume called data and a folder called ./data. Folders already beside the file are placed first, so they keep their
+ * paths.
+ */
+function foldersOf(volumes: readonly KeptVolume[]): Map<string, string> {
+  const folders = new Map<string, string>();
+  const taken = new Set<string>();
+  for (const volume of [...volumes.filter(isBesideFile), ...volumes.filter((each) => !isBesideFile(each))]) {
+    const identity = identityOf(volume);
+    if (folders.has(identity)) continue;
+    const wishes = wishesOf(volume);
+    let folder = wishes.find((wish) => !taken.has(wish));
+    for (let copy = FIRST_NUMBERED_FOLDER; folder === undefined; copy += 1) {
+      const numbered = `${wishes[0]}-${copy}`;
+      if (!taken.has(numbered)) folder = numbered;
+    }
+    taken.add(folder);
+    folders.set(identity, folder);
+  }
+  return folders;
+}
+
+function mountsOf(names: readonly string[], services: Record<string, ConfigService>): ImportedCompose["mounts"] {
+  const kept = names.map((name) => ({ name, volumes: keptVolumesOf(services[name]!) }));
+  const folders = foldersOf(kept.flatMap(({ volumes }) => volumes));
+  return kept.flatMap(({ name, volumes }) =>
+    volumes.map((volume) => ({ source: folders.get(identityOf(volume))!, target: volume.target, service: name })),
+  );
 }
 
 const parseEnvFile = (text: string) =>
@@ -260,7 +310,7 @@ export function importCompose(
     document,
     mainImage: services[main]!.image!,
     port: target,
-    mounts: names.flatMap((name) => mountsOf(name, services[name]!)),
+    mounts: mountsOf(names, services),
     environment: [],
     secrets: [...new Set([...generated.values(), ...own.values(), ...(urlPasswordMissing ? [urlPassword!] : [])])],
     kept: [...kept],

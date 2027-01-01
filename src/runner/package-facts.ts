@@ -152,6 +152,17 @@ async function kernelWaitingOf(
 }
 
 /** When the host's installed packages last changed, by its own clock; null without a package database to read. */
+/** When apt's downloaded lists last changed, where the host has apt: another updater's refresh shows here. */
+export async function listsChangedAt(
+  host: (file: string) => string,
+  manager: HostPackageManager | null,
+  files: HostFiles,
+): Promise<number | null> {
+  if (manager !== HOST_PACKAGE_MANAGER.apt) return null;
+  const changedAt = await files.modifiedAt(host(HOST_FILES.aptLists));
+  return changedAt === null ? null : Math.trunc(changedAt);
+}
+
 export async function packagesChangedAt(
   host: (file: string) => string,
   manager: HostPackageManager | null,
@@ -185,10 +196,13 @@ export async function readPackageFacts(settings: PackageFactsSettings, now = Dat
       manager === HOST_PACKAGE_MANAGER.dnf
         ? await dnfAutomaticInstalls(host, files)
         : await unattendedUpgradesOn(host, files),
+    rebootMarkerAt: Math.trunc((await files.modifiedAt(host(HOST_FILES.rebootRequired))) ?? 0) || null,
     rebootPackages: packageNamesIn(await files.readText(host(HOST_FILES.rebootPackages))),
     kernelWaiting: await kernelWaitingOf(host, settings.runningKernel, files),
     timeZone,
     recentChanges: recentPackageChanges(history ?? "", timeZone ?? FALLBACK_TIME_ZONE, now),
     databaseChangedAt: await packagesChangedAt(host, manager, files),
+    listsChangedAt: await listsChangedAt(host, manager, files),
+    rescans: true,
   };
 }

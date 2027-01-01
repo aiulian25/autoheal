@@ -29,7 +29,7 @@ const IDLE: NetworkRun = { status: "idle", text: null, error: null, server: null
 
 export interface NetworkReviewDependencies {
   store: NetworkStore;
-  watch: Pick<NetworkWatch, "deviceDetail" | "overview" | "devices" | "internet" | "watching">;
+  watch: Pick<NetworkWatch, "deviceDetail" | "overview" | "devices" | "internet" | "watching" | "sourceId">;
   // What was asked and who answered, without saying how: the Ollama server the router is ticked under.
   ask: (system: string, user: string, format: object) => Promise<{ content: string; server: string | null }>;
   notify: (title: string, body: string, writtenAt: number) => Promise<unknown>;
@@ -122,6 +122,7 @@ export class NetworkReview {
     const watchedSince = store.watchedSince();
     if (watchedSince === null || at - watchedSince < WEEK || at - store.lastReportAt() < WEEK) return;
     const figures = this.figures(at);
+    const source = watch.sourceId;
     let summary: string = NETWORK_TEXT.reportTitle;
     let points: string[] = [];
     let server: string | null = null;
@@ -134,6 +135,8 @@ export class NetworkReview {
     } catch (error) {
       summary = NETWORK_TEXT.reportFailed(describeError(error));
     }
+    // The model can take minutes: a week written of a router changed or removed meanwhile is neither kept nor told.
+    if (watch.sourceId !== source || !watch.watching) return;
     const shown = Object.entries(figures).map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
     const report = { summary, points, figures: shown, server };
     store.addReport(at, report);

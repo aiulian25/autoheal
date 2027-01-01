@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COMPOSE_EDIT_PROBLEMS, PROVENANCE_MESSAGES, STACK_OUTCOMES } from "../shared/constants.js";
+import { COMPOSE_EDIT_PROBLEMS, PROVENANCE_MESSAGES, STACK_LIMITS, STACK_OUTCOMES } from "../shared/constants.js";
 import type { StackAnswer } from "../shared/stacks.js";
 import type { ContainerSummary } from "./docker-client.js";
 import { settingsOf } from "./container-settings.js";
@@ -1232,6 +1232,88 @@ describe("removing a stack with its data, when what would go has changed since t
     expect(composeRan(scripts)).toBe(false);
   });
 
+  // FIX-199: Compose removes every volume of the project, listed or not, so a list that is cut is no review.
+  const volumesNamed = (count: number) => Array.from({ length: count }, (_, index) => `wiki_data_${index}`);
+
+  it.each([STACK_LIMITS.volumes - 1, STACK_LIMITS.volumes])(
+    "shows and removes %i volumes, in whatever order they are listed later",
+    async (count) => {
+      const { stacks, scripts } = withFleet([wiki()]);
+      setVolumes(stacks, volumesNamed(count));
+      const { removal } = await stacks.answer({ id: "review", project: "wiki", kind: "removal" });
+      expect(removal).toMatchObject({ dataNotRemovable: null });
+      expect(removal!.volumes).toHaveLength(count);
+      const reviewed = await reviewedBy(stacks);
+      setVolumes(stacks, volumesNamed(count).reverse());
+
+      expect((await removeAs(stacks, reviewed)).succeeded).toBe(true);
+      expect(scripts.some((script) => script.includes("down -v"))).toBe(true);
+    },
+  );
+
+  it("says its data cannot go when there is one volume more than it can show, and removes nothing if asked anyway", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    const names = volumesNamed(STACK_LIMITS.volumes + 1);
+    setVolumes(stacks, names);
+    const { removal } = await stacks.answer({ id: "review", project: "wiki", kind: "removal" });
+    const why = STACK_OUTCOMES.removalTooMuch("wiki", removal!.data.length, names.length);
+    expect(removal).toMatchObject({ dataNotRemovable: why });
+    // Still within what an older dashboard takes.
+    expect(removal!.volumes).toHaveLength(STACK_LIMITS.volumes);
+
+    // Even shown every name, as nothing on a screen could have.
+    const asked = await removeAs(stacks, { data: removal!.data.map(({ path }) => path), volumes: names });
+
+    expect(asked).toMatchObject({ succeeded: false, outcome: why });
+    expect(composeRan(scripts)).toBe(false);
+    expect(removed(scripts)).toEqual([]);
+  });
+
+  it("removes nothing when its volumes grew past what can be shown after the review", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    setVolumes(stacks, volumesNamed(STACK_LIMITS.volumes));
+    const reviewed = await reviewedBy(stacks);
+    setVolumes(stacks, volumesNamed(STACK_LIMITS.volumes + 1));
+
+    expect((await removeAs(stacks, reviewed)).succeeded).toBe(false);
+    expect(composeRan(scripts)).toBe(false);
+  });
+
+  it("says the same of one folder more than it can show", async () => {
+    const folders = Array.from({ length: STACK_LIMITS.files + 1 }, (_, index) => `${FOLDER}/data-${index}`);
+    const many = { ...wiki(), Mounts: folders.map(bind) };
+    const { stacks, scripts } = withFleet([many]);
+    const { removal } = await stacks.answer({ id: "review", project: "wiki", kind: "removal" });
+    expect(removal!.data).toHaveLength(STACK_LIMITS.files);
+    expect(removal!.dataNotRemovable).toBe(STACK_OUTCOMES.removalTooMuch("wiki", folders.length, 0));
+
+    expect((await removeAs(stacks, { data: folders, volumes: [] })).succeeded).toBe(false);
+    expect(composeRan(scripts)).toBe(false);
+    expect(removed(scripts)).toEqual([]);
+  });
+
+  it("still removes the stack with its data kept, however many volumes it has", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    setVolumes(stacks, volumesNamed(STACK_LIMITS.volumes + 1));
+
+    const kept = await stacks.run("stack_remove", { project: "wiki", removeData: false });
+
+    expect(kept.succeeded).toBe(true);
+    expect(scripts.some((script) => script.includes("down -v"))).toBe(false);
+    expect(removed(scripts)).toEqual([]);
+  });
+
+  it("removes nothing when what would go could not be looked at", async () => {
+    const { stacks, scripts } = withFleet([wiki()]);
+    const reviewed = await reviewedBy(stacks);
+    (stacks as unknown as { removalFacts: () => Promise<unknown> }).removalFacts = async () => ({ error: "no answer" });
+
+    const asked = await removeAs(stacks, reviewed);
+
+    expect(asked).toMatchObject({ succeeded: false, outcome: STACK_OUTCOMES.removalNotReviewed("wiki") });
+    expect(composeRan(scripts)).toBe(false);
+  });
+
   it("says so when one folder would not go, though a later one did", async () => {
     const { stacks, scripts } = withFleet([wiki()]);
     const reviewed = await reviewedBy(stacks);
@@ -1686,6 +1768,56 @@ exec /usr/bin/mv "$@"
       ...(WIKI_DETAILS as object),
       State: { Running: false, Status: "exited", ExitCode: 0 },
     } as never;
+
+    // FIX-094: files left part old and part new are no reason to change the container beside them.
+    it("is a failure, never a reason to change the container alone, while a save of its files is neither finished nor put back", async () => {
+      const host = onDisk({ agreeingCompose: true });
+      // One setting lives in its Compose file and one in its settings file, so the change is to both.
+      const before = "services:\n  wiki:\n    image: wiki:2\n    environment:\n      TOKEN: ${TOKEN}\n";
+      writeFileSync(host.composeFile, before);
+      writeFileSync(host.envFile, "TOKEN=old\n");
+      const both = {
+        ...settingsOf(WIKI_DETAILS, {}),
+        environment: [
+          { name: "TOKEN", value: "abc" },
+          { name: "ADDED", value: "1" },
+        ],
+      };
+      host.failRenames("always");
+
+      const applied = await host.stacks.applySettings("Wiki", both);
+
+      expect(applied).toMatchObject({ written: true, result: { succeeded: false } });
+      expect(applied.written && applied.result.outcome).toContain("could not be finished");
+      // Part new, part old: the very state nothing may be built on.
+      expect(host.contents()).toEqual([expect.stringContaining("ADDED"), "TOKEN=old\n"]);
+      expect(host.leftovers()).toContain(JOURNAL);
+      expect(host.composeCommands).toEqual([]);
+
+      // Asked again while it still cannot be put right: the same, and nothing recreated.
+      const again = await host.stacks.applySettings("Wiki", both);
+      expect(again).toMatchObject({ written: true, result: { succeeded: false } });
+      expect(host.composeCommands).toEqual([]);
+
+      // Once the old version can come back it does, before anything else is tried.
+      host.healRenames();
+      const after = await host.stacks.applySettings("Wiki", both);
+      expect(after.written ? after.result.outcome : (after.reason ?? "")).not.toContain("could not be finished");
+      expect(host.leftovers()).not.toContain(JOURNAL);
+    });
+
+    it("is a failure too beside a record of a save it may not act on", async () => {
+      const host = onDisk({ agreeingCompose: true });
+      const outside = join(host.root, "outside");
+      writeFileSync(outside, "someone's\n");
+      writeFileSync(join(host.folder, JOURNAL), `N ${encoded(outside)} abcdef\n`);
+
+      const applied = await host.stacks.applySettings("Wiki", withAdded());
+
+      expect(applied).toMatchObject({ written: true, result: { succeeded: false } });
+      expect(host.composeCommands).toEqual([]);
+      expect(readFileSync(host.composeFile, "utf8")).toBe(FILE_TEXT);
+    });
 
     it("changes the file, recreates that container alone, and the last file can be put back", async () => {
       const host = onDisk({ agreeingCompose: true });

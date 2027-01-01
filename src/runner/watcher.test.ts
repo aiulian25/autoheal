@@ -18,6 +18,8 @@ import {
   OUTCOMES,
   RECOVERY_HOLD,
   RESTART_WINDOW_SECONDS,
+  RESULT_JOURNAL_FULL_RETELL_MILLISECONDS,
+  RUNNER_MESSAGES,
   SELF_UPDATE,
   TRIGGER_DIE,
   TRIGGER_OOM,
@@ -28,7 +30,10 @@ import type { Decision } from "../shared/decision.js";
 import type { ContainerSnapshot, IncidentNotice, IncidentSubmission, Outcome } from "../shared/protocol.js";
 import type { ContainerSummary } from "./docker-client.js";
 import type { ContainerDetails } from "./incident-report.js";
+import { ControlPlaneClient } from "./control-plane-client.js";
+import { Decider } from "./decider.js";
 import { GuardState } from "./guard-state.js";
+import { ResultJournal } from "./result-journal.js";
 import { RemedyGuard } from "./remedy-guard.js";
 import { Watcher, type WatcherDependencies } from "./watcher.js";
 
@@ -736,5 +741,96 @@ describe("a restart the model decided while it took its time", () => {
     await watcher.settled();
 
     expect(actions).toEqual(["app"]);
+  });
+});
+
+// FIX-255: a full result journal pauses every action, and the owner is told, not only the log.
+describe("a full result journal", () => {
+  const CAPACITY = 2;
+  // A real decider with a journal of two places; with a control plane that decides but never takes results.
+  const fullAfterTwo = (withControlPlane: boolean) => {
+    const results = new ResultJournal(null, CAPACITY);
+    let controlPlane: ControlPlaneClient | null = null;
+    if (withControlPlane) {
+      controlPlane = new ControlPlaneClient({ url: "https://control-plane.test", token: "unused", pin: null });
+      let incident = 0;
+      controlPlane.submitIncident = async (submission) => ({
+        incidentId: `incident-${(incident += 1)}`,
+        decision: { action: ACTION_ESCALATE, target: submission.report.containerName, diagnosis: "" },
+      });
+      controlPlane.reportOutcome = async () => {
+        throw new Error("the control plane is away");
+      };
+    }
+    const decider = new Decider(controlPlane, () => null, undefined, results);
+    const notices: IncidentNotice[] = [];
+    const actions: string[] = [];
+    let now = NOW;
+    const watcher = new Watcher({
+      docker: {
+        inspect: async (name) => exitedContainer(name),
+        containerNames: async () => new Set(),
+        composeProjectNames: async () => new Set(),
+        containerSummaries: async () => [],
+        logs: async () => "",
+        allEnvironmentEntries: async () => [],
+      },
+      guard: new RemedyGuard(PROTECTED),
+      decider,
+      executor: {
+        carryOut: async (decision) => {
+          actions.push(decision.target);
+          return { outcome: "Escalated.", verdict: VERDICT_ESCALATED, executed: false };
+        },
+        watches: () => true,
+      },
+      notify: async (notice) => void notices.push(notice),
+      settings: { protectedContainers: PROTECTED },
+      settleMilliseconds: 0,
+      clock: () => now,
+    });
+    const fails = async (name: string) => {
+      const failed = containerSnapshot({
+        name,
+        state: "exited",
+        health: "none",
+        exitCode: 1,
+        finishedAt: now - MILLISECONDS_PER_MINUTE,
+      });
+      watcher.catchUp([failed], now, null);
+      await watcher.settled();
+    };
+    return { results, notices, actions, fails, later: (milliseconds: number) => void (now += milliseconds) };
+  };
+
+  it.each([
+    ["with no control plane", false],
+    ["with a control plane that takes no results", true],
+  ])("%s: tells the owner once, acts on nothing, tells again later, and heals once room is made", async (_how, cp) => {
+    const { results, notices, actions, fails, later } = fullAfterTwo(cp);
+    await fails("alder");
+    await fails("birch");
+    expect(actions).toEqual(["alder", "birch"]);
+    expect(notices.at(-1)!.outcome).toContain(RUNNER_MESSAGES.resultJournalPlacesLeft(0));
+
+    await fails("cedar");
+    await fails("hazel");
+
+    expect(actions).toEqual(["alder", "birch"]);
+    const full = notices.filter(({ outcome }) => outcome === RUNNER_MESSAGES.resultJournalFullNotice(CAPACITY));
+    expect(full.map(({ containerName }) => containerName)).toEqual(["cedar"]);
+
+    later(RESULT_JOURNAL_FULL_RETELL_MILLISECONDS);
+    await fails("rowan");
+    expect(actions).toEqual(["alder", "birch"]);
+    expect(notices.at(-1)).toMatchObject({
+      containerName: "rowan",
+      outcome: RUNNER_MESSAGES.resultJournalFullNotice(CAPACITY),
+    });
+
+    // Room made, as archive-results does: the next failure is acted on again.
+    expect(await results.forget(results.finished())).toBe(2);
+    await fails("orion");
+    expect(actions).toEqual(["alder", "birch", "orion"]);
   });
 });

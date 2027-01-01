@@ -9,7 +9,7 @@ import {
   legacyHostArrangements,
   legacyInstallDomain,
 } from "./card-preferences.js";
-import { viewPreferencesQuery } from "./queries.js";
+import { keepSavedPreferences, viewPreferencesQuery } from "./queries.js";
 
 const within = (ids: readonly string[]) => ids.slice(0, VIEW_LIMITS.arrangedCards);
 
@@ -29,7 +29,7 @@ export async function moveHostCardsToAccount(queryClient: QueryClient) {
         pinned: within(arrangement.pinned),
         hidden: within(arrangement.hidden),
       });
-      queryClient.setQueryData(viewPreferencesQuery.queryKey, saved);
+      keepSavedPreferences(queryClient, saved, { hostCards: hostId });
     }
   } catch {
     // The account could not take them: they are lost rather than left behind in the browser.
@@ -50,7 +50,7 @@ export async function moveInstallDomainToAccount(queryClient: QueryClient) {
     const current = await queryClient.fetchQuery(viewPreferencesQuery);
     if (domain !== "" && current.installDomain === null) {
       const saved = await api<ViewPreferences>("PUT", API_ROUTES.accountInstallDomain, { domain });
-      queryClient.setQueryData(viewPreferencesQuery.queryKey, saved);
+      keepSavedPreferences(queryClient, saved, "installDomain");
     }
   } catch {
     // The account could not take it: it is lost rather than left behind in the browser.

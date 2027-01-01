@@ -18,6 +18,24 @@ import type { EmbeddedRunners } from "./embedded-runners.js";
 import type { SshHostsService } from "./ssh-hosts-service.js";
 import type { SshKeysService } from "./ssh-keys-service.js";
 
+// What holds a host's runner back, as the person clearing it was shown it: only that is cleared.
+const clearInterruptedSchema = z
+  .object({
+    shown: z
+      .array(
+        z
+          .object({
+            id: z.uuid(),
+            operation: z.string().min(1).max(256),
+            target: z.string().max(256),
+            step: z.number().int().nonnegative(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(256),
+  })
+  .strict();
 const keyName = z.string().trim().min(1).max(SSH_KEY.nameCharacters);
 const addKeyBody = z.object({
   name: keyName,
@@ -129,7 +147,11 @@ export function registerSshRoutes(
 
   // Clearing what holds the host's runner back, once a person has looked: nothing is undone or run again.
   app.delete(API_ROUTES.sshHostInterrupted, async (request) =>
-    embeddedRunners.clearInterrupted(actorOf(request), parseBody(hostParameters, request.params).hostId),
+    embeddedRunners.clearInterrupted(
+      actorOf(request),
+      parseBody(hostParameters, request.params).hostId,
+      parseBody(clearInterruptedSchema, request.body).shown,
+    ),
   );
 
   app.put(API_ROUTES.sshHostSettings, async (request) =>

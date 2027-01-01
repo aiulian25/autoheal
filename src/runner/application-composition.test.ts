@@ -25,6 +25,7 @@ import {
 } from "../shared/constants.js";
 import {
   RUNNER_ROUTES,
+  heartbeatSchema,
   type ContainerJob,
   type FileRequest,
   type Heartbeat,
@@ -40,7 +41,9 @@ import {
   startRunner,
   watchEvents,
   widestOf,
+  resultsHold,
 } from "./application.js";
+import { ResultJournal } from "./result-journal.js";
 import { DockerClient } from "./docker-client.js";
 import { LOCAL_HOST_FILES, type HostFiles } from "./host-files.js";
 import { startSystemOnlyRunner } from "./system-only-runner.js";
@@ -269,10 +272,15 @@ describe("what a runner says it can do", () => {
     const POLICY_DELAY_MILLISECONDS = 50;
     const policyAt = (observedAt: number) => ({ control: { maintenance: { generation: 0, observedAt, windows: [] } } });
     // A runner started with a container that died before it came up, and each look it makes at what was missed.
-    const startedWith = async (answer: () => object, holdFirstReport: boolean) => {
+    const startedWith = async (
+      answer: () => object,
+      holdFirstReport: boolean,
+      prepare: (runtime: Runtime) => void = () => undefined,
+    ) => {
       engine.add(exitedContainer("paperless"));
       const { connection } = await dashboard({});
       const runtime = await createRuntime({ ...configuration(), controlPlane: connection });
+      prepare(runtime);
       const looks: { asOf: number; streamLostAt: number | null; policyTaken: boolean }[] = [];
       const catchUp = runtime.watcher.catchUp.bind(runtime.watcher);
       vi.spyOn(runtime.watcher, "catchUp").mockImplementation((snapshots, asOf, streamLostAt) => {
@@ -307,6 +315,34 @@ describe("what a runner says it can do", () => {
       expect(looks[0]!.asOf).toBeLessThan(policyCameAt);
       expect(runtime.catchUpOwed).toBeNull();
       // And it is made once: the reports that follow owe nothing more.
+      engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
+      await new Promise((resolve) => setTimeout(resolve, POLICY_DELAY_MILLISECONDS));
+      expect(looks).toHaveLength(1);
+      await stop();
+    });
+
+    // FIX-098: a policy taken long ago refuses every container as none does; a look made on it finds nothing to do.
+    it("keeps the look owed while the policy it holds is past its time, through reports that do not renew it, and makes it once", async () => {
+      let pastItsTime = true;
+      const { runtime, looks, stop } = await startedWith(
+        () => policyAt(Date.now()),
+        false,
+        (made) => vi.spyOn(made.maintenance!, "fresh", "get").mockImplementation(() => !pastItsTime),
+      );
+      await vi.waitFor(() => expect(runtime.catchUpOwed).not.toBeNull(), { timeout: 3_000 });
+      // Reports come and go, each still leaving a policy that cannot be acted on.
+      engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
+      // Waited for, not timed: on a busy machine the first report can take longer than any fixed pause.
+      await vi.waitFor(() => expect(runtime.maintenance!.ready).toBe(true), { timeout: 5_000 });
+      await new Promise((resolve) => setTimeout(resolve, POLICY_DELAY_MILLISECONDS));
+      expect(looks).toEqual([]);
+      expect(runtime.catchUpOwed).not.toBeNull();
+
+      pastItsTime = false;
+      engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
+
+      await vi.waitFor(() => expect(looks).toHaveLength(1), { timeout: 5_000 });
+      expect(runtime.catchUpOwed).toBeNull();
       engine.emit({ Type: "container", Action: "start", Actor: { Attributes: { name: "other" } } });
       await new Promise((resolve) => setTimeout(resolve, POLICY_DELAY_MILLISECONDS));
       expect(looks).toHaveLength(1);
@@ -1281,10 +1317,65 @@ describe("a heartbeat too large for the runner API", () => {
     const sent = fitted({ ...base, volumes: [{ filler: bulk(2 * LIMIT) }] as never }, LIMIT);
     expect(sent.trimmed).toEqual(["volumes"]);
     expect(sent.host).toEqual(base.host);
-    const crowded = fitted({ ...base, containers: Array.from({ length: 3 }, () => base.containers[0]!) }, 100);
-    expect(crowded.trimmed).toEqual(["host"]);
-    expect(crowded.host).toBeNull();
-    expect(crowded.containers).toHaveLength(3);
+    // Its containers stay while leaving out everything else makes it fit.
+    const containers = Array.from({ length: 3 }, (_, index) => containerSnapshot({ name: `app-${index}` }));
+    const crowded = { ...base, containers, volumes: [{ filler: bulk(LIMIT) }] as never };
+    const room = Buffer.byteLength(JSON.stringify({ ...base, containers, host: null, trimmed: ["volumes", "host"] }));
+    const kept = fitted(crowded, room);
+    expect(kept.trimmed).toEqual(["volumes", "host"]);
+    expect(kept.host).toBeNull();
+    expect(kept.containers).toEqual(containers);
+    expect(kept.containersStale).toBeUndefined();
+  });
+
+  // FIX-235: a report the control plane would refuse unread is never sent as it is.
+  describe("where its containers alone are too much", () => {
+    const published = Array.from({ length: 64 }, (_, index) => ({
+      published: 20_000 + index,
+      target: 10_000 + index,
+      protocol: "tcp" as const,
+    }));
+    const hostWith = (count: number) =>
+      heartbeatWith({
+        containers: Array.from({ length: count }, (_, index) =>
+          containerSnapshot({ name: `app-${String(index).padStart(4, "0")}`, ports: published }),
+        ),
+      });
+    const bytesOf = (report: Heartbeat) => Buffer.byteLength(JSON.stringify(report));
+    // The most of these containers a whole report holds, found by weighing.
+    const most = (() => {
+      let count = 1;
+      while (bytesOf(hostWith(count + 1)) <= LIMIT) count += 1;
+      return count;
+    })();
+
+    it("sends every container while the report fits to the byte, and says nothing is stale", () => {
+      const atTheLimit = hostWith(most);
+      expect(bytesOf(atTheLimit)).toBeLessThanOrEqual(LIMIT);
+      expect(fitted(atTheLimit, LIMIT)).toBe(atTheLimit);
+      // One byte less room than it weighs: what else it carries goes first, its containers stay whole.
+      const sent = fitted(atTheLimit, bytesOf(atTheLimit) - 1);
+      expect(sent.containers).toHaveLength(most);
+      expect(sent.containersStale).toBeUndefined();
+      expect(bytesOf(sent)).toBeLessThan(bytesOf(atTheLimit));
+    });
+
+    it("sends none of them once they alone are past the limit: the report fits, and says its list is not current", () => {
+      const alone = { ...hostWith(most + 40), host: null };
+      expect(bytesOf(alone)).toBeGreaterThan(LIMIT);
+
+      const sent = fitted(hostWith(most + 40), LIMIT);
+
+      expect(bytesOf(sent)).toBeLessThanOrEqual(LIMIT);
+      expect(sent).toMatchObject({ containers: [], containersStale: true, host: null });
+      expect(sent.trimmed).toContain("host");
+      // What the control plane reads it with still takes it.
+      expect(heartbeatSchema.safeParse(JSON.parse(JSON.stringify(sent))).success).toBe(true);
+    });
+
+    it("sends nothing where even that does not fit, saying how large it is", () => {
+      expect(() => fitted(base, 100)).toThrow(/was not sent/);
+    });
   });
 });
 
@@ -1390,4 +1481,12 @@ describe("a runner starting where an earlier one stopped mid-shell", () => {
     expect(removed).toContain(`${HOST_TERMINAL_HELPER.containerPrefix}left`);
     expect(removed).not.toContain("paperless");
   });
+});
+
+// FIX-255: the heartbeat says a full result journal holds every action, beside the guard's own holds.
+it("reports a full result journal as a hold until room is made", async () => {
+  const results = new ResultJournal(null, 1);
+  expect(resultsHold(results)).toBeNull();
+  expect(await results.reserve("handled", "alder", "alder")).toBe(true);
+  expect(resultsHold(results)).toEqual({ reason: RECOVERY_HOLD.resultsFull, until: null });
 });

@@ -39,8 +39,11 @@ done
 # env takes what it unsets before what it sets.
 outer() { env "${outer_unset[@]}" "${outer_set[@]}" "$@"; }
 
+# What a run that went well ends with when its own removal could not be seen to finish.
+TEARDOWN_UNVERIFIED=1
 cleanup() {
-  local left=() each kind name
+  # Whatever the run ended with, kept: a failure before this keeps its own code.
+  local status=$? left=() each kind name
   outer "${compose[@]}" down -v --remove-orphans > /dev/null 2>&1 || left+=("docker compose down did not finish")
   # Looked at again, each by its name, whatever the removal said of itself.
   for each in "${own[@]}"; do
@@ -48,7 +51,10 @@ cleanup() {
     if outer docker "$kind" inspect "$name" > /dev/null 2>&1; then left+=("$kind $name"); fi
   done
   rm -rf -- "${work:?}" || left+=("folder $work")
-  if ((${#left[@]} > 0)); then printf 'LEFT BEHIND: %s\n' "${left[@]}" >&2; fi
+  if ((${#left[@]} == 0)); then return; fi
+  printf 'LEFT BEHIND: %s\n' "${left[@]}" >&2
+  # A run that went well and left something behind, or could not tell, did not go well.
+  if ((status == 0)); then exit "$TEARDOWN_UNVERIFIED"; fi
 }
 trap cleanup EXIT
 

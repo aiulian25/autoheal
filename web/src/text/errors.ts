@@ -134,6 +134,8 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   ssh_root_password_refused:
     "That password made neither sudo nor su work on the host: give root's password, or your user's if it may use sudo.",
   ssh_host_not_connected: "Autoheal is not connected to that host just now: try again once it shows as connected.",
+  ssh_host_interrupted_changed:
+    "What holds this host's runner back changed since this page showed it: nothing was cleared. Look at it again, then clear it.",
   ssh_host_runner_running:
     "That host's runner is running, or starting, so nothing it holds is cleared: what held it back is gone.",
   runbook_suggestion_not_found:
@@ -246,6 +248,7 @@ export const ERROR_TEXT: Record<ApiErrorCode, string> = {
   host_packages_not_allowed:
     "This host does not allow that: HOST_PACKAGES=check lets you do it from here, and apply lets Autoheal do it by itself.",
   host_packages_unsupported: "Autoheal cannot reach this host's packages: see why under OS updates.",
+  package_unsafe: "Check host packages and resolve any dpkg problems before continuing.",
   host_packages_busy: "A package job is already on its way to this host, or running there.",
   packages_not_offered: "Check again first: that is not what the host's last check offered.",
   reboot_not_confirmed:

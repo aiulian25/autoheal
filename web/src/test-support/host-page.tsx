@@ -13,6 +13,7 @@ import {
   type SessionView,
   type SshHostDetailsView,
 } from "../../../src/shared/api.js";
+import { isHostPackageAction, JOB_STATUS } from "../../../src/shared/constants.js";
 import { PATHS, SESSION_QUERY_KEY } from "../constants.js";
 import { HostPage } from "../pages/host-page.js";
 
@@ -132,6 +133,7 @@ export const MADE_JOIN_CODE: EnrolledHostView = {
   imageCopyCommand: null,
   installCommand: "docker compose up -d",
   rejoinCommand: "sed -i 's|^AUTOHEAL_JOIN=.*|AUTOHEAL_JOIN=ahj_new|' .env && docker compose up -d",
+  nasRejoinCommand: "sudo sh # the NAS rejoin with ahj_new",
 };
 // What the page is answered with that a test may change before it shows the page: the host Autoheal runs on, the
 // host's open tasks and the changes asked of them, and its containers as its runner last reported them.
@@ -168,7 +170,12 @@ export function show(packages = packageView, browserHash?: string, shownHost = h
     if (url.startsWith(`${API_ROUTES.tasks}?`)) return json(answers.openTasks);
     if (url.startsWith(`${API_ROUTES.containers}?`)) return json(answers.hostContainers);
     if (url === API_ROUTES.hosts) return json([shownHost]);
-    if (url === apiPath(API_ROUTES.hostPackages, { hostId: host.id })) return json(packages);
+    // As the server has it: the host's package jobs asked for here, newest first, the one on its way running.
+    if (url === apiPath(API_ROUTES.hostPackages, { hostId: host.id })) {
+      const asked = [...records.values()].filter(({ action }) => isHostPackageAction(action)).reverse();
+      const onItsWay = asked.find(({ status }) => status === JOB_STATUS.pending || status === JOB_STATUS.delivered);
+      return json({ ...packages, running: onItsWay ?? packages.running, recent: [...asked, ...packages.recent] });
+    }
     if (url === apiPath(API_ROUTES.hostControl, { hostId: host.id }))
       return json({
         hostId: host.id,

@@ -29,7 +29,14 @@ import {
   SSH_STATE,
   type HostChangeDetails,
 } from "../../shared/constants.js";
-import type { ContainerSnapshot, Heartbeat, HostHealth, UnusedImage } from "../../shared/protocol.js";
+import {
+  TRIMMABLE_HEARTBEAT_PARTS,
+  type ContainerSnapshot,
+  type Heartbeat,
+  type HostHealth,
+  type TrimmableHeartbeatPart,
+  type UnusedImage,
+} from "../../shared/protocol.js";
 import type { OldImageView } from "../../shared/api.js";
 import type { DatabaseHandle } from "../database/connection.js";
 import { containerControls, hostChanges, hosts, ignoredVersions, jobs } from "../database/schema.js";
@@ -117,6 +124,24 @@ const storedImagesOf = (json: string): OldImageView[] =>
     unusedSince: image.unusedSince ?? null,
   }));
 
+// A section a report carries: the host's health when it is not null, any other when it is there at all, empty or not.
+const carries = (heartbeat: Heartbeat, part: TrimmableHeartbeatPart) =>
+  part === "host" ? heartbeat.host !== null : heartbeat[part] !== undefined;
+
+/**
+ * The sections shown as last reported, after this report: what it left out to fit, and what an earlier one left out
+ * that this one does not carry either. Each stays marked until a report carries it again, an empty list included: a
+ * report of containers alone carries none of them, and says nothing of what was left out before it.
+ */
+function stillLeftOutJson(marked: string | null, heartbeat: Heartbeat): string | null {
+  const before: readonly string[] = marked === null ? [] : (JSON.parse(marked) as string[]);
+  const now = heartbeat.trimmed ?? [];
+  const leftOut = TRIMMABLE_HEARTBEAT_PARTS.filter(
+    (part) => now.includes(part) || (before.includes(part) && !carries(heartbeat, part)),
+  );
+  return leftOut.length === 0 ? null : JSON.stringify(leftOut);
+}
+
 /** The reported images, each keeping when it was first reported unused; one new to the list is unused from now. */
 function withUnusedSince(storedJson: string | null, reported: readonly UnusedImage[], at: number): OldImageView[] {
   const known = new Map((storedJson === null ? [] : storedImagesOf(storedJson)).map((image) => [image.id, image]));
@@ -172,7 +197,7 @@ export class InventoryService {
       maintenanceGeneration: heartbeat.maintenanceGeneration ?? null,
       clockSkewSeconds: heartbeat.clockSkewSeconds ?? null,
       containersStaleSince,
-      reportTrimmedJson: heartbeat.trimmed === undefined ? null : JSON.stringify(heartbeat.trimmed),
+      reportTrimmedJson: stillLeftOutJson(host.reportTrimmedJson, heartbeat),
       restartBudgetJson: JSON.stringify(heartbeat.restartBudget),
       recoveryHoldJson: heartbeat.recoveryHold ? JSON.stringify(heartbeat.recoveryHold) : null,
       restartWaitJson: heartbeat.restartWait === undefined ? null : JSON.stringify(heartbeat.restartWait),

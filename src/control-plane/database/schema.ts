@@ -1,6 +1,7 @@
 import { JARVIS_STATUSES, type JarvisStatus } from "../../shared/jarvis.js";
 import { integer, primaryKey, sqliteTable, text, unique, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import {
+  PACKAGE_COVERAGES,
   ACTION_RESTART,
   ACTION_RESTART_DEPENDENCY,
   ACTOR_KINDS,
@@ -52,6 +53,7 @@ import {
   WIDGET_KEY_SCOPES,
   WORK_ITEM_STATUSES,
   type WorkItemStatus,
+  type PackageCheckCause,
 } from "../../shared/constants.js";
 
 // Mirrors the SQL in ./migrations; migrations.test.ts fails if the two drift apart: tables, columns, primary keys,
@@ -298,6 +300,8 @@ export const hosts = sqliteTable("hosts", {
   // Sealed; Autoheal runs root commands with it by itself, through sudo or su as it was found to work.
   sshRootPassword: text("ssh_root_password"),
   sshRootMethod: text("ssh_root_method", { enum: ROOT_METHODS }),
+  // How many package checks were asked of it: each one's number, so a late answer is told from a newer one.
+  packageSequence: integer("package_sequence").notNull().default(0),
 });
 
 // SSH keys: the user's own, or one Autoheal made; the private half and its passphrase sealed, never shown back.
@@ -450,6 +454,8 @@ export const workItems = sqliteTable("work_items", {
   createdAt: integer("created_at").notNull(),
   expiresAt: integer("expires_at").notNull(),
   deliveredAt: integer("delivered_at"),
+  // When its host was told, just before acting, that the approval still stood: from then it is being carried out.
+  startedAt: integer("started_at"),
   completedAt: integer("completed_at"),
   resultJson: text("result_json"),
 });
@@ -626,6 +632,18 @@ export const jobs = sqliteTable("jobs", {
   // A backup or restore: its target, where it goes, and its sealed key. Nothing here opens without the passphrase.
   backupJson: text("backup_json"),
   // The host's boot when a reboot was handed to its runner.
+  rebootServices: text("reboot_services"),
+  // The boot a reminder's reboot was asked on; null for any job not held to the host still needing it.
+  neededOnBoot: text("needed_on_boot"),
+  // The latest moment it may be handed to its host and started there; null where nothing limits it but its expiry.
+  startBy: integer("start_by"),
+  // A package check's number on its host, reserved as it is asked for; null for every other job.
+  packageSequence: integer("package_sequence"),
+  // "rescan" for a check of the lists the host already has; null for one that refreshes them, and every other job.
+  packageCheckMode: text("package_check_mode"),
+  packageCheckCause: text("package_check_cause").$type<PackageCheckCause>(),
+  // A person's reboot asked for though they were told the host's packages are half-installed.
+  despiteHalfInstalled: integer("despite_half_installed", { mode: "boolean" }).notNull().default(false),
   deliveredBootId: text("delivered_boot_id"),
   // An update its runner puts back at once when the new container does not come back healthy.
   undoIfUnhealthy: integer("undo_if_unhealthy", { mode: "boolean" }).notNull().default(false),
@@ -740,6 +758,21 @@ export const hostPackageChecks = sqliteTable("host_package_checks", {
   jobId: text("job_id"),
   checkedAt: integer("checked_at").notNull(),
   checkJson: text("check_json").notNull(),
+  // The number of the check the evidence is from: an answer with a lower one, or none, never replaces it.
+  sequence: integer("sequence"),
+  // The last check that answered, whatever it brought: when, which, and why it brought no complete lists.
+  attemptedAt: integer("attempted_at"),
+  attemptJobId: text("attempt_job_id"),
+  attemptProblem: text("attempt_problem"),
+  // Whether the lists kept are complete; null where they were kept before that was recorded.
+  coverage: text("coverage", { enum: PACKAGE_COVERAGES }),
+  revision: integer("revision").notNull().default(0),
+  // What a finished change installed or removed, until a check after it confirms it.
+  verifyingJson: text("verifying_json"),
+  // When a check last refreshed the host's package sources; null where kept before this was recorded.
+  sourcesRefreshedAt: integer("sources_refreshed_at"),
+  noticeBaselineJson: text("notice_baseline_json"),
+  noticePendingJson: text("notice_pending_json"),
 });
 
 // What Ollama said a package is, asked once per name.

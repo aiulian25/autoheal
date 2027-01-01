@@ -71,34 +71,62 @@ export const targetsOf = (action: BulkAction, ticked: readonly ContainerView[]) 
   );
 
 /**
- * How the jobs one bulk action asked for are going, from those jobs as the dashboard last said; all waiting until it
- * has. One it no longer lists (`unknown`) waits no more: nothing can be said of it.
+ * What one look at a bulk action's jobs brought: the jobs it could read, and the ids it could not, with why. A turn
+ * that fails takes nothing from the turns that answered.
  */
-export function progressOf(jobIds: readonly string[], jobs: readonly JobView[] | undefined) {
-  if (jobs === undefined) return { waiting: jobIds.length, succeeded: 0, failed: [], unknown: 0 };
-  const listed = jobs.filter((job) => jobIds.includes(job.id));
+export interface BulkRead {
+  jobs: JobView[];
+  unread: string[];
+  error: unknown;
+}
+
+/**
+ * How the jobs one bulk action asked for are going, from those jobs as the dashboard last said; all waiting until it
+ * has. One it no longer lists (`unknown`) waits no more: nothing can be said of it. One whose status could not be read
+ * this time (`unread`) is not known either way: it is neither done nor gone, and is asked about again.
+ */
+export function progressOf(jobIds: readonly string[], read: BulkRead | undefined) {
+  if (read === undefined)
+    return { waiting: jobIds.length, succeeded: 0, failed: [], unknown: 0, unread: 0, error: null };
+  const listed = read.jobs.filter((job) => jobIds.includes(job.id));
   const ended = listed.filter((job) => !isWaiting(job));
   const failed = ended.filter((job) => job.status !== JOB_STATUS.succeeded);
+  const known = new Set(listed.map(({ id }) => id));
+  const unread = read.unread.filter((id) => jobIds.includes(id) && !known.has(id)).length;
   return {
     waiting: listed.length - ended.length,
     succeeded: ended.length - failed.length,
     failed,
-    unknown: jobIds.length - listed.length,
+    unknown: jobIds.length - listed.length - unread,
+    unread,
+    error: unread > 0 ? read.error : null,
   };
 }
 
-/** Those jobs, by their ids, a turn of ids at a time: none is lost past the host's latest jobs. */
-export async function jobsOf(hostId: string, jobIds: readonly string[]): Promise<JobView[]> {
+/**
+ * Those jobs, by their ids, a turn of ids at a time: none is lost past the host's latest jobs. Each turn stands alone,
+ * so one that fails leaves the rest read. `known`: what an earlier look read of the ids this one could not, which is
+ * kept, as an ended job stays ended.
+ */
+export async function jobsOf(
+  hostId: string,
+  jobIds: readonly string[],
+  known: readonly JobView[] = [],
+): Promise<BulkRead> {
   const turns = Array.from({ length: Math.ceil(jobIds.length / JOB_IDS_PER_ASK) }, (_, turn) =>
     jobIds.slice(turn * JOB_IDS_PER_ASK, (turn + 1) * JOB_IDS_PER_ASK),
   );
-  const answers = await Promise.all(
+  const answers = await Promise.allSettled(
     turns.map((ids) => {
       const query = new URLSearchParams({ [JOB_QUERY.hostId]: hostId, [JOB_QUERY.ids]: ids.join(JOB_IDS_SEPARATOR) });
       return api<JobView[]>("GET", `${API_ROUTES.jobs}?${query}`);
     }),
   );
-  return answers.flat();
+  const read = answers.flatMap((answer) => (answer.status === "fulfilled" ? answer.value : []));
+  const unread = turns.flatMap((ids, turn) => (answers[turn]!.status === "rejected" ? ids : []));
+  const refused = answers.find((answer) => answer.status === "rejected");
+  const kept = known.filter(({ id }) => unread.includes(id));
+  return { jobs: [...read, ...kept], unread, error: refused === undefined ? null : refused.reason };
 }
 
 /** One bulk action asked: the jobs it made, how many containers it was for, and why any could not be asked. */
@@ -158,12 +186,16 @@ export function useBulkAction(hostId: string, onAsked: () => void = () => undefi
   const jobIds = asked?.jobIds ?? [];
   const jobs = useQuery({
     queryKey: ["bulk-jobs", hostId, jobIds],
-    queryFn: () => jobsOf(hostId, jobIds),
+    queryFn: () => jobsOf(hostId, jobIds, queryClient.getQueryData<BulkRead>(["bulk-jobs", hostId, jobIds])?.jobs),
     enabled: jobIds.length > 0,
-    refetchInterval: (query) => (progressOf(jobIds, query.state.data).waiting > 0 ? BULK_REFRESH_MILLISECONDS : false),
+    // Asked again while any job waits, or could not be read: only the status, never the action.
+    refetchInterval: (query) => {
+      const { waiting, unread } = progressOf(jobIds, query.state.data);
+      return waiting + unread > 0 ? BULK_REFRESH_MILLISECONDS : false;
+    },
   });
   const progress = progressOf(jobIds, jobs.data);
-  const ended = jobIds.length > 0 && progress.waiting === 0;
+  const ended = jobIds.length > 0 && progress.waiting + progress.unread === 0;
   useEffect(() => {
     if (ended) {
       void queryClient.invalidateQueries({ queryKey: ["containers"] });

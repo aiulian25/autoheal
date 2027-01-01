@@ -3,15 +3,37 @@ import {
   APPLICATION_BACKUP_FAILURE,
   type ApplicationBackupFailure,
 } from "../../../src/shared/application-backups.js";
+import { STORED_SECRET_KIND, type StoredSecretKind } from "../../../src/shared/api.js";
 import { MILLISECONDS_PER_MINUTE } from "../../../src/shared/constants.js";
+
+// What each kind is, and what a person does about one the passphrase no longer opens.
+const UNREADABLE_KIND_TEXT: Record<StoredSecretKind, string> = {
+  [STORED_SECRET_KIND.authenticator]:
+    "sign-in codes: sign in with a recovery code or a passkey, then set the code again",
+  [STORED_SECRET_KIND.integration]: "notification and router tokens: enter them again in Settings",
+  [STORED_SECRET_KIND.sshKey]: "SSH keys: add them again under SSH keys",
+  [STORED_SECRET_KIND.sshHost]: "SSH hosts' runner tokens or root passwords: edit those hosts and save again",
+  [STORED_SECRET_KIND.registry]: "registry passwords: enter them again under Registries; hosts get none meanwhile",
+  [STORED_SECRET_KIND.jarvisWebhook]: "Jarvis's webhook: set Jarvis up again",
+  [STORED_SECRET_KIND.jarvisQuestion]: "Jarvis's open questions: their codes no longer match an answer",
+  [STORED_SECRET_KIND.jobPayload]: "queued installs or settings changes: they cannot run; make them again",
+  [STORED_SECRET_KIND.applicationBackupKey]:
+    "application backups' keys: those copies cannot be restored with this passphrase",
+};
 
 /** The audit log, and backups. */
 export const ADMIN_TEXT = {
   backups: {
     title: "Backups",
+    unreadableTitle: "Some kept secrets no longer open with this backup passphrase",
+    unreadableExplanation:
+      "The passphrase changed since they were sealed. Nothing was changed or removed: put the old passphrase back, or do what each needs.",
+    unreadableKind: (kind: StoredSecretKind, count: number) => `${count} ${UNREADABLE_KIND_TEXT[kind]}`,
     explanation:
-      "Encrypted with the backup passphrase and checked right after they are made. Daily, plus one before every restore.",
+      "Encrypted with the backup passphrase and checked right after they are made. Daily, plus one before every restore. The newest 14 of each kind are kept here (nightly, made by you, made before a restore), each counted apart; a backup under review for a restore is never removed.",
     create: "Make a backup now",
+    // Said before a manual backup pushes out the oldest of a person's own.
+    replaces: (fileName: string) => `Making one now removes your oldest, ${fileName}, as 14 of yours are kept.`,
     when: "Made",
     by: "By",
     kind: "Kind",
@@ -39,7 +61,9 @@ export const ADMIN_TEXT = {
     hosts: (names: string[]) =>
       `This installation does not know these hosts, so their runners would get in with this backup's tokens: ${names.join(", ")}.`,
     consequences:
-      "Everyone is signed out, and you will need the password that was valid when the backup was made. " +
+      "Everyone is signed out. Your password, authenticator, recovery codes and passkeys come back as the backup has them: " +
+      "you will need the password that was valid when it was made, and a recovery code used since works again. " +
+      "Read-only keys stay as they are now: one revoked since stays revoked, and one made since still works. " +
       "Escalations and approved actions waiting at the time of the backup are cancelled. " +
       "A safety backup of the current data is made first. Work pauses during restore; host actions already handed to runners can continue and must be checked afterward.",
     restoring:
@@ -88,6 +112,8 @@ export const ADMIN_TEXT = {
       pause: "Pause plan",
       enable: "Enable plan",
       notDrilled: "Not yet restore-drilled",
+      // A copy kept for recovery that never became a finished backup: listed only so that it can be released.
+      notUsable: "No finished copy",
       retained: "Retained for recovery",
       release: "Release",
       releaseAsk: (hasData: boolean) =>

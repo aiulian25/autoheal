@@ -18,7 +18,7 @@ import {
 import { HTTP_HEADERS, JOB_ANSWER_MILLISECONDS, UPDATE_RUN_INTERRUPTED } from "../../shared/constants.js";
 import { RUNNER_ROUTES, type ContainerSnapshot, type WorkResponse } from "../../shared/protocol.js";
 import { hosts, jobs, users } from "../database/schema.js";
-import { UpdateRunsService } from "./update-runs-service.js";
+import { UpdateRunsService, type ReviewedUpdate } from "./update-runs-service.js";
 
 const update = { status: "available" as const, checkedAt: 1, remoteDigest: `sha256:${"c".repeat(64)}` };
 const healthy = (name: string) => ({ succeeded: true, outcome: `Updated ${name}, and it is healthy.`, output: null });
@@ -148,12 +148,12 @@ describe("updating several containers one at a time", () => {
       // Its data is radicale's too: updating radicale gives that container a new id.
       quantum: { fingerprint: sha("c"), members: ["quantum", "radicale"] },
     };
-    const startReviewed = () => {
+    const startReviewed = (reviewed: Record<string, ReviewedUpdate> = reviews) => {
       const database = controlPlane.services.databaseHandle.database;
       database.update(hosts).set({ operationPreviews: true }).where(eq(hosts.id, hostId)).run();
       const { id: userId } = database.select().from(users).where(eq(users.username, "admin")).get()!;
       const actor = { userId, username: "admin", ip: "127.0.0.1", requestId: "test" };
-      controlPlane.services.updateRuns.start(actor, hostId, ["radicale", "quantum"], reviews);
+      controlPlane.services.updateRuns.start(actor, hostId, ["radicale", "quantum"], reviewed);
     };
     const nextJob = () =>
       vi.waitFor(async () => {
@@ -217,6 +217,73 @@ describe("updating several containers one at a time", () => {
         expect(await latest()).toMatchObject({ status: "finished", done: ["radicale", "quantum"] });
       },
     );
+
+    // FIX-229: only what this run replaced itself may be another instance than the one reviewed.
+    describe("when the next one is another container than was reviewed", () => {
+      const REVIEWED_ID = "1".repeat(64);
+      const MADE_SINCE_ID = "2".repeat(64);
+      const itself = (sourceContainerId: string) => ({
+        rolloutSafety: { writableData: "none" as const, sourceContainerId, platform: null },
+      });
+      const secondFingerprint = async () => {
+        await answer((await nextJob()).id, healthy("radicale"));
+        return ((await nextJob()) as { expectedResourcesFingerprint?: string }).expectedResourcesFingerprint;
+      };
+
+      it("keeps what was reviewed for one that shares nothing with what the run replaced, and asks for no other review", async () => {
+        const refreshed: string[] = [];
+        controlPlane.services.topology.refresh = async (_hostId, name) => {
+          refreshed.push(name);
+          // Replaced by hand meanwhile, on another image: the same name, and a review of its own.
+          return { ...touching("quantum"), ...itself(MADE_SINCE_ID) };
+        };
+        startReviewed({
+          radicale: { fingerprint: sha("a"), members: ["radicale"] },
+          quantum: { fingerprint: sha("c"), members: ["quantum"], containerId: REVIEWED_ID },
+        });
+
+        expect(await secondFingerprint()).toBe(sha("c"));
+        expect(refreshed).toEqual([]);
+      });
+
+      it("keeps what was reviewed when it shares a container with the run but is itself one made since", async () => {
+        controlPlane.services.topology.refresh = async () => ({
+          ...touching("radicale", "quantum"),
+          ...itself(MADE_SINCE_ID),
+        });
+        startReviewed({ ...reviews, quantum: { ...reviews.quantum, containerId: REVIEWED_ID } });
+
+        expect(await secondFingerprint()).toBe(sha("c"));
+      });
+
+      it("goes on when it is still the container reviewed, and only what the run replaced is new", async () => {
+        controlPlane.services.topology.refresh = async () => ({
+          ...touching("radicale", "quantum"),
+          ...itself(REVIEWED_ID),
+        });
+        startReviewed({ ...reviews, quantum: { ...reviews.quantum, containerId: REVIEWED_ID } });
+
+        expect(await secondFingerprint()).toBe(sha("b"));
+      });
+
+      it("keeps what was reviewed across a start of the control plane too", async () => {
+        controlPlane.services.topology.refresh = async () => ({ ...touching("quantum"), ...itself(MADE_SINCE_ID) });
+        startReviewed({
+          radicale: { fingerprint: sha("a"), members: ["radicale"] },
+          quantum: { fingerprint: sha("c"), members: ["quantum"], containerId: REVIEWED_ID },
+        });
+        const first = await nextJob();
+        controlPlane.services.databaseHandle.database
+          .update(jobs)
+          .set({ status: "succeeded", completedAt: controlPlane.clock.now, outcome: "Updated radicale." })
+          .where(eq(jobs.id, first.id))
+          .run();
+
+        restart();
+
+        expect(await nextJob()).toMatchObject({ containerName: "quantum", expectedResourcesFingerprint: sha("c") });
+      });
+    });
 
     it("keeps what was reviewed when the fresh review names other containers, so the update refuses as before", async () => {
       controlPlane.services.topology.refresh = async () => touching("quantum", "radicale", "caddy");

@@ -1,3 +1,4 @@
+import { listedCandidateOf, listedOnly } from "./apt-candidates.js";
 import {
   APT_ORIGIN_SEPARATOR,
   APT_SIMULATED_INSTALL,
@@ -13,6 +14,9 @@ import {
   HOST_PACKAGE_OUTCOMES,
   HOST_PACKAGE_SECTION_MARK,
   PACKAGE_ARCHITECTURE_SEPARATOR,
+  KERNEL_BUILD_FILES_PATTERN,
+  KERNEL_HEADERS_RELEASE_PATTERN,
+  PACKAGE_CAUSE_PATTERNS,
   PACKAGE_ERROR_PREFIXES,
   PACKAGE_NAME_CHARACTERS,
   PACKAGE_NAME_PATTERN,
@@ -23,6 +27,13 @@ import {
   PACKAGE_VERSION_CHARACTERS,
   PACKAGE_VERSION_PATTERN,
   type HostPackageManager,
+  APT_PARTIAL_REFRESH,
+  HOST_PACKAGE_RESCAN_SECTION,
+  MILLISECONDS_PER_SECOND,
+  LISTED_ONLY_LIMIT,
+  PACKAGE_ARCHITECTURE_PATTERN,
+  PACKAGE_CHECK_GAP,
+  type PackageCheckGap,
 } from "../shared/constants.js";
 import type { PackageCheck, PackageUpdate } from "../shared/protocol.js";
 
@@ -62,24 +73,38 @@ const isNewer = (version: string, than: string) => version.localeCompare(than, u
 const isPresent = <Value>(value: Value | null): value is Value => value !== null;
 const printedIn = (lines: readonly string[]) => lines.map((line) => line.trim()).filter((line) => line !== "");
 
-/** What went wrong, in the package manager's own words: its last error line, or its last line at all. */
+/**
+ * What went wrong, in the package manager's own words: the first line that names a cause, else its first error line,
+ * else its last line at all. Its closing summary only repeats that something failed. Kernel build files missing are
+ * said as such, with what installs them.
+ */
 export function problemIn(log: string): string {
   const printed = printedIn(log.split("\n"));
-  const errors = printed.filter((line) => PACKAGE_ERROR_PREFIXES.some((prefix) => line.startsWith(prefix)));
-  return (errors.at(-1) ?? printed.at(-1) ?? "").slice(0, ERROR_TEXT_LIMIT);
+  const isError = (line: string) => PACKAGE_ERROR_PREFIXES.some((prefix) => line.startsWith(prefix));
+  const isCause = (line: string) => PACKAGE_CAUSE_PATTERNS.some((pattern) => pattern.test(line));
+  const cause = printed.find(isCause) ?? printed.find(isError) ?? printed.at(-1) ?? "";
+  const missingKernelFiles = printed.some((line) => KERNEL_BUILD_FILES_PATTERN.test(line));
+  if (!missingKernelFiles) return cause.slice(0, ERROR_TEXT_LIMIT);
+  const release = printed.join("\n").match(KERNEL_HEADERS_RELEASE_PATTERN)?.[1] ?? null;
+  return HOST_PACKAGE_OUTCOMES.missingKernelFiles(release, cause).slice(0, ERROR_TEXT_LIMIT);
 }
 
-// A refresh that failed still leaves a result, from the lists the host had.
+// A refresh that failed still leaves a result, from the lists the host had. One that exited well but says a list
+// failed to download is no refresh either, where apt could not be asked to fail on it.
 function refreshOf(refresh: Section | undefined): Pick<PackageCheck, "refreshed" | "refreshProblem"> {
-  const refreshed = refresh?.exitCode === 0;
+  const partial = printedIn(refresh?.lines ?? []).find((line) => APT_PARTIAL_REFRESH.test(line));
+  const refreshed = refresh?.exitCode === 0 && partial === undefined;
   if (refreshed || refresh === undefined) {
     return { refreshed, refreshProblem: null };
   }
-  return { refreshed, refreshProblem: problemIn(refresh.lines.join("\n")) || `exit ${refresh.exitCode}` };
+  return { refreshed, refreshProblem: partial ?? (problemIn(refresh.lines.join("\n")) || `exit ${refresh.exitCode}`) };
 }
 
+const answered = (section: Section | undefined): section is Section => section?.exitCode === 0;
+
 function aptUpdateOf(line: string): PackageUpdate | null {
-  const [, name = "", installed = "", candidate = "", origins = ""] = APT_SIMULATED_INSTALL.exec(line) ?? [];
+  const [, name = "", installed = "", candidate = "", origins = "", architecture = ""] =
+    APT_SIMULATED_INSTALL.exec(line) ?? [];
   if (!isName(name) || !isVersion(installed) || !isVersion(candidate)) {
     return null;
   }
@@ -87,6 +112,7 @@ function aptUpdateOf(line: string): PackageUpdate | null {
     name,
     installed,
     candidate,
+    ...(PACKAGE_ARCHITECTURE_PATTERN.test(architecture) ? { architecture } : {}),
     origins: origins
       .split(APT_ORIGIN_SEPARATOR)
       .map((origin) => origin.slice(0, PACKAGE_ORIGIN_CHARACTERS))
@@ -127,24 +153,79 @@ const describedBy = (summaries: ReadonlyMap<string, string>) => (update: Package
   return summary === undefined ? update : { ...update, summary };
 };
 
-/** apt's simulations. Kept back is what a full upgrade would change but a plain one leaves alone. */
+// The rows a list holds, and whether there were more than are kept.
+function bounded<Row>(rows: readonly Row[], limit: number) {
+  return { rows: rows.slice(0, limit), truncated: rows.length > limit };
+}
+
+/**
+ * What a check of apt could not see: the full simulation, apt's own listing, a state that changed while it read, or
+ * more rows than are kept. Its lists are then partial, never a complete answer, whatever they hold.
+ */
+function aptGapsOf(sections: Sections, truncated: boolean): PackageCheckGap[] {
+  const section = (name: string) => sections.get(name);
+  const before = section(HOST_PACKAGE_CHECK_SECTION.generationBefore);
+  const after = section(HOST_PACKAGE_CHECK_SECTION.generationAfter);
+  const changed =
+    answered(before) && answered(after) && printedIn(before.lines).join(" ") !== printedIn(after.lines).join(" ");
+  return [
+    ...(answered(section(HOST_PACKAGE_CHECK_SECTION.distUpgrade)) ? [] : [PACKAGE_CHECK_GAP.distUpgrade]),
+    ...(answered(section(HOST_PACKAGE_CHECK_SECTION.candidates)) ? [] : [PACKAGE_CHECK_GAP.candidates]),
+    ...(changed ? [PACKAGE_CHECK_GAP.changedDuringCheck] : []),
+    ...(truncated ? [PACKAGE_CHECK_GAP.truncated] : []),
+  ];
+}
+
+/**
+ * apt's simulations, and its own listing beside them. What a plain upgrade would install is offered; what only a full
+ * one would is kept back; what apt lists as newer and neither would install is listed only. Each is seen, and only the
+ * first is ever offered. Rows are matched on name, architecture and exact version.
+ */
 function parseAptCheck(sections: Sections): PackageCheck {
   const described = describedBy(summariesIn(sections.get(HOST_PACKAGE_CHECK_SECTION.summaries)));
-  const upgradable = aptUpdatesIn(sections.get(HOST_PACKAGE_CHECK_SECTION.upgrade)).map(described);
-  const offered = new Set(upgradable.map(({ name }) => name));
+  const ordinary = aptUpdatesIn(sections.get(HOST_PACKAGE_CHECK_SECTION.upgrade)).map(described);
+  const full = aptUpdatesIn(sections.get(HOST_PACKAGE_CHECK_SECTION.distUpgrade));
+  const listing = sections.get(HOST_PACKAGE_CHECK_SECTION.candidates);
+  const listed = answered(listing) ? printedIn(listing.lines).map(listedCandidateOf).filter(isPresent) : [];
+  const holding = sections.get(HOST_PACKAGE_CHECK_SECTION.holds);
+  const holds = answered(holding) ? printedIn(holding.lines).filter(isName) : null;
+  const upgradable = bounded(ordinary, HOST_PACKAGE_LIMIT);
+  const offered = new Set(ordinary.map(({ name }) => name));
+  const keptBack = bounded(full.filter(({ name }) => !offered.has(name)).map(described), HOST_PACKAGE_LIMIT);
+  const onlyListed = bounded(listedOnly(listed, [...ordinary, ...full]), LISTED_ONLY_LIMIT);
+  const audit = sections.get(HOST_PACKAGE_CHECK_SECTION.audit);
   const removals = sections.get(HOST_PACKAGE_CHECK_SECTION.autoremove)?.lines ?? [];
   return {
     ...refreshOf(sections.get(HOST_PACKAGE_CHECK_SECTION.refresh)),
-    needsRepair: printedIn(sections.get(HOST_PACKAGE_CHECK_SECTION.audit)?.lines ?? []).length > 0,
-    upgradable: upgradable.slice(0, HOST_PACKAGE_LIMIT),
-    keptBack: aptUpdatesIn(sections.get(HOST_PACKAGE_CHECK_SECTION.distUpgrade))
-      .filter(({ name }) => !offered.has(name))
-      .map(described)
-      .slice(0, HOST_PACKAGE_LIMIT),
+    needsRepair: audit?.exitCode === 0 && printedIn(audit.lines).length > 0,
+    ...(audit?.exitCode !== 0 ? { auditUnknown: true } : {}),
+    ...(audit?.lines.length
+      ? {
+          affectedPackages: audit.lines
+            .flatMap((line) => {
+              const name = /^\s+(\S+)\s+/.exec(line)?.[1];
+              return name && isName(name) ? [name] : [];
+            })
+            .slice(0, 20),
+        }
+      : {}),
+    upgradable: upgradable.rows,
+    keptBack: keptBack.rows,
     removable: removals.map(aptRemovableOf).filter(isPresent).slice(0, HOST_PACKAGE_LIMIT),
     // The host's own files say it.
     rebootRequired: null,
+    listedOnly: onlyListed.rows,
+    ...(holds === null ? {} : { holds: holds.slice(0, HOST_PACKAGE_LIMIT) }),
+    gaps: aptGapsOf(sections, upgradable.truncated || keptBack.truncated || onlyListed.truncated),
+    ...(sections.has(HOST_PACKAGE_RESCAN_SECTION) ? { rescanned: true } : {}),
+    ...listsGenerationOf(sections.get(HOST_PACKAGE_CHECK_SECTION.generationAfter)),
   };
+}
+
+// The lists' time as the check ended, in the host's milliseconds: the second line of what stat printed.
+function listsGenerationOf(after: Section | undefined): Pick<PackageCheck, "listsGeneration"> {
+  const seconds = Number(answered(after) ? printedIn(after.lines)[1] : NaN);
+  return Number.isSafeInteger(seconds) && seconds >= 0 ? { listsGeneration: seconds * MILLISECONDS_PER_SECOND } : {};
 }
 
 /**
@@ -199,6 +280,8 @@ function parseDnfCheck(sections: Sections): PackageCheck {
       .map(([name = "", version = ""]) => ({ name, installed: version }))
       .slice(0, HOST_PACKAGE_LIMIT),
     rebootRequired: rebootRequiredOf(section(HOST_PACKAGE_CHECK_SECTION.reboot)),
+    // Without dnf's advisories, which updates fix security is not known: the check is partial.
+    gaps: answered(section(HOST_PACKAGE_CHECK_SECTION.security)) ? [] : [PACKAGE_CHECK_GAP.security],
   };
 }
 
@@ -223,6 +306,14 @@ export function incompleteCheck(manager: HostPackageManager, log: string): strin
     if (section.exitCode !== 0) {
       const problem = problemIn(section.lines.join("\n")) || `exit ${section.exitCode}`;
       return HOST_PACKAGE_OUTCOMES.checkIncomplete(name, problem);
+    }
+  }
+  if (manager === HOST_PACKAGE_MANAGER.apt) {
+    for (const name of [HOST_PACKAGE_CHECK_SECTION.upgrade, HOST_PACKAGE_CHECK_SECTION.distUpgrade]) {
+      // New dependencies lack the bracketed installed version and are never offered for upgrade.
+      if (sections.get(name)?.lines.some((line) => /^Inst\s+\S+\s+\[/.test(line) && !aptUpdateOf(line))) {
+        return HOST_PACKAGE_OUTCOMES.checkIncomplete(name, "Unrecognized installed-package row.");
+      }
     }
   }
   return null;

@@ -129,7 +129,7 @@ export class RolloutService {
   containersStillToReplace(asker?: string): { hostId: string; containerName: string }[] {
     return this.plans()
       .filter((plan) => plan.id !== asker)
-      .flatMap((plan) => (active(plan) ? plan.targets.slice(plan.current) : this.admittedTargets(plan)))
+      .flatMap((plan) => (active(plan) ? plan.targets.slice(plan.current) : this.possiblyDownTargets(plan)))
       .map(({ hostId, containerName }) => ({ hostId, containerName }));
   }
 
@@ -138,6 +138,26 @@ export class RolloutService {
   // stays counted as going down until its job is seen to have ended. Targets never started are let go of.
   private admittedTargets(plan: RolloutView) {
     return plan.targets.filter((target) => this.jobOutstanding(target.jobId));
+  }
+
+  // As above, and past the job's end too: a job that ended, failed or not, may have left its container stopped, and
+  // the listing of before it says nothing of that. Counted as going down until its host has listed its containers
+  // since.
+  private possiblyDownTargets(plan: RolloutView) {
+    return plan.targets.filter((target) => this.jobOutstanding(target.jobId) || this.unseenSince(target));
+  }
+
+  private unseenSince(target: { hostId: string; jobId?: string | null }): boolean {
+    if (!target.jobId) return false;
+    const job = this.database.select({ endedAt: jobs.completedAt }).from(jobs).where(eq(jobs.id, target.jobId)).get();
+    const host = this.database
+      .select({ staleSince: hosts.containersStaleSince, heardAt: hosts.lastHeartbeatAt })
+      .from(hosts)
+      .where(eq(hosts.id, target.hostId))
+      .get();
+    if (job === undefined || job.endedAt === null || host === undefined) return false;
+    const listedAt = host.staleSince ?? host.heardAt;
+    return listedAt === null || listedAt <= job.endedAt;
   }
 
   private jobOutstanding(jobId: string | null | undefined): boolean {

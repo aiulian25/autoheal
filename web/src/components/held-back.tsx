@@ -30,7 +30,11 @@ export function HeldBack({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const asking = useConfirmBand();
   const clear = useMutation({
-    mutationFn: () => api<string[]>("DELETE", apiPath(API_ROUTES.sshHostInterrupted, { hostId: host.id })),
+    // What this page shows, and nothing that has come up since: the host clears exactly these.
+    mutationFn: (shown: readonly InterruptedOperationView[]) =>
+      api<string[]>("DELETE", apiPath(API_ROUTES.sshHostInterrupted, { hostId: host.id }), {
+        shown: shown.map(({ id, operation, target, step }) => ({ id, operation, target, step })),
+      }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey });
       await queryClient.invalidateQueries({ queryKey: boardQuery.queryKey });
@@ -55,7 +59,7 @@ export function HeldBack({ host }: { host: HostView }) {
           type="button"
           className="danger"
           disabled={clear.isPending}
-          onClick={() => asking.ask(text.confirm, text.clear, () => clear.mutate())}
+          onClick={() => asking.ask(text.confirm, text.clear, () => clear.mutate(records))}
         >
           {text.clear}
         </button>

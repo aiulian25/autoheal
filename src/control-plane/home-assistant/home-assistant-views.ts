@@ -192,17 +192,18 @@ export function zigbeeDevices(snapshot: HomeAssistantSnapshot): ZigbeeDeviceView
     .sort(byAreaThenName);
 }
 
+/** Whether a state is that of a smoke, gas, CO or heat alarm's own sensor. */
+export const isSafetyAlarm = (state: StateEntry) =>
+  domainOf(state.entity_id) === ENTITY_DOMAINS.binarySensor &&
+  SAFETY_DEVICE_CLASSES.has(state.attributes.device_class ?? "");
+
 /** Smoke, gas, CO and heat alarms, with what their own sensors say about them. */
 export function safetyDevices(snapshot: HomeAssistantSnapshot): SafetyDeviceView[] {
   return devicesWithStates(snapshot)
     .map(({ device, states }) => ({
       device,
       states,
-      alarms: states.filter(
-        (state) =>
-          domainOf(state.entity_id) === ENTITY_DOMAINS.binarySensor &&
-          SAFETY_DEVICE_CLASSES.has(state.attributes.device_class ?? ""),
-      ),
+      alarms: states.filter(isSafetyAlarm),
     }))
     .filter(({ alarms }) => alarms.length > 0)
     .map(({ device, states, alarms }) => {

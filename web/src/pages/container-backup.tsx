@@ -50,12 +50,22 @@ function howItRuns(preview: BackupPreview, name: string) {
   return dumps.length === 0 ? stopping : `${stopping} ${text.andDumps([...new Set(dumps)].join(", "))}`;
 }
 
+// What it saves beside its data: what it said a run will save, never more.
+function alsoSaved(preview: BackupPreview) {
+  if (preview.savesSettings) return text.composeAndImage;
+  return preview.settingsUnavailable === null ? text.settingsAndImage : text.imageOnly;
+}
+
 function BackUpFacts({
   preview,
   name,
   ticked,
   onTick,
+  dataOnly,
+  onDataOnly,
 }: {
+  dataOnly: boolean;
+  onDataOnly: (chosen: boolean) => void;
   preview: BackupPreview;
   name: string;
   ticked: ReadonlySet<string>;
@@ -79,13 +89,22 @@ function BackUpFacts({
             ))}
           </Fact>
         )}
-        <Fact label={text.alsoSaves}>{preview.savesSettings ? text.composeAndImage : text.settingsAndImage}</Fact>
+        <Fact label={text.alsoSaves}>{alsoSaved(preview)}</Fact>
         <Fact label={text.how}>{howItRuns(preview, name)}</Fact>
         <Fact label={text.where}>
           <code>{`${preview.directory}/${name}`}</code>
           {preview.freeBytes !== null && ` ${TEXT.separator}${text.free(sizeText(preview.freeBytes))}`}
         </Fact>
       </dl>
+      {preview.settingsUnavailable !== null && (
+        <>
+          <p className="notice warning small">{text.composeUnavailable(preview.settingsUnavailable)}</p>
+          <label className="backup-left-out">
+            <input type="checkbox" checked={dataOnly} onChange={() => onDataOnly(!dataOnly)} />
+            <span>{text.dataOnly}</span>
+          </label>
+        </>
+      )}
       {leftOut.map(({ source, bytes: size, leftOut: why }) => (
         <label key={source} className="backup-left-out">
           <input
@@ -198,6 +217,8 @@ export function BackupDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const name = nameOf(target);
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
+  // A person's word that its data alone is saved, where its Compose files cannot be: never assumed.
+  const [dataOnlyChosen, setDataOnlyChosen] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
   // The backup the restore under way was asked for, kept as it was then: the list is read again when it ends, and
@@ -224,7 +245,11 @@ export function BackupDialog({
   });
   const start = useMutation({
     mutationFn: () =>
-      api<JobView>("POST", apiPath(API_ROUTES.hostBackupStart, { hostId }), { target, include: [...ticked] }),
+      api<JobView>("POST", apiPath(API_ROUTES.hostBackupStart, { hostId }), {
+        target,
+        include: [...ticked],
+        ...(dataOnlyChosen ? { withoutComposeFiles: true } : {}),
+      }),
     onSuccess: ({ id }) => setJobId(id),
   });
   const restore = useMutation({
@@ -258,6 +283,8 @@ export function BackupDialog({
     setTicked(next);
   };
   const working = jobId !== null;
+  // Where its Compose files cannot be saved, nothing starts until the person says the data alone will do.
+  const filesUndecided = answer?.preview?.settingsUnavailable != null && !dataOnlyChosen;
   const nothingToSave =
     answer?.preview != null &&
     answer.preview.dumps.length === 0 &&
@@ -270,7 +297,14 @@ export function BackupDialog({
         <ErrorNotice error={asked.error ?? start.error ?? restore.error ?? job.error} />
         {answer?.refusal != null && !working && <p className="notice warning small">{answer.refusal}</p>}
         {!working && answer?.preview != null && (
-          <BackUpFacts preview={answer.preview} name={name} ticked={ticked} onTick={toggle} />
+          <BackUpFacts
+            preview={answer.preview}
+            name={name}
+            ticked={ticked}
+            onTick={toggle}
+            dataOnly={dataOnlyChosen}
+            onDataOnly={setDataOnlyChosen}
+          />
         )}
         {!working &&
           mode === BACKUP_DIALOG.restore &&
@@ -323,7 +357,7 @@ export function BackupDialog({
           <button
             type="button"
             className="primary"
-            disabled={start.isPending || nothingToSave}
+            disabled={start.isPending || nothingToSave || filesUndecided}
             onClick={() => start.mutate()}
           >
             {text.backUpNow}

@@ -19,7 +19,7 @@ describe("approved-work shutdown", () => {
     const reportJobResult = vi.fn(async () => {});
     const run = vi.fn(() => action.promise);
     const work = new ApprovedWork({
-      controlPlane: { takeWork, reportJobResult, reportWorkResult: async () => {} },
+      controlPlane: { takeWork, reportJobResult, reportWorkResult: async () => {}, startWork: async () => true },
       docker: { inspect: async () => null, containerNames: async () => new Set() },
       executor: {
         carryOut: async () => {
@@ -60,6 +60,7 @@ describe("approved-work shutdown", () => {
     let polls = 0;
     const work = new ApprovedWork({
       controlPlane: {
+        startWork: async () => true,
         takeWork: async () => {
           if (++polls > 1) throw new Error("offline");
           return {

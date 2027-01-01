@@ -42,6 +42,18 @@ describe("a second try at an install of a person's own files", () => {
   // The files as Compose reads them, and what its `up` leaves of each service: a container in that state, or none.
   let resolved: { services: Record<string, { image: string; deploy?: { replicas: number } }> };
   let upMakes: (service: string) => "running" | "exited" | null;
+  // How many containers `up` makes of each service; one unless a test says.
+  let upCount: (service: string) => number;
+  // What Docker says of a container looked at by name: as it was listed, an ended one with exit code 0, unless a test
+  // says otherwise (undefined: no exit code given; null: gone since it was listed).
+  let endedWith: Map<string, number | undefined | null>;
+  const inspected = (name: string) => {
+    const listed = containers.find((container) => container.Names[0] === `/${name}`);
+    if (listed?.State !== "exited") return { State: { Running: true, Status: "running" }, RestartCount: 0 };
+    const exitCode = endedWith.has(name) ? endedWith.get(name) : 0;
+    if (exitCode === null) return null;
+    return { State: { Running: false, Status: "exited", ...(exitCode === undefined ? {} : { ExitCode: exitCode }) } };
+  };
 
   // The files and their checks really run; Compose itself and Docker do not.
   const hostScript = async (script: string) => {
@@ -55,8 +67,9 @@ describe("a second try at an install of a person's own files", () => {
       for (const [service, { deploy }] of Object.entries(resolved.services)) {
         const made = containers.some((container) => container.Labels?.[COMPOSE_SERVICE_LABEL] === service);
         const state = upMakes(service);
-        if (!made && deploy?.replicas !== 0 && state !== null)
-          containers.push({ ...member(`wiki-${service}-1`, "wiki", folder, service), State: state });
+        if (made || deploy?.replicas === 0 || state === null) continue;
+        for (let replica = 1; replica <= upCount(service); replica += 1)
+          containers.push({ ...member(`wiki-${service}-${replica}`, "wiki", folder, service), State: state });
       }
       return { exitCode: 0, output: "" };
     }
@@ -88,7 +101,7 @@ describe("a second try at an install of a person's own files", () => {
     new OwnCompose({
       docker: {
         containerSummaries: async () => containers,
-        inspect: async () => ({ State: { Running: true, Status: "running" }, RestartCount: 0 }) as never,
+        inspect: async (name: string) => inspected(name) as never,
         inspectImage: async () => ({ Id: "wiki:2" }) as never,
         pull: async () => undefined,
         networks: async () => [],
@@ -132,6 +145,8 @@ describe("a second try at an install of a person's own files", () => {
     held = new Set();
     resolved = { services: { wiki: { image: "wiki:2" } } };
     upMakes = () => "running";
+    upCount = () => 1;
+    endedWith = new Map();
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -198,6 +213,72 @@ describe("a second try at an install of a person's own files", () => {
       expect(await own().install(run(null), report)).toMatchObject({ succeeded: true });
     });
 
+    // FIX-152: finished well is what Docker says in so many words, and every container asked for is counted.
+    describe("a setup step that has ended", () => {
+      const withSetup = () => {
+        resolved = { services: { wiki: { image: "wiki:2" }, setup: { image: "wiki:2" } } };
+        upMakes = (service) => (service === "setup" ? "exited" : "running");
+      };
+
+      it.each([
+        ["is gone by the time it is looked at", null, OWN_COMPOSE_TEXT.endUnknown],
+        ["has no exit code to show", undefined, OWN_COMPOSE_TEXT.endUnknown],
+        ["ended with an error", 1, OWN_COMPOSE_TEXT.exited],
+      ])("is not taken as finished when it %s", async (_how, exitCode, problem) => {
+        withSetup();
+        endedWith.set("wiki-setup-1", exitCode);
+
+        const result = await own().install(run(null), report);
+
+        expect(result).toMatchObject({
+          succeeded: false,
+          outcome: INSTALL_OUTCOMES.startedBadly("wiki-setup-1", problem),
+          logsOf: "wiki-setup-1",
+        });
+      });
+
+      it("is taken as finished on an exit code of 0, beside a member that runs", async () => {
+        withSetup();
+        endedWith.set("wiki-setup-1", 0);
+
+        expect(await own().install(run(null), report)).toMatchObject({ succeeded: true });
+      });
+    });
+
+    describe("a service asked for more than once", () => {
+      const scaled = (replicas: number) => {
+        resolved = { services: { wiki: { image: "wiki:2", deploy: { replicas } } } };
+      };
+
+      it.each([
+        [0, 2],
+        [1, 2],
+      ])("is not running with %i of %i made, and says how many", async (made, replicas) => {
+        scaled(replicas);
+        upCount = () => made;
+
+        const result = await own().install(run(null), report);
+
+        const missing = [OWN_COMPOSE_TEXT.replicasShort("wiki", made, replicas)];
+        expect(result).toMatchObject({ succeeded: false, outcome: INSTALL_OUTCOMES.servicesMissing("wiki", missing) });
+      });
+
+      it("is running once both are there", async () => {
+        scaled(2);
+        upCount = () => 2;
+
+        expect(await own().install(run(null), report)).toMatchObject({ succeeded: true });
+      });
+
+      it("is shown before the install as the two containers it will be, and as none when scaled to none", async () => {
+        scaled(2);
+        expect((await own().check(run(null))).plan?.containers).toEqual(["wiki-wiki-1", "wiki-wiki-2"]);
+
+        resolved = { services: { wiki: { image: "wiki:2" }, spare: { image: "wiki:2", deploy: { replicas: 0 } } } };
+        expect((await own().check(run(null))).plan?.containers).toEqual(["wiki-wiki-1"]);
+      });
+    });
+
     it("is not running when its files start nothing", async () => {
       resolved = { services: { wiki: { image: "wiki:2", deploy: { replicas: 0 } } } };
       const result = await own().install(run(null), report);
@@ -252,6 +333,31 @@ describe("a second try at an install of a person's own files", () => {
   it("goes ahead when that install stopped before writing anything", async () => {
     expect((await own().install(run(RETRY), report)).succeeded).toBe(true);
     expect(readFileSync(join(folder, ENV_FILE), "utf8")).toBe(ENV);
+  });
+
+  // FIX-105: the host's own check reads the files as the page does.
+  describe("held to what its files really ask for", () => {
+    const commented = (rest: string) =>
+      `services: # example: |\n  # $TAG is a comment here\n  wiki:\n    image: wiki:2\n${rest}`;
+
+    it("installs files whose comment ends in a pipe, though the comment under it names a variable", async () => {
+      const result = await own().install(run(null, { compose: commented(""), env: "" }), report);
+
+      expect(result.succeeded, result.outcome).toBe(true);
+      expect(ups).toBe(1);
+    });
+
+    it("still refuses a variable the files really use and no setting gives, writing and starting nothing", async () => {
+      const uses = commented("    environment:\n      TOKEN: ${TOKEN}\n");
+
+      const result = await own().install(run(null, { compose: uses, env: "" }), report);
+
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toContain("TOKEN");
+      expect(result.outcome).not.toContain("TAG");
+      expect(ups).toBe(0);
+      expect(existsSync(join(folder, COMPOSE_FILE))).toBe(false);
+    });
   });
 
   it("still refuses an existing folder when it is no retry", async () => {

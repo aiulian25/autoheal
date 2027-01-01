@@ -24,7 +24,7 @@ import { bringUnderListHeader } from "../container-motion.js";
 import { ComposePanel, stackDriftKey, useStackJob } from "./compose-panel.js";
 import { StackDriftPanel } from "./stack-drift.js";
 import type { StackDriftView } from "../../../src/shared/stacks.js";
-import { isWaiting } from "./container-actions.js";
+import { JobProblem, isWaiting } from "./container-actions.js";
 import { StackLogsPanel, StackRemovePanel, StackUpdatePanel } from "./stack-panels.js";
 
 const text = TEXT.hostContainers.stack;
@@ -247,6 +247,7 @@ export function StackHead({
             {job.outcome}
           </span>
         )}
+        <JobProblem job={null} lost={stackJob.lost} />
         <ErrorNotice error={start.error ?? stackJob.start.error} />
       </div>
       {asking !== null && !busy && (

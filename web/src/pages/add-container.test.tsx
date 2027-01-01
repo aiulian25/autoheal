@@ -362,6 +362,39 @@ describe("the checks that let it install", () => {
     expect(installButton().disabled).toBe(true);
   });
 
+  // FIX-159: the same choice made again is another asking, and only the newest one's answer counts.
+  it("takes no check made for an earlier choice though the same choice was made again since", async () => {
+    await toReady();
+    const waiting = heldChecks();
+    fireEvent.click(screen.getByRole("button", { name: /^Always/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Never/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Always/ }));
+    await waitFor(() => expect(waiting).toHaveLength(3));
+
+    // The newest says no; then the first, for the very same choice, says yes, late.
+    waiting[2]!(checked([wrong]));
+    expect(await screen.findByText(wrong.detail)).toBeTruthy();
+    waiting[0]!(checked([...okChecks]));
+    waiting[1]!(checked([...okChecks]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(screen.getByText(wrong.detail)).toBeTruthy();
+    expect(installButton().disabled).toBe(true);
+  });
+
+  it("holds Install back from the moment a choice is made until that choice's own check answers", async () => {
+    await toReady();
+    expect(installButton().disabled).toBe(false);
+    const waiting = heldChecks();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Always/ }));
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    expect(installButton().disabled).toBe(true);
+
+    waiting[0]!(checked([...okChecks]));
+    await waitFor(() => expect(installButton().disabled).toBe(false));
+  });
+
   it("holds Install back when its check cannot be had, until one passes", async () => {
     await toReady();
     expect(installButton().disabled).toBe(false);
@@ -509,6 +542,62 @@ describe("an answer that arrives after the dialog was closed", () => {
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
     expect((screen.getByRole("textbox", { name: "An app or an image" }) as HTMLTextAreaElement).value).toBe("");
   });
+});
+
+// FIX-218: an accepted job whose status cannot be read has an outcome nobody knows, which is said.
+describe("an install whose status cannot be read after the host accepted it", () => {
+  const LOST = /Autoheal could not look at this action again/;
+  // Every read of a job's status answers with this status until let go; nothing else is touched.
+  const statusReadsFail = (status: number) => {
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    const outage = { on: true, reads: 0 };
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const isStatusRead = /^\/api\/jobs\/[^/?]+$/.test(String(url)) && init?.method !== "POST";
+      if (!isStatusRead || !outage.on) return answering(url, init);
+      outage.reads += 1;
+      return new Response(JSON.stringify({ error: "unavailable" }), { status });
+    });
+    return outage;
+  };
+  const installsAsked = () => sent.filter(({ url }) => url === INSTALL);
+  const slow = { timeout: 8_000 };
+
+  it.each([404, 503])(
+    "says its outcome is not known on HTTP %i, asks for it once, and shows how it went once it can",
+    async (status) => {
+      await toReady();
+      const outage = statusReadsFail(status);
+      fireEvent.click(screen.getByRole("button", { name: "Install" }));
+
+      expect(await screen.findByText(LOST, {}, slow)).toBeTruthy();
+      await waitFor(() => expect(outage.reads).toBeGreaterThan(1), slow);
+      expect(installsAsked()).toHaveLength(1);
+
+      jobs = [job({ status: "succeeded", outcome: "new is running." })];
+      outage.on = false;
+      expect(await screen.findByText("✓ new is running", {}, slow)).toBeTruthy();
+      expect(screen.queryByText(LOST)).toBeNull();
+      expect(installsAsked()).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it("says the same of a removal that was accepted, and asks for it once", async () => {
+    await toReady();
+    jobs = [job({ status: "failed", outcome: "new started, but it stopped.", output: null })];
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await screen.findByText("✕ new did not start properly");
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    const UNDO = apiPath(API_ROUTES.hostInstallUndo, { hostId: "h1" });
+    answers[UNDO] = job({ id: "undo-1", status: "pending" });
+    const outage = statusReadsFail(503);
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep its data" }));
+
+    expect(await screen.findByText(LOST, {}, slow)).toBeTruthy();
+    await waitFor(() => expect(outage.reads).toBeGreaterThan(1), slow);
+    expect(sent.filter(({ url }) => url === UNDO)).toHaveLength(1);
+  }, 20_000);
 });
 
 it("says what went wrong in its own words, then offers Undo, which asks about the data", async () => {

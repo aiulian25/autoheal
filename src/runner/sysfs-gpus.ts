@@ -61,6 +61,8 @@ export function marketName(listed: string) {
  */
 export class SysfsGpus {
   private readonly names = new Map<string, string>();
+  // Which card each slot held at the last look: what is kept by slot is that card's, and no other's.
+  private readonly held = new Map<string, string>();
   // Per card, what its idle counters said last.
   private readonly idle = new Map<string, { at: number; counters: Map<string, number> }>();
 
@@ -84,7 +86,21 @@ export class SysfsGpus {
       .filter((card) => card !== null)
       .sort((left, right) => left.slot.localeCompare(right.slot))
       .slice(0, GPU_LIMIT);
+    this.forgetReplaced(known);
     return Promise.all(known.map((card) => this.reading(card)));
+  }
+
+  // A slot left empty, or holding another vendor's, model's or driver's card than it did, starts afresh: the name and
+  // the idle counters kept for it were the card's before. The same card keeps both, so its busy share goes on.
+  private forgetReplaced(cards: readonly Card[]) {
+    const now = new Map(cards.map((card) => [card.slot, `${card.vendor}:${card.device}:${card.driver}`]));
+    for (const [slot, identity] of this.held) {
+      if (now.get(slot) === identity) continue;
+      this.names.delete(slot);
+      this.idle.delete(slot);
+    }
+    this.held.clear();
+    for (const [slot, identity] of now) this.held.set(slot, identity);
   }
 
   private text(...path: string[]) {

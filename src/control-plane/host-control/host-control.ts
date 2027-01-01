@@ -23,7 +23,7 @@ import {
 } from "../../shared/constants.js";
 import { imageRepository } from "../../shared/image-reference.js";
 import type { WallClock } from "../../shared/time-zones.js";
-import { windowOnDay, YESTERDAY } from "../host-packages/host-packages-service.js";
+import { windowOnDay, windowReadsOpenFrom, YESTERDAY } from "../host-packages/host-packages-service.js";
 
 /** A container's own answers, once someone changed them on its host's page. */
 export interface SavedControl {
@@ -157,14 +157,20 @@ export function cleanupWindowAt(
 ): CleanupWindow | null {
   for (let offset = YESTERDAY; offset < IMAGE_CLEANUP_LOOKAHEAD_DAYS; offset += 1) {
     const { day, opensAt, closesAt } = windowOnDay(offset, timeZone, window, now);
-    if (closesAt > now && cleansOn(cleanup, day, Math.max(opensAt, now), lastDoneAt)) {
+    // A window the clocks jump right over that night is no window: the schedule's next day is the next real one.
+    const opens = closesAt > opensAt;
+    if (opens && closesAt > now && cleansOn(cleanup, day, Math.max(opensAt, now), lastDoneAt)) {
       return { opensAt, closesAt };
     }
   }
   return null;
 }
 
-/** When the next clean-up starts: the opening of that window, or now while it is open. Null when the schedule is off. */
+/**
+ * When the next clean-up starts: the opening of that window, or now while it is open and the host's clock reads inside
+ * it; between the two readings of a window a clock change repeats, the second reading's opening. Null when the
+ * schedule is off.
+ */
 export function nextCleanupAt(
   cleanup: ImageCleanup,
   lastDoneAt: number | null,
@@ -173,7 +179,10 @@ export function nextCleanupAt(
   now: number,
 ): number | null {
   const next = cleanupWindowAt(cleanup, lastDoneAt, timeZone, window, now);
-  return next === null ? null : Math.max(next.opensAt, now);
+  if (next === null) return null;
+  const eligibleAt = windowReadsOpenFrom(window, timeZone, Math.max(next.opensAt, now), next.closesAt);
+  if (eligibleAt !== null) return eligibleAt;
+  return cleanupWindowAt(cleanup, lastDoneAt, timeZone, window, next.closesAt)?.opensAt ?? null;
 }
 
 /**
@@ -188,7 +197,8 @@ export function lastClosedCleanupWindow(
 ): CleanupWindow | null {
   for (let offset = 0; offset >= -IMAGE_CLEANUP_LOOKBACK_DAYS; offset -= 1) {
     const { day, opensAt, closesAt } = windowOnDay(offset, timeZone, window, now);
-    if (closesAt <= now && cleansOn(cleanup, day, opensAt, null)) {
+    // One the clocks jumped right over never opened: nothing was missed in it.
+    if (closesAt > opensAt && closesAt <= now && cleansOn(cleanup, day, opensAt, null)) {
       return { opensAt, closesAt };
     }
   }

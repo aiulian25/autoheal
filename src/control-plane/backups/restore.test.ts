@@ -19,13 +19,19 @@ import {
   API_ROUTES,
   apiPath,
   type BackupView,
+  type CreatedWidgetKeyView,
   type EnrolledHostView,
   type HostView,
   type RestorePreviewView,
   type RestoreResultView,
+  STORED_SECRET_KIND,
 } from "../../shared/api.js";
 import { APPLICATION_BACKUP_FAILURE } from "../../shared/application-backups.js";
 import {
+  BACKUP_ORIGIN,
+  BACKUP_RETENTION_COUNT,
+  type BackupOrigin,
+  JARVIS_KEY_SCOPE,
   RESTORE_JOURNAL_FILE,
   RESTORE_MESSAGES,
   RESTORE_PHASE,
@@ -34,6 +40,7 @@ import {
   ROLLBACK_SUFFIX,
   SET_ASIDE_KEPT_MILLISECONDS,
   SQLITE_WAL_SUFFIX,
+  WIDGET_KEY_SCOPE,
 } from "../../shared/constants.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { AuditLog } from "../audit/audit-log.js";
@@ -41,7 +48,7 @@ import { SessionStore } from "../auth/sessions.js";
 import { DatabaseHandle } from "../database/connection.js";
 import { identityMigration } from "../database/migrations/0001-identity.js";
 import { RetentionSweep } from "../database/retention-sweep.js";
-import { hosts, incidents, jobs, users, workItems } from "../database/schema.js";
+import { hosts, incidents, jobs, users, widgetKeys, workItems } from "../database/schema.js";
 import { SecretBox } from "../database/secret-box.js";
 import { encryptBackup } from "./backup-crypto.js";
 import { RestoreJournal } from "./restore-journal.js";
@@ -63,6 +70,11 @@ const databaseFile = () => join(mkdtempSync(join(tmpdir(), "autoheal-restore-"))
 const SEED = "JBSWY3DPEHPK3PXP";
 const ADD_ENROLLED_ADMIN =
   "INSERT INTO users (id, username, password_hash, role, created_at, totp_secret, totp_enabled) VALUES (?, ?, 'hash', 'admin', 0, ?, 1)";
+
+// An application backup's key as Autoheal keeps it: a restore refuses a backup whose keys its passphrase cannot open.
+const SEALED_BACKUP_KEY = Buffer.from(
+  await encryptBackup(Buffer.from("AGE-SECRET-KEY-1"), TEST_BACKUP_PASSPHRASE),
+).toString("base64");
 
 function sqliteBytes(build: (database: Database.Database) => void): Buffer {
   const path = join(mkdtempSync(join(tmpdir(), "autoheal-crafted-")), "crafted.sqlite");
@@ -340,6 +352,47 @@ describe("restore", () => {
       expect(database().select().from(hosts).where(eq(hosts.id, revoked.id)).get()!.label).toBe(freedName);
     });
 
+    // FIX-249: read-only keys, of every scope, stay as they are now, as runners do.
+    const newKey = async (name: string) =>
+      (await admin.post(API_ROUTES.widgetKeys, { name, scope: WIDGET_KEY_SCOPE.widget })).json<CreatedWidgetKeyView>();
+    const jarvisKey = () => controlPlane.services.widgetKeysService.create(keyActor(), "Jarvis", JARVIS_KEY_SCOPE);
+    const keyActor = () => ({
+      userId: database().select().from(users).get()!.id,
+      username: "admin",
+      ip: "127.0.0.1",
+      requestId: "test",
+    });
+    const opens = (secret: string, scope: typeof WIDGET_KEY_SCOPE.widget | typeof JARVIS_KEY_SCOPE) =>
+      controlPlane.services.widgetKeysService.authenticate(secret, scope);
+
+    it("keeps a read-only key revoked since the backup revoked, and one made since working, Jarvis's too", async () => {
+      const revoked = await newKey("Homepage");
+      const jarvis = jarvisKey();
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      await admin.delete(apiPath(API_ROUTES.widgetKey, { keyId: revoked.key.id }));
+      controlPlane.services.widgetKeysService.revoke(keyActor(), jarvis.key.id);
+      const made = await newKey("Dashboard");
+
+      await restore(backup);
+
+      expect(opens(revoked.secret, WIDGET_KEY_SCOPE.widget)).toBe(false);
+      expect(opens(jarvis.secret, JARVIS_KEY_SCOPE)).toBe(false);
+      expect(opens(made.secret, WIDGET_KEY_SCOPE.widget)).toBe(true);
+      const listed = controlPlane.services.widgetKeysService.list().map(({ name }) => name);
+      expect(listed).toEqual(["Dashboard"]);
+    });
+
+    it("lets a read-only key only another installation's backup has work as that backup says", async () => {
+      const elsewhere = await newKey("Homepage");
+      const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
+      // As if the backup came from another installation: this one has never known the key.
+      database().delete(widgetKeys).where(eq(widgetKeys.id, elsewhere.key.id)).run();
+
+      await restore(backup);
+
+      expect(opens(elsewhere.secret, WIDGET_KEY_SCOPE.widget)).toBe(true);
+    });
+
     it("lets a host this installation does not know in with the backup's token, and says so first", async () => {
       const elsewhere = await enroll("Cedar");
       const token = runnerTokenOf(elsewhere);
@@ -376,9 +429,9 @@ describe("restore", () => {
         .run(id, plan, hostId, status, id, now);
     sqlite
       .prepare(
-        "INSERT INTO application_backup_artifacts(id,plan_id,host_id,capture_run_id,key_ciphertext,recipient,status,created_at) VALUES(?,?,?,?,'encrypted-private-key','public-recipient','ready',?)",
+        "INSERT INTO application_backup_artifacts(id,plan_id,host_id,capture_run_id,key_ciphertext,recipient,status,created_at) VALUES(?,?,?,?,?,'public-recipient','ready',?)",
       )
-      .run(artifact, plan, hostId, running, now);
+      .run(artifact, plan, hostId, running, SEALED_BACKUP_KEY, now);
     sqlite
       .prepare("INSERT INTO rollouts VALUES(?,?,?,?)")
       .run(
@@ -402,7 +455,7 @@ describe("restore", () => {
     );
     expect(
       sqlite.prepare("SELECT key_ciphertext FROM application_backup_artifacts WHERE id=?").get(ids.artifact),
-    ).toEqual({ key_ciphertext: "encrypted-private-key" });
+    ).toEqual({ key_ciphertext: SEALED_BACKUP_KEY });
     const rollout = sqlite.prepare("SELECT state_json FROM rollouts WHERE id=?").get(ids.rollout) as {
       state_json: string;
     };
@@ -532,6 +585,64 @@ describe("restore", () => {
     expect((await admin.get(API_ROUTES.hosts)).statusCode).toBe(200);
   });
 
+  // FIX-260: each kind of backup is kept by its own count, and a restore never prunes the file it restores from.
+  describe("the backups kept", () => {
+    const backupsHere = async () => controlPlane.services.backupService.list();
+    const make = async (origin: BackupOrigin, count: number) => {
+      const made: string[] = [];
+      for (let index = 0; index < count; index += 1) {
+        controlPlane.clock.now += 60_000;
+        made.push((await controlPlane.services.backupService.create(origin, null)).fileName);
+      }
+      return made;
+    };
+    const restoreOf = async (fileName: string) => {
+      const owner = database().select().from(users).get()!;
+      const actor = { userId: owner.id, username: owner.username, ip: "127.0.0.1", requestId: "test" };
+      const { restoreService } = controlPlane.services;
+      controlPlane.clock.now += 60_000;
+      const preview = await restoreService.prepareStored(actor, fileName);
+      return restoreService.confirm(actor, preview.restoreId);
+    };
+
+    it("restores the oldest of fourteen nightly backups twice, keeping it and both safety backups", async () => {
+      const nightly = await make(BACKUP_ORIGIN.scheduled, BACKUP_RETENTION_COUNT);
+      const oldest = nightly[0]!;
+
+      const first = await restoreOf(oldest);
+      const second = await restoreOf(oldest);
+
+      const kept = (await backupsHere()).map(({ fileName }) => fileName);
+      expect(kept).toContain(oldest);
+      expect(kept).toEqual(expect.arrayContaining([first.safetyBackup, second.safetyBackup, ...nightly]));
+    });
+
+    it("lets a person's own backups beyond the count push out only their own oldest", async () => {
+      const nightly = await make(BACKUP_ORIGIN.scheduled, 3);
+      const { safetyBackup } = await restoreOf(nightly[0]!);
+      const manual = await make(BACKUP_ORIGIN.manual, BACKUP_RETENTION_COUNT + 2);
+
+      const kept = (await backupsHere()).map(({ fileName }) => fileName);
+      expect(kept).toEqual(expect.arrayContaining([...nightly, safetyBackup, ...manual.slice(2)]));
+      expect(kept).not.toContain(manual[0]);
+      expect(kept).not.toContain(manual[1]);
+    });
+
+    it("never prunes a backup under review, though it is the oldest of its kind", async () => {
+      const nightly = await make(BACKUP_ORIGIN.scheduled, BACKUP_RETENTION_COUNT);
+      const owner = database().select().from(users).get()!;
+      const actor = { userId: owner.id, username: owner.username, ip: "127.0.0.1", requestId: "test" };
+      await controlPlane.services.restoreService.prepareStored(actor, nightly[0]!);
+
+      await make(BACKUP_ORIGIN.scheduled, 1);
+
+      const kept = (await backupsHere()).map(({ fileName }) => fileName);
+      // Kept beside the fourteen newest while it is under review.
+      expect(kept).toContain(nightly[0]);
+      expect(kept).toHaveLength(BACKUP_RETENTION_COUNT + 1);
+    });
+  });
+
   it("keeps one restore in preparation per person", async () => {
     const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
     const prepare = async () =>
@@ -645,7 +756,37 @@ describe("restore", () => {
       });
       const refused = await upload(await encryptBackup(crafted, TEST_BACKUP_PASSPHRASE));
       expect(refused.statusCode).toBe(422);
-      expect(refused.json()).toEqual({ error: "backup_secrets_unreadable" });
+      expect(refused.json()).toEqual({
+        error: "backup_secrets_unreadable",
+        kinds: [{ kind: STORED_SECRET_KIND.authenticator, count: 1 }],
+      });
+      expect(usernames()).toEqual(["admin"]);
+    });
+
+    // FIX-247: a backup whose sign-in codes open, but whose registry passwords and backup keys do not.
+    it("is refused, saying which kinds, when another passphrase sealed only its other values", async () => {
+      const otherPassphrase = "another-backup-passphrase-0123456789abcdef";
+      const foreignKey = Buffer.from(await encryptBackup(Buffer.from("AGE-SECRET-KEY-1"), otherPassphrase));
+      const crafted = sqliteBytes((sqlite) => {
+        sqlite.exec(identityMigration.sql);
+        sqlite.pragma("user_version = 1");
+        sqlite.exec("CREATE TABLE registry_credentials (id TEXT, sealed_password TEXT NOT NULL)");
+        sqlite.exec("CREATE TABLE application_backup_artifacts (id TEXT, key_ciphertext TEXT, status TEXT)");
+        const foreign = SecretBox.fromPassphrase(otherPassphrase).seal("registry-password");
+        sqlite.prepare("INSERT INTO registry_credentials VALUES ('r1', ?)").run(foreign);
+        sqlite
+          .prepare("INSERT INTO application_backup_artifacts VALUES ('a1', ?, 'ready')")
+          .run(foreignKey.toString("base64"));
+      });
+      const refused = await upload(await encryptBackup(crafted, TEST_BACKUP_PASSPHRASE));
+      expect(refused.statusCode).toBe(422);
+      expect(refused.json()).toEqual({
+        error: "backup_secrets_unreadable",
+        kinds: [
+          { kind: STORED_SECRET_KIND.registry, count: 1 },
+          { kind: STORED_SECRET_KIND.applicationBackupKey, count: 1 },
+        ],
+      });
       expect(usernames()).toEqual(["admin"]);
     });
 
@@ -821,10 +962,16 @@ describe("restore", () => {
 
   describe("who may act as each host, on a command-line restore", () => {
     // The fleet with its backup made, then the control plane stopped, as the command runs.
-    const stoppedAfterBackup = async (sinceBackup: (hostId: string) => Promise<unknown>) => {
+    // `beforeBackup` may hand back what to do after it too.
+    const stoppedAfterBackup = async (
+      sinceBackup: (hostId: string) => Promise<unknown>,
+      beforeBackup: () => Promise<() => Promise<unknown>> = async () => async () => undefined,
+    ) => {
       const { host } = await seedFleet();
+      const after = await beforeBackup();
       const backup = (await admin.post(API_ROUTES.backups)).json<BackupView>();
       await sinceBackup(host.id);
+      await after();
       const databasePath = controlPlane.services.databaseHandle.path;
       await controlPlane.app.close();
       controlPlane.services.databaseHandle.close();
@@ -859,6 +1006,33 @@ describe("restore", () => {
 
       expect(statusAfter(databasePath, hostId)).toBe("revoked");
       controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+    });
+
+    it("keeps a read-only key revoked since the backup revoked", async () => {
+      let secret = "";
+      const { databasePath, backupPath } = await stoppedAfterBackup(
+        async () => undefined,
+        async () => {
+          const created = (
+            await admin.post(API_ROUTES.widgetKeys, { name: "Homepage", scope: WIDGET_KEY_SCOPE.widget })
+          ).json<CreatedWidgetKeyView>();
+          secret = created.secret;
+          return async () => admin.delete(apiPath(API_ROUTES.widgetKey, { keyId: created.key.id }));
+        },
+      );
+
+      await restoreFromCommandLine(databasePath, backupPath);
+
+      controlPlane = await startTestControlPlane({ databasePath: databaseFile() });
+      const restored = new DatabaseHandle(databasePath);
+      try {
+        const keys = restored.database.select().from(widgetKeys).all();
+        expect(keys).toHaveLength(1);
+        expect(keys[0]!.revokedAt).not.toBeNull();
+        expect(secret).not.toBe("");
+      } finally {
+        restored.close();
+      }
     });
 
     it("says so when the database it replaces cannot say who may act as each host now", async () => {

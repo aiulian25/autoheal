@@ -559,6 +559,65 @@ describe("what each host's page lets Autoheal do on its own", () => {
       expect((await takeWork()).filter(({ action }) => action === "prune_images")).toEqual([]);
     });
 
+    // FIX-115: what the page names as next is a moment the scheduler acts at.
+    describe("where a clock change falls on the window", () => {
+      const narrowWindow = async () => {
+        await admin.put(API_ROUTES.hostUpdateSettings, {
+          securityInWindow: true,
+          windowStart: "01:30",
+          windowEnd: "01:45",
+        });
+        await admin.put(apiPath(API_ROUTES.hostControl, { hostId }), { imageCleanup: "weekly" });
+      };
+      // Sunday 25 October 2026 in Lisbon: 01:30 to 01:45 comes at 00:30 and again at 01:30 UTC.
+      const utc = (hour: number, minute: number) => Date.UTC(2026, 9, 25, hour, minute);
+
+      it("names the second opening between the two readings of a window the clocks repeat, and runs then", async () => {
+        await narrowWindow();
+        // 01:50 on the host's clock, past the first reading.
+        expect(await attemptAt(utc(0, 50))).toEqual([]);
+        expect(view().nextCleanupAt).toBe(utc(1, 30));
+        // 01:10 on the host's clock, before the second.
+        expect(await attemptAt(utc(1, 10))).toEqual([]);
+        expect(view().nextCleanupAt).toBe(utc(1, 30));
+
+        expect(await attemptAt(utc(1, 30))).toHaveLength(1);
+      });
+
+      it("holds a second try that falls between the readings until the second opening, within the one night's tries", async () => {
+        await narrowWindow();
+        const [first] = await attemptAt(utc(0, 40));
+        await answerJob(first!.id, false, FELL_SHORT);
+        // Its pause ends at 01:00 UTC, when the host's clock reads 01:00: not in the window.
+        expect(view().nextCleanupAt).toBe(utc(1, 30));
+        expect(await attemptAt(utc(1, 5))).toEqual([]);
+        expect(view().nextCleanupAt).toBe(utc(1, 30));
+
+        const [second] = await attemptAt(utc(1, 30));
+        expect(second).toMatchObject({ action: "prune_images" });
+        await answerJob(second!.id, false, FELL_SHORT);
+        // A third would come after the last close: next Sunday, and the two readings counted as one night.
+        expect(view().nextCleanupAt).toBe(Date.UTC(2026, 10, 1, 1, 30));
+        expect(await attemptAt(utc(1, 44))).toEqual([]);
+        controlPlane.clock.now = utc(1, 46);
+        expect(view().missedCleanup).toMatchObject({ opensAt: utc(0, 30), attempts: 2 });
+      });
+
+      // Sunday 28 March 2027: the clocks jump from 01:00 to 02:00 at 01:00 UTC, over all of 01:30 to 01:45.
+      it("names the next real Sunday where the clocks jump over this one's window, runs nothing, and calls nothing missed", async () => {
+        await narrowWindow();
+        const nextSunday = Date.UTC(2027, 3, 4, 0, 30);
+
+        expect(await attemptAt(Date.UTC(2027, 2, 28, 0, 59))).toEqual([]);
+        expect(view().nextCleanupAt).toBe(nextSunday);
+        expect(await attemptAt(Date.UTC(2027, 2, 28, 1, 0))).toEqual([]);
+        expect(await attemptAt(Date.UTC(2027, 2, 28, 1, 40))).toEqual([]);
+        expect(view()).toMatchObject({ nextCleanupAt: nextSunday, missedCleanup: null });
+
+        expect(await attemptAt(nextSunday)).toHaveLength(1);
+      });
+    });
+
     it("runs in the window the page names when that window runs past midnight", async () => {
       await admin.put(API_ROUTES.hostUpdateSettings, {
         securityInWindow: true,

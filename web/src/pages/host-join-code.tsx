@@ -36,6 +36,7 @@ export function JoinCodeCard({ host }: { host: HostView }) {
           <p className="small">{text.paste(host.label, timeOfDay(made.joinCodeExpiresAt))}</p>
           <CommandBlock command={made.rejoinCommand} />
           <p className="small muted">{text.nas}</p>
+          <CommandBlock command={made.nasRejoinCommand} />
         </div>
       )}
       <ErrorNotice error={make.error} />

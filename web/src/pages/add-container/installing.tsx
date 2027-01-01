@@ -4,7 +4,7 @@ import { type HostView, type JobView } from "../../../../src/shared/api.js";
 import { JOB_STATUS } from "../../../../src/shared/constants.js";
 import { type InstallDraft } from "../../../../src/shared/install.js";
 import { CopyButton, PlainText } from "../../components/common.js";
-import { isWaiting } from "../../components/container-actions.js";
+import { JobProblem, isWaiting } from "../../components/container-actions.js";
 import { Progress } from "../../components/install-progress.js";
 import { TakeAway, useInstallJob } from "../../components/take-away.js";
 import { TEXT } from "../../constants.js";
@@ -24,7 +24,8 @@ export function Installing({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const job = useInstallJob(started)!;
+  const followed = useInstallJob(started);
+  const job = followed.job!;
   const { spec } = draft;
   const waiting = isWaiting(job);
   useEffect(() => {
@@ -36,6 +37,7 @@ export function Installing({
         <h2>{text.installingTitle(spec.name, host.label)}</h2>
         <div className="connect-host-body install-body">
           <Progress job={job} />
+          <JobProblem job={null} lost={followed.lost} />
           <p className="small muted">{text.canClose}</p>
         </div>
         <div className="connect-host-foot">

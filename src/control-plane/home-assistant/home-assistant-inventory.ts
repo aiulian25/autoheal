@@ -1,6 +1,7 @@
 import type { HomeAssistantSettings } from "../../config/shared-settings.js";
 import type { HomeAssistantSummaryView, HomeAssistantView } from "../../shared/api.js";
 import {
+  ENTITY_STATES,
   HOME_ASSISTANT_FIRST_RETRY_MILLISECONDS,
   HOME_ASSISTANT_LONGEST_RETRY_MILLISECONDS,
   HOME_ASSISTANT_MESSAGES,
@@ -27,6 +28,7 @@ import {
 } from "./home-assistant-entries.js";
 import {
   countUnavailable,
+  isSafetyAlarm,
   safetyDevices,
   summaryOf,
   systemOf,
@@ -47,6 +49,9 @@ const DEFAULT_TIMING: HomeAssistantTiming = {
   registryRefreshMilliseconds: HOME_ASSISTANT_REGISTRY_REFRESH_MILLISECONDS,
   registrySettleMilliseconds: HOME_ASSISTANT_REGISTRY_SETTLE_MILLISECONDS,
 };
+
+// The last a sensor said, with its reading taken away: what it is, and that nothing is known of it now.
+const unreadOf = (last: StateEntry): StateEntry => ({ ...last, state: ENTITY_STATES.unknown });
 
 /**
  * A live copy of what Home Assistant knows: its registries, read again soon after HA says one changed (and every
@@ -157,6 +162,11 @@ export class HomeAssistantInventory {
     return this.connected;
   }
 
+  /** The devices Home Assistant has, turned on, by id: one not among them is gone, not merely unread. */
+  deviceIds(): ReadonlySet<string> {
+    return new Set(this.devices.filter((device) => device.disabled_by === null).map((device) => device.id));
+  }
+
   facts(): HomeFacts {
     return { areas: this.areas, devices: this.devices, entities: this.entities, states: this.states };
   }
@@ -184,7 +194,12 @@ export class HomeAssistantInventory {
       this.readRegistries(),
       this.client.list(HOME_ASSISTANT_READ_COMMANDS.states, stateEntrySchema),
     ]);
+    const before = this.states;
     this.states = new Map(states.map((state) => [state.entity_id, state]));
+    // An alarm sensor read before and not in this list has no reading now, which is not the same as being quiet.
+    for (const [entityId, last] of before) {
+      if (!this.states.has(entityId) && isSafetyAlarm(last)) this.states.set(entityId, unreadOf(last));
+    }
     states.forEach((state) => this.passOn(state));
   }
 
@@ -232,7 +247,11 @@ export class HomeAssistantInventory {
   /** False, changing nothing, where it would keep the state of more entities than the limit. */
   private apply(change: StateChange): boolean {
     if (change.new_state === null) {
-      this.states.delete(change.entity_id);
+      const last = this.states.get(change.entity_id);
+      // An alarm's own sensor leaving the state list is no word that it is quiet: kept, as not read. Its device still
+      // shows only while Home Assistant has the sensor turned on, so one truly removed goes with its registry entry.
+      if (last !== undefined && isSafetyAlarm(last)) this.states.set(change.entity_id, unreadOf(last));
+      else this.states.delete(change.entity_id);
       return true;
     }
     const isNew = !this.states.has(change.entity_id);
@@ -279,6 +298,10 @@ export class HomeAssistantInventory {
 export class HomeAssistantConnection {
   connected(): boolean {
     return this.inventory?.isConnected() ?? false;
+  }
+
+  deviceIds(): ReadonlySet<string> | null {
+    return this.inventory?.deviceIds() ?? null;
   }
 
   facts(): HomeFacts | null {

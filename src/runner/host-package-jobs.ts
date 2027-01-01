@@ -1,4 +1,5 @@
 import type { ShutdownJournal } from "./shutdown-journal.js";
+import { verbFits } from "../host-helper/package-units.js";
 import { join } from "node:path";
 import { z } from "zod";
 import { helperReportSchema, type HelperReport } from "../host-helper/helper-report.js";
@@ -32,11 +33,13 @@ import {
   JOB_OUTPUT_CHARACTERS,
   MICROSECONDS_PER_MILLISECOND,
   OUTCOME_TEXT_LIMIT,
+  RUNNER_BODY_LIMIT_BYTES,
   REBOOT_REFUSED_EXIT,
   type HostPackageManager,
   type HostPackagesSetting,
   type HostPackageVerb,
   RESTART_POLICY_NONE,
+  REBOOT_DESPITE_HALF_INSTALLED,
 } from "../shared/constants.js";
 import { describeError } from "../shared/errors.js";
 import { restartPolicyOf } from "./incident-report.js";
@@ -58,7 +61,7 @@ export type PackageUnitStarter = (
 
 export interface HostPackageJobsDependencies {
   applicationRecoveryPending?: () => boolean;
-  journal?: Pick<ShutdownJournal, "run" | "delegate">;
+  journal?: Pick<ShutdownJournal, "run" | "delegate"> & Partial<Pick<ShutdownJournal, "handedOver">>;
   // Absent on a host without Docker: there are no containers to watch come back after an upgrade.
   docker?: Pick<DockerClient, "inspect" | "create" | "start" | "remove" | "logs" | "containerSummaries"> &
     // Where what ran before a run is kept; absent in a caller from before it, which then keeps it in memory alone.
@@ -119,12 +122,33 @@ function reportIn(printed: string): HelperReport {
   return { outcome: HOST_HELPER_OUTCOME.failed, reason: printed.trim().slice(0, ERROR_TEXT_LIMIT) };
 }
 
+// What a result may weigh as it is sent, under what the control plane takes, with room for what wraps it.
+const REPORT_ROOM_BYTES = RUNNER_BODY_LIMIT_BYTES - 16 * 1024;
+const weighs = (result: JobResult) => Buffer.byteLength(JSON.stringify(result));
+const withoutSummaries = (check: NonNullable<JobResult["packages"]>): NonNullable<JobResult["packages"]> => ({
+  ...check,
+  upgradable: check.upgradable.map(({ summary: _summary, ...rest }) => rest),
+  keptBack: check.keptBack.map(({ summary: _summary, ...rest }) => rest),
+});
+/**
+ * A result as it can be delivered: whole where it fits; a check's lists without their one-line descriptions where
+ * that makes it fit, every package still named; otherwise a failure saying it was too large, never a list cut short.
+ */
+export function fitted(result: JobResult): JobResult {
+  if (weighs(result) <= REPORT_ROOM_BYTES) return result;
+  const lean = result.packages === undefined ? result : { ...result, packages: withoutSummaries(result.packages) };
+  if (weighs(lean) <= REPORT_ROOM_BYTES) return lean;
+  return { succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.tooLargeToReport, output: null };
+}
+
 // The names of the containers that ran before a run, each with the container it named then.
 type RunningBefore = ReadonlyMap<string, string>;
 const NONE_RUNNING: RunningBefore = new Map();
 const rememberedSchema = z.array(z.tuple([z.string(), z.string()])).max(HOST_PACKAGE_RUNNING.containersLimit);
 // A reboot takes every container down with the host, and a check changes nothing: neither leaves one missing.
-const watchesContainers = (verb: HostPackageVerb) => verb !== HOST_PACKAGE_VERB.check && !isPowerVerb(verb);
+// A check reads the host's packages, with or without refreshing its lists first; it changes nothing.
+const isCheckVerb = (verb: HostPackageVerb) => verb === HOST_PACKAGE_VERB.check || verb === HOST_PACKAGE_VERB.rescan;
+const watchesContainers = (verb: HostPackageVerb) => !isCheckVerb(verb) && !isPowerVerb(verb);
 function safeJson(text: string | undefined): unknown {
   try {
     return JSON.parse(text ?? "");
@@ -162,7 +186,7 @@ export class HostPackageJobs {
 
   private async runJob(job: HostJob): Promise<JobResult> {
     const { guard, progress } = this.dependencies;
-    const changing = HOST_PACKAGE_JOB_VERBS[job.action] !== HOST_PACKAGE_VERB.check;
+    const changing = !isCheckVerb(HOST_PACKAGE_JOB_VERBS[job.action]);
     let queued = false;
     const result = await guard.operations
       .host(
@@ -201,6 +225,9 @@ export class HostPackageJobs {
     const { manager } = await packageSupport((file) => join(hostRoot, file), this.files);
     const directory = join(hostRoot, HOST_PACKAGE_LOG_DIRECTORY);
     const logs = manager === null ? [] : await this.files.list(directory);
+    // A log alone says a run happened, not that it is still owed anything: only one handed over and not yet ended on
+    // record may have its containers started again. A caller with no such record keeps to what was written down.
+    const outstanding = (await this.dependencies.journal?.handedOver?.()) ?? null;
     const runs: FollowedRun[] = [];
     for (const match of logs.map((file) => HOST_PACKAGE_RUN_PATTERN.exec(file))) {
       // A name that is not a run's log is passed over before its date is asked: over SSH each ask is a round trip.
@@ -209,34 +236,49 @@ export class HostPackageJobs {
       const modifiedAt = (await this.files.modifiedAt(join(directory, file))) ?? 0;
       const recent = this.now() - modifiedAt < HOST_RUN_FOLLOW_WINDOW_MILLISECONDS;
       if (manager !== null && recent) {
-        runs.push({ jobId, result: this.follow(jobId, verb as HostPackageVerb, manager, [], true, null) });
+        const owed = outstanding === null || outstanding.has(jobId);
+        runs.push({ jobId, result: this.follow(jobId, verb as HostPackageVerb, manager, [], true, null, owed) });
       }
     }
     return runs;
   }
 
   private async carryOut(job: HostJob): Promise<JobResult> {
-    if (HOST_PACKAGE_JOB_VERBS[job.action] !== HOST_PACKAGE_VERB.check) {
+    if (!isCheckVerb(HOST_PACKAGE_JOB_VERBS[job.action])) {
       if (this.dependencies.applicationRecoveryPending?.()) return failure(APPLICATION_RECOVERY_PENDING);
       const recovery = (await this.dependencies.guard.recoveries())[0];
       if (recovery !== undefined) return failure(JOB_OUTCOMES.rollbackPending(recovery.owner));
     }
 
-    const verb = HOST_PACKAGE_JOB_VERBS[job.action];
-    const permission = await this.permission(verb);
+    const asked = HOST_PACKAGE_JOB_VERBS[job.action];
+    const permission = await this.permission(asked);
     if ("refusal" in permission) {
       return failure(permission.refusal);
     }
-    if (this.dependencies.settings.dryRun && verb !== HOST_PACKAGE_VERB.check) {
+    // A check of the lists as they are, where this host's package manager has one; else the check that refreshes them,
+    // which reads the same and more.
+    const rescanned = job.rescan === true && verbFits(permission.manager, HOST_PACKAGE_VERB.rescan);
+    const verb = rescanned ? HOST_PACKAGE_VERB.rescan : asked;
+    if (this.dependencies.settings.dryRun && !isCheckVerb(verb)) {
       return failure(this.dryRunOutcome(verb, job.packages));
     }
-    if (verb !== HOST_PACKAGE_VERB.check && this.dependencies.applicationRecoveryPending?.())
+    if (!isCheckVerb(verb) && this.dependencies.applicationRecoveryPending?.())
       return failure(APPLICATION_RECOVERY_PENDING);
+    // Scheduled into a window, and this host waited past its close before it got here: nothing is started. A run
+    // already under way is never looked at again by this.
+    if (job.startBy !== undefined && this.now() >= job.startBy) {
+      return failure(HOST_PACKAGE_OUTCOMES.windowClosed);
+    }
     // Looked at and written down before the unit starts: it may stop containers within moments, and a runner that
     // starts again midway finds them down with nothing else to say they ran.
     const before = watchesContainers(verb) ? await this.runningContainers() : NONE_RUNNING;
+    // All of them or none: a record cut short would leave the rest down, unnamed, after a restart midway.
+    if (before.size > HOST_PACKAGE_RUNNING.containersLimit) {
+      return failure(HOST_PACKAGE_OUTCOMES.tooManyRunning(before.size, HOST_PACKAGE_RUNNING.containersLimit));
+    }
     if (before.size > 0) await this.remember(job.id, before);
-    const report = await this.startUnit(permission.manager, verb, job.id, job.packages);
+    const unitArguments = job.despiteHalfInstalled === true ? [REBOOT_DESPITE_HALF_INSTALLED] : job.packages;
+    const report = await this.startUnit(permission.manager, verb, job.id, unitArguments);
     if (report.outcome === HOST_HELPER_OUTCOME.busy) {
       await this.forget(job.id);
       return failure(HOST_PACKAGE_OUTCOMES.busy);
@@ -246,7 +288,7 @@ export class HostPackageJobs {
       return failure(HOST_PACKAGE_OUTCOMES.helperFailed(report.reason ?? ""));
     }
     await this.dependencies.journal?.delegate(job.id);
-    return this.follow(job.id, verb, permission.manager, job.packages, false, before);
+    return this.follow(job.id, verb, permission.manager, job.packages, false, before, true);
   }
 
   // Only the host's own .env lets a package job through (any setting but off: the control plane keeps the jobs
@@ -255,7 +297,7 @@ export class HostPackageJobs {
   private async permission(verb: HostPackageVerb): Promise<Permission> {
     const { hostPackages, hostRoot } = this.dependencies.settings;
     const powering = isPowerVerb(verb);
-    const checking = verb === HOST_PACKAGE_VERB.check;
+    const checking = isCheckVerb(verb);
     const allowed = powering || hostPackages !== HOST_PACKAGES.off;
     if (!allowed) {
       return {
@@ -280,7 +322,10 @@ export class HostPackageJobs {
     return { manager: support.manager };
   }
 
-  private dryRunOutcome(verb: Exclude<HostPackageVerb, typeof HOST_PACKAGE_VERB.check>, packages: readonly string[]) {
+  private dryRunOutcome(
+    verb: Exclude<HostPackageVerb, typeof HOST_PACKAGE_VERB.check | typeof HOST_PACKAGE_VERB.rescan>,
+    packages: readonly string[],
+  ) {
     const { dryRun } = HOST_PACKAGE_OUTCOMES;
     return verb === HOST_PACKAGE_VERB.upgrade ? dryRun.upgrade(packages) : dryRun[verb];
   }
@@ -351,9 +396,8 @@ export class HostPackageJobs {
   // Written before the run starts, where a later runner can read it. One that cannot be written stops the run before
   // it begins: without it a restart midway would leave what the run stopped down, unnamed.
   private async remember(jobId: string, before: RunningBefore) {
-    const kept = [...before].slice(0, HOST_PACKAGE_RUNNING.containersLimit);
     await this.dependencies.docker?.createVolume?.(this.volumeOf(jobId), {
-      [HOST_PACKAGE_RUNNING.label]: JSON.stringify(kept),
+      [HOST_PACKAGE_RUNNING.label]: JSON.stringify([...before]),
     });
   }
 
@@ -440,9 +484,11 @@ export class HostPackageJobs {
     resumed: boolean,
     // What ran before the run began; null for a run taken up again, which reads what was written down for it.
     before: RunningBefore | null,
+    // Whether this run is still owed its containers back: false for one found by its log alone, already ended.
+    owed: boolean,
   ): Promise<JobResult> {
     const work = async () => {
-      const result = await this.followRun(jobId, verb, manager, packages, resumed, before);
+      const result = fitted(await this.followRun(jobId, verb, manager, packages, resumed, before, owed));
       await this.forget(jobId);
       return result;
     };
@@ -456,10 +502,11 @@ export class HostPackageJobs {
     packages: readonly string[],
     resumed: boolean,
     seenBefore: RunningBefore | null,
+    owed: boolean,
   ): Promise<JobResult> {
     const { guard, settings } = this.dependencies;
     const started = this.now();
-    const changing = verb !== HOST_PACKAGE_VERB.check;
+    const changing = !isCheckVerb(verb);
     const watching = watchesContainers(verb);
     // A run taken up again reads what was written down before it began. Where nothing was, as for one a runner from
     // before this started, only what runs now is known to have been running: nothing else is started on a guess.
@@ -492,28 +539,38 @@ export class HostPackageJobs {
         .catch(wentAway(null))) ?? "";
     const output = redactSecrets(log, []).slice(-JOB_OUTPUT_CHARACTERS) || null;
     const missing = watching ? await this.notBack(before) : [];
-    const startedAgain = await this.startAgain(missing, before);
+    // Never for a run that already ended on record, where what is down since is someone's own doing, and never in
+    // dry-run: both only say what is not running.
+    const mayStart = owed && !settings.dryRun;
+    const startedAgain = mayStart ? await this.startAgain(missing, before) : [];
     const stillDown = missing.filter((name) => !startedAgain.includes(name));
     const suffix =
       (startedAgain.length > 0 ? HOST_PACKAGE_OUTCOMES.startedAgain(startedAgain) : "") +
       (stillDown.length > 0 ? HOST_PACKAGE_OUTCOMES.notBack(stillDown) : "") +
       (resumed ? HOST_PACKAGE_OUTCOMES.resumed : "");
+    // What came back and what did not are said whole, after as much of the rest as there is room for: a run taken up
+    // again is bounded here as a new one is, or its result could never be kept or sent.
+    const said = (main: string) => main.slice(0, Math.max(0, OUTCOME_TEXT_LIMIT - suffix.length)) + suffix;
     if (status === null) {
-      return { succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.noResult(this.now() - started) + suffix, output };
+      return { succeeded: false, outcome: said(HOST_PACKAGE_OUTCOMES.noResult(this.now() - started)), output };
     }
     // The reboot's own refusal (a Proxmox backup running) says why in its last line. Once it asked for
     // the reboot, the shutdown may stop the unit before it ends by itself.
     if (powering && exitStatusOf(status) === REBOOT_REFUSED_EXIT) {
-      return { succeeded: false, outcome: problemIn(log) + suffix, output };
+      return { succeeded: false, outcome: said(problemIn(log)), output };
     }
     const wentDown = powering && status.startsWith(HOST_PACKAGE_STOPPED);
     if (!status.startsWith(HOST_PACKAGE_SUCCESS) && !wentDown) {
-      return { succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.failed(problemIn(log)) + suffix, output };
+      return {
+        succeeded: false,
+        outcome: said(HOST_PACKAGE_OUTCOMES.failed(problemIn(redactSecrets(log, [])))),
+        output,
+      };
     }
     const done = this.success(verb, manager, packages, log, resumed);
     // A check that went well is all in its result; the package manager's own words are kept for the rest.
-    const checked = verb === HOST_PACKAGE_VERB.check && done.succeeded;
-    return { ...done, outcome: done.outcome + suffix, output: checked ? null : output };
+    const checked = isCheckVerb(verb) && done.succeeded;
+    return { ...done, outcome: said(done.outcome), output: checked ? null : output };
   }
 
   private success(
@@ -523,14 +580,18 @@ export class HostPackageJobs {
     log: string,
     resumed: boolean,
   ): Omit<JobResult, "output"> {
-    if (verb === HOST_PACKAGE_VERB.check) {
+    if (isCheckVerb(verb)) {
       // Its unit ended well, but a list it needs did not answer in full: no packages are said, so the last check stands.
       const incomplete = incompleteCheck(manager, log);
       if (incomplete !== null) return { succeeded: false, outcome: incomplete };
       const check = parseCheck(manager, log);
       const notes = [
         check.refreshProblem === null ? "" : HOST_PACKAGE_OUTCOMES.notRefreshed(check.refreshProblem),
-        check.needsRepair ? HOST_PACKAGE_OUTCOMES.needsRepair : "",
+        check.auditUnknown
+          ? " Package health unverified. Check dpkg again."
+          : check.needsRepair
+            ? HOST_PACKAGE_OUTCOMES.needsRepair
+            : "",
       ];
       const counts = [check.upgradable.length, check.keptBack.length, check.removable.length] as const;
       return { succeeded: true, outcome: HOST_PACKAGE_OUTCOMES.checked(...counts) + notes.join(""), packages: check };

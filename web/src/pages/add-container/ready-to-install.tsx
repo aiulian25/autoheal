@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { API_ROUTES, type HostView } from "../../../../src/shared/api.js";
 import type { ViewPreferences } from "../../../../src/shared/view-preferences.js";
 import { api } from "../../api-client.js";
-import { viewPreferencesQuery } from "../../queries.js";
+import { keepSavedPreferences, viewPreferencesQuery } from "../../queries.js";
 import {
   composeOf,
   databaseNameOf,
@@ -95,7 +95,7 @@ export function ReadyToInstall({
   // Kept with the account, and only once the install is asked for: a domain typed and abandoned is kept nowhere.
   const remember = useMutation({
     mutationFn: (used: string) => api<ViewPreferences>("PUT", API_ROUTES.accountInstallDomain, { domain: used }),
-    onSuccess: (saved) => queryClient.setQueryData(viewPreferencesQuery.queryKey, saved),
+    onSuccess: (saved) => keepSavedPreferences(queryClient, saved, "installDomain"),
   });
   const install = () => {
     if (typed !== null && typed !== remembered) remember.mutate(typed);

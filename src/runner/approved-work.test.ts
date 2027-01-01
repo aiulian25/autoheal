@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDockerEngine, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
 import { instantTime } from "../../test/support/instant-time.js";
-import { OUTCOMES, RESTART_CHOICE } from "../shared/constants.js";
+import { HOST_PACKAGE_OUTCOMES, OUTCOMES, RESTART_CHOICE } from "../shared/constants.js";
 import type { ContainerJob, IncidentNotice, Job, JobResult, Outcome, WorkItem } from "../shared/protocol.js";
 import { ControlPlaneError } from "./control-plane-client.js";
 import { DockerClient } from "./docker-client.js";
@@ -29,6 +29,11 @@ describe("ApprovedWork", () => {
   let notifications: IncidentNotice[];
   let reportFailures: number;
   let refusedForGood: Set<string>;
+  // Each ask whether an approval still stands, with what had been restarted by then; and what the answer is.
+  // Outcomes the control plane answers 413 to, as it does a body over its limit.
+  let tooLargeFor: Set<string>;
+  let startsAsked: [string, string[]][];
+  let stillApproved: () => boolean;
   const protectedContainers = new Set(["npm"]);
 
   beforeEach(async () => {
@@ -41,6 +46,9 @@ describe("ApprovedWork", () => {
     notifications = [];
     reportFailures = 0;
     refusedForGood = new Set();
+    tooLargeFor = new Set();
+    startsAsked = [];
+    stillApproved = () => true;
   });
 
   afterEach(() => engine.close());
@@ -65,8 +73,13 @@ describe("ApprovedWork", () => {
     return new ApprovedWork(
       {
         controlPlane: {
+          startWork: async (id) => {
+            startsAsked.push([id, [...engine.restarts]]);
+            return stillApproved();
+          },
           takeWork: async () => ({ items: items.splice(0), jobs: jobs.splice(0) }),
           reportJobResult: async (id, result) => {
+            if (tooLargeFor.has(result.outcome)) throw new ControlPlaneError(413, '{"error":"too_large"}');
             jobResults.push([id, result]);
           },
           reportWorkResult: async (id, outcome) => {
@@ -124,6 +137,84 @@ describe("ApprovedWork", () => {
       diagnosis: "Approved by admin.",
       incidentId: "i1",
     });
+  });
+
+  // FIX-120: an approval can expire, and be dismissed, while its host is still getting ready.
+  it("asks whether the approval still stands as the last thing before acting, once", async () => {
+    await runToTheEnd(approvedWorkFor([item()]));
+
+    expect(startsAsked).toEqual([["w1", []]]);
+    expect(engine.restarts).toEqual(["paperless"]);
+  });
+
+  it("does nothing, and says so, when the approval no longer stands", async () => {
+    stillApproved = () => false;
+
+    await runToTheEnd(approvedWorkFor([item()]));
+
+    expect(engine.restarts).toEqual([]);
+    expect(reported).toEqual([
+      ["w1", { outcome: OUTCOMES.approvalWithdrawn("paperless"), verdict: "no longer needed", executed: false }],
+    ]);
+  });
+
+  it("does nothing when it cannot ask, and hands it back to a person", async () => {
+    stillApproved = () => {
+      throw new Error("control plane unreachable");
+    };
+
+    await runToTheEnd(approvedWorkFor([item()]));
+
+    expect(engine.restarts).toEqual([]);
+    expect(reported).toMatchObject([["w1", { verdict: "needs you", executed: false }]]);
+    expect(reported[0]![1].outcome).toContain("could not be asked");
+  });
+
+  it("does not ask about one it will not act on: a container that recovered by itself", async () => {
+    engine.containers.get("paperless")!.State = { Status: "running", Running: true };
+
+    await runToTheEnd(approvedWorkFor([item()]));
+
+    expect(startsAsked).toEqual([]);
+    expect(engine.restarts).toEqual([]);
+  });
+
+  // FIX-227: one report, whatever a followed run says and however much an old one weighs.
+  it("keeps and sends a followed run's result though its outcome is longer than a result may hold", async () => {
+    const long = `The upgrade finished. ${"container-probe-name ".repeat(125)}`;
+    expect(long.length).toBeGreaterThan(2000);
+    const run = { jobId: "host-job-1", result: Promise.resolve({ succeeded: true, outcome: long, output: null }) };
+    const work = approvedWorkFor([], [], [run]);
+
+    await work.resumeHostRuns();
+    await vi.waitFor(() => expect(work.pendingResults).toBe(1));
+    await work.runOnce();
+
+    expect(jobResults).toEqual([["host-job-1", { succeeded: true, outcome: long.slice(0, 2000), output: null }]]);
+    expect(work.pendingResults).toBe(0);
+  });
+
+  it("sends a result kept from before, too large for the control plane however often, as too large to report", async () => {
+    const run = {
+      jobId: "host-job-2",
+      result: Promise.resolve({ succeeded: true, outcome: "Checked.", output: null }),
+    };
+    tooLargeFor.add("Checked.");
+    const ran: string[] = [];
+    const work = approvedWorkFor([], [], [run], undefined, async (job) => {
+      ran.push(job.id);
+      return { succeeded: true, outcome: "ran", output: null };
+    });
+
+    await work.resumeHostRuns();
+    await vi.waitFor(() => expect(work.pendingResults).toBe(1));
+    await work.runOnce();
+
+    expect(jobResults).toEqual([
+      ["host-job-2", { succeeded: false, outcome: HOST_PACKAGE_OUTCOMES.tooLargeToReport, output: null }],
+    ]);
+    expect(work.pendingResults).toBe(0);
+    expect(ran).toEqual([]);
   });
 
   it("runs container actions people asked for, and reports what each did", async () => {

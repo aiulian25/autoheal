@@ -1,7 +1,14 @@
 import type { ControlPlaneSettings } from "../../config/runner-config.js";
 import { createRuntime, startRunner, type RunnerPorts } from "../../runner/application.js";
 import { DockerClient } from "../../runner/docker-client.js";
-import { RecoveryNeeded, ShutdownJournal, type ShutdownRecord } from "../../runner/shutdown-journal.js";
+import {
+  ClearingIncomplete,
+  RecoveryNeeded,
+  ShownRecordsChanged,
+  ShutdownJournal,
+  type ShownRecord,
+  type ShutdownRecord,
+} from "../../runner/shutdown-journal.js";
 import {
   AUDIT_ACTIONS,
   RUNNER_MESSAGES,
@@ -30,7 +37,8 @@ import { runnerContainerRunning } from "../hosts/runner-container.js";
 
 type StopRunner = () => Promise<void>;
 
-const interruptedView = ({ operation, target, step, at }: ShutdownRecord): InterruptedOperationView => ({
+const interruptedView = ({ id, operation, target, step, at }: ShutdownRecord): InterruptedOperationView => ({
+  id,
   operation,
   target,
   step,
@@ -222,18 +230,30 @@ export class EmbeddedRunners {
    * A person looked at what was interrupted on the host: its records go, nothing is undone or run again, and the
    * runner starts. Never under a runner that runs or is starting, whose own journal this is.
    */
-  async clearInterrupted(actor: Actor, hostId: string): Promise<string[]> {
+  async clearInterrupted(actor: Actor, hostId: string, shown: readonly ShownRecord[]): Promise<string[]> {
     const journal = this.journalOf(hostId);
     if (this.runners.get(hostId)?.runner !== null) throw new DomainError(API_ERRORS.sshHostRunnerRunning);
-    const cleared = (await journal.clearBlocking()).map((record) => RUNNER_MESSAGES.recoverySaid(record));
-    this.dependencies.audit.recordUserAction(
-      actor,
-      AUDIT_ACTIONS.hostSshInterruptedCleared,
-      { kind: TARGET_HOST, id: hostId },
-      { operations: cleared },
-    );
+    // What was let go of is on record even where clearing stopped part-way: the next try clears only the rest.
+    const audited = (records: readonly ShutdownRecord[]) => {
+      if (records.length === 0) return [];
+      const operations = records.map((record) => RUNNER_MESSAGES.recoverySaid(record));
+      this.dependencies.audit.recordUserAction(
+        actor,
+        AUDIT_ACTIONS.hostSshInterruptedCleared,
+        { kind: TARGET_HOST, id: hostId },
+        { operations },
+      );
+      return operations;
+    };
+    const cleared = await journal.clearBlocking(shown).catch((error: unknown) => {
+      // What it did let go of may have been all that held the runner back: it is tried again.
+      if (error instanceof ClearingIncomplete && audited(error.cleared).length > 0) this.tick();
+      if (error instanceof ShownRecordsChanged) throw new DomainError(API_ERRORS.sshHostInterruptedChanged);
+      throw error;
+    });
+    const operations = audited(cleared);
     this.tick();
-    return cleared;
+    return operations;
   }
 
   /** The host key the host offers when it is not the trusted one, for a person to compare. */

@@ -6,6 +6,7 @@ import { API_ROUTES, apiPath } from "../../../src/shared/api.js";
 import type { ViewPreferences } from "../../../src/shared/view-preferences.js";
 import { NO_ARRANGEMENT, hiddenAway, keepArrangement, pinnedFirst } from "../card-preferences.js";
 import { CARD_PAGES, TEXT } from "../constants.js";
+import { keepSavedPreferences, viewPreferencesQuery } from "../queries.js";
 import { ArrangeLine, usePageArrangement, type PageArrangement } from "./arranged-cards.js";
 
 afterEach(() => {
@@ -29,7 +30,7 @@ function account(hostCards: ViewPreferences["hostCards"] = {}) {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return { fetch, wrapper, kept: () => kept };
+  return { fetch, wrapper, client, kept: () => kept };
 }
 
 // The host page stays drawn from one host to the next, so each host's arrangement is taken as its page opens.
@@ -180,4 +181,76 @@ it("says on the page's line that a change was not saved, offers to save it again
   line.rerender(<ArrangeLine cards={[]} page={{ ...page, ready: true, unsaved: null }} />);
   expect(screen.queryByRole("alert")).toBeNull();
   expect((screen.getByRole("button", { name: TEXT.arrange.start }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+// FIX-196: every save answers with all the preferences as they stood when it was taken.
+it("keeps a later change to another host, and what else the account holds, when an earlier save answers last", async () => {
+  const { fetch, wrapper, client, kept } = account({ h3: { pinned: ["system"], hidden: [] } });
+  const answer = fetch.getMockImplementation()!;
+  const held: (() => void)[] = [];
+  let holding = false;
+  // The account takes each save as it arrives; only its answer is held back.
+  fetch.mockImplementation(async (url, init) => {
+    const answered = await answer(url, init);
+    if (holding && init?.method === "PUT") await new Promise<void>((resolve) => held.push(resolve));
+    return answered;
+  });
+  const page = hostPage(wrapper);
+  await waitFor(() => expect(page.result.current.ready).toBe(true));
+  const preferences = () => client.getQueryData<ViewPreferences>(viewPreferencesQuery.queryKey)!;
+  client.setQueryData<ViewPreferences>(viewPreferencesQuery.queryKey, {
+    ...preferences(),
+    installDomain: "example.test",
+  });
+
+  holding = true;
+  act(() => page.result.current.change(hiddenAway(NO_ARRANGEMENT, "history")));
+  await waitFor(() => expect(held).toHaveLength(1));
+  page.rerender({ hostId: "h2" });
+  act(() => page.result.current.change(hiddenAway(NO_ARRANGEMENT, "system")));
+  await waitFor(() => expect(held).toHaveLength(2));
+  // The second host's answer first, then the first host's, taken before the second host's change.
+  act(() => held[1]!());
+  await waitFor(() => expect(preferences().hostCards.h2).toEqual({ pinned: [], hidden: ["system"] }));
+  act(() => held[0]!());
+  await waitFor(() => expect(preferences().hostCards.h1).toEqual({ pinned: [], hidden: ["history"] }));
+
+  expect(preferences().hostCards).toEqual(kept().hostCards);
+  expect(preferences().installDomain).toBe("example.test");
+  // Seen from each page: back on the first host, then the second, then one neither save touched.
+  page.rerender({ hostId: "h1" });
+  expect(page.result.current.arrangement.hidden).toEqual(["history"]);
+  page.rerender({ hostId: "h2" });
+  expect(page.result.current.arrangement.hidden).toEqual(["system"]);
+  page.rerender({ hostId: "h3" });
+  expect(page.result.current.arrangement.pinned).toEqual(["system"]);
+});
+
+it("takes only its own part from a save's answer: another part changed since stays as it is", () => {
+  const client = new QueryClient();
+  const known: ViewPreferences = {
+    views: [],
+    board: null,
+    hostCards: { h1: { pinned: ["a"], hidden: [] } },
+    installDomain: "new.example.test",
+  };
+  client.setQueryData(viewPreferencesQuery.queryKey, known);
+  const late: ViewPreferences = {
+    views: [],
+    board: { order: [], hidden: [] },
+    hostCards: {},
+    installDomain: "old.example.test",
+  };
+
+  keepSavedPreferences(client, late, "board");
+  expect(client.getQueryData(viewPreferencesQuery.queryKey)).toEqual({ ...known, board: late.board });
+
+  // A host whose cards the account no longer keeps loses its entry; the others stay.
+  keepSavedPreferences(client, { ...late, hostCards: {} }, { hostCards: "h2" });
+  keepSavedPreferences(client, late, { hostCards: "h1" });
+  expect(client.getQueryData<ViewPreferences>(viewPreferencesQuery.queryKey)).toEqual({
+    ...known,
+    board: late.board,
+    hostCards: {},
+  });
 });

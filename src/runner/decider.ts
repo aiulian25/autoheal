@@ -66,6 +66,11 @@ export class Decider {
       throw new Error("This action already has a saved result or requires reconciliation; it will not be repeated.");
   }
 
+  /** How many more actions' results there is room for before new actions pause. */
+  resultsLeft(): number {
+    return this.results.placesLeft();
+  }
+
   async recordOutcome(submission: IncidentSubmission, decided: DecisionOutcome, result: Outcome) {
     if (decided.resultId === undefined) await this.prepareOutcome(submission, decided);
     const id = decided.resultId!;

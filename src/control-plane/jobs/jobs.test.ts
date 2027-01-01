@@ -1078,6 +1078,77 @@ describe("container actions", () => {
         );
       });
 
+      // FIX-084: a hold is an edit too, and the next task in the queue was read before the wait.
+      it("leaves a task closed while Ollama was asked exactly as it was closed, though the answer is to hold", async () => {
+        const task = await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+        const closed = await admin.request({
+          method: "PATCH",
+          url: apiPath(API_ROUTES.task, { taskId: task.id }),
+          payload: { status: "done" },
+        });
+        expect(closed.statusCode, closed.body).toBe(200);
+        const before = await detail(task.id);
+
+        slow.answer({ decision: "hold", reason: "It keeps data." });
+        await slow.run;
+
+        const after = await detail(task.id);
+        expect(after.status).toBe("done");
+        expect(after.assignee).toEqual(before.assignee);
+        expect(after.comments).toEqual(before.comments);
+        expect(after.checkedOut).toBe(false);
+        expect((await takeWork()).jobs).toEqual([]);
+      });
+
+      it("leaves a task a person took meanwhile as they set it, though Ollama could not be asked", async () => {
+        const task = await whoamiTask();
+        const slow = slowWorker();
+        await slow.asking;
+        const { user } = (await admin.get(API_ROUTES.session)).json<{ user: { id: string } }>();
+        await admin.request({
+          method: "PATCH",
+          url: apiPath(API_ROUTES.task, { taskId: task.id }),
+          payload: { assignee: { kind: "user", id: user.id } },
+        });
+        const before = await detail(task.id);
+
+        slow.answer({ decision: null, reason: "Ollama did not answer." });
+        await slow.run;
+
+        expect((await detail(task.id)).comments).toEqual(before.comments);
+        expect((await takeWork()).jobs).toEqual([]);
+      });
+
+      it("does not update the next container in its queue, set to ask first while it waited on the one before", async () => {
+        await report([
+          containerSnapshot({ name: "paperless" }),
+          containerSnapshot({ name: "whoami", update, updatePolicy: "auto" }),
+          containerSnapshot({ name: "radicale", update, updatePolicy: "auto" }),
+        ]);
+        await whoamiTask();
+        // Two of Autoheal's, in the order it will take them.
+        const [first, next] = controlPlane.services.tasksService.autohealQueue();
+        const nameOf = (title: string) => title.split(" ")[1]!;
+        const slow = slowWorker();
+        await slow.asking;
+        const chosen = await admin.put(apiPath(API_ROUTES.containerControls, { hostId }), {
+          names: [nameOf(next!.title)],
+          update: "ask",
+        });
+        expect(chosen.statusCode).toBe(204);
+
+        slow.answer(GO);
+        await slow.run;
+
+        const jobs = (await takeWork()).jobs;
+        expect(jobs.map((job) => job.containerName)).toEqual([nameOf(first!.title)]);
+        const after = await detail(next!.id);
+        expect(after.assignee).toMatchObject({ kind: "user", name: "admin" });
+        expect(after.comments.at(-1)?.body).toBe(AUTOHEAL_TEXT.asksFirstNow(nameOf(next!.title)));
+      });
+
       it("still updates when nothing changed meanwhile", async () => {
         await whoamiTask();
         const slow = slowWorker();

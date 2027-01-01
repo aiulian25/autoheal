@@ -41,6 +41,7 @@ import {
   imageCopyCommand,
   installCommand,
   nasInstallCommand,
+  nasRejoinCommand,
   rejoinCommand,
 } from "../../shared/runner-install.js";
 import type { Actor, AuditLog } from "../audit/audit-log.js";
@@ -527,6 +528,7 @@ export class HostsService {
           ? installCommand(this.join.image, joinCode)
           : nasInstallCommand(this.join.image, joinCode, nasFolder),
       rejoinCommand: rejoinCommand(joinCode),
+      nasRejoinCommand: nasRejoinCommand(joinCode),
     };
   }
 

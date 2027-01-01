@@ -27,6 +27,21 @@ const OPEN_RUNS: readonly ApplicationBackupRunStatus[] = OPEN_APPLICATION_BACKUP
 type Plan = ApplicationBackupsView["plans"][number];
 
 // How often a plan takes a backup: on a schedule, by hand, or not while paused.
+type Artifact = ApplicationBackupsView["artifacts"][number];
+
+const isReady = (artifact: Artifact) => artifact.status === APPLICATION_BACKUP_ARTIFACT_STATUS.ready;
+
+// What a backup's drill says of it; one that is no finished copy, kept only for recovery, has none to say.
+function DrillState({ artifact }: { artifact: Artifact }) {
+  if (!isReady(artifact)) return text.notUsable;
+  if (artifact.lastDrillAt === null) return text.notDrilled;
+  return (
+    <>
+      {bootText.integrityVerified} <TimeAgo timestamp={artifact.lastDrillAt} />
+    </>
+  );
+}
+
 function scheduleOf(plan: Plan): string {
   if (!plan.enabled) return text.paused;
   if (plan.definition.intervalHours === null) return text.manual;
@@ -313,9 +328,8 @@ export function ApplicationBackupPlans() {
         </details>
       )}
       {view.data?.plans.map((plan) => {
-        const artifacts = view.data.artifacts.filter(
-          (a) => a.planId === plan.id && a.status === APPLICATION_BACKUP_ARTIFACT_STATUS.ready,
-        );
+        // One kept for recovery is listed whatever became of it, so that it can be released.
+        const artifacts = view.data.artifacts.filter((a) => a.planId === plan.id && (isReady(a) || a.retained));
         const active = view.data.runs.some((r) => r.hostId === plan.hostId && OPEN_RUNS.includes(r.status));
         return (
           <section key={plan.id} className="card">
@@ -366,17 +380,11 @@ export function ApplicationBackupPlans() {
                 <div className="row">
                   <TimeAgo timestamp={artifact.createdAt} />
                   <span>
-                    {artifact.lastDrillAt === null ? (
-                      text.notDrilled
-                    ) : (
-                      <>
-                        {bootText.integrityVerified} <TimeAgo timestamp={artifact.lastDrillAt} />
-                      </>
-                    )}
+                    <DrillState artifact={artifact} />
                     {artifact.retained ? `${TEXT.separator}${text.retained}` : ""}
                     {artifact.restorable ? "" : `${TEXT.separator}${text.byHandOnly}`}
                   </span>
-                  {plan.definition.bootDrill != null && (
+                  {isReady(artifact) && plan.definition.bootDrill != null && (
                     <span className="small">
                       {artifact.bootVerifiedAt === null ? (
                         bootText.notVerified
@@ -387,31 +395,35 @@ export function ApplicationBackupPlans() {
                       )}
                     </span>
                   )}
-                  <button
-                    type="button"
-                    disabled={busy || active}
-                    onClick={() =>
-                      action.mutate({
-                        planId: plan.id,
-                        operation: APPLICATION_BACKUP_OPERATION.drill,
-                        artifactId: artifact.id,
-                      })
-                    }
-                  >
-                    {text.drill}
-                  </button>
-                  {plan.definition.bootDrill != null && artifact.imageId !== null && (
+                  {isReady(artifact) && (
+                    <button
+                      type="button"
+                      disabled={busy || active}
+                      onClick={() =>
+                        action.mutate({
+                          planId: plan.id,
+                          operation: APPLICATION_BACKUP_OPERATION.drill,
+                          artifactId: artifact.id,
+                        })
+                      }
+                    >
+                      {text.drill}
+                    </button>
+                  )}
+                  {isReady(artifact) && plan.definition.bootDrill != null && artifact.imageId !== null && (
                     <button type="button" disabled={busy || active} onClick={() => setBootAsked(artifact.id)}>
                       {bootText.run}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={busy || active || !artifact.lastDrillAt || !artifact.restorable}
-                    onClick={() => prepare.mutate({ planId: plan.id, artifactId: artifact.id })}
-                  >
-                    {text.reviewRestore}
-                  </button>
+                  {isReady(artifact) && (
+                    <button
+                      type="button"
+                      disabled={busy || active || !artifact.lastDrillAt || !artifact.restorable}
+                      onClick={() => prepare.mutate({ planId: plan.id, artifactId: artifact.id })}
+                    >
+                      {text.reviewRestore}
+                    </button>
+                  )}
                   {artifact.releasable && (
                     <button
                       type="button"

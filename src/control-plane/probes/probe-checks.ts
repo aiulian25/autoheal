@@ -71,10 +71,16 @@ export interface ProbeResult {
 
 const hostOfUrl = (url: string) => new URL(url).hostname.replace(/^\[|\]$/gu, "");
 
-/** Every address a name has right now, only if all of them are within the scope. */
+/**
+ * The addresses a name has right now within the scope, the only ones ever connected to; null when it has none there, or
+ * any address no check may reach. A home service may answer by a private IPv4 address and a global IPv6 one: checked
+ * on the local network, it is reached by the first alone.
+ */
 async function approvedAddresses(host: string, scope: ProbeScope) {
   const addresses = isIP(host) === 0 ? await lookup(host, { all: true }) : [{ address: host, family: isIP(host) }];
-  return addresses.length > 0 && addresses.every(({ address }) => scopeOfAddress(address) === scope) ? addresses : null;
+  if (addresses.some(({ address }) => scopeOfAddress(address) === null)) return null;
+  const within = addresses.filter(({ address }) => scopeOfAddress(address) === scope);
+  return within.length > 0 ? within : null;
 }
 
 /** The one question a new check must answer before it is kept. A name that does not resolve yet may do so later. */

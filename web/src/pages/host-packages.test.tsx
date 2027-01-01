@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { API_ROUTES, type HostPackagesView, type HostView, type JobView } from "../../../src/shared/api.js";
 import { HOST_PACKAGE_COMMANDS } from "../../../src/shared/constants.js";
 import type { PackageFacts } from "../../../src/shared/protocol.js";
+import { timeOfDay } from "../format.js";
 import { TEXT } from "../constants.js";
 import { HostPackages, RebootWarning } from "./host-packages.js";
 
@@ -196,7 +197,8 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     const title = await screen.findByRole("heading", { name: "Host packages" });
     const head = title.closest("header")!;
     expect(within(head).getByText("2").className).toBe("count-pill");
-    expect(head.textContent).toContain("1 security fix · Checked");
+    // HPU-001: each package once, security a mark on it, and when they were confirmed.
+    expect(head.textContent).toContain("2 available · 1 security · Checked");
     expect(within(head).getByRole("button", { name: "Review 2 packages" })).toBeTruthy();
     expect(title.closest("section")!.className).toContain("waiting");
     expect(screen.getByText("2 of 2 selected")).toBeTruthy();
@@ -232,7 +234,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     show(view({ packages: [] }));
     const title = await screen.findByRole("heading", { name: "Host packages" });
     expect(title.closest("section")!.className).not.toContain("waiting");
-    expect(title.closest("header")!.textContent).toContain(TEXT.hostPackages.upToDate);
+    expect(title.closest("header")!.textContent).toContain(TEXT.hostPackages.noneAtCheck);
     expect(title.closest("header")!.querySelector(".count-pill")).toBeNull();
     expect(screen.queryByRole("button", { name: REVIEW })).toBeNull();
     expect(screen.queryByRole("checkbox")).toBeNull();
@@ -252,7 +254,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
 
   it("disables every host package mutation immediately, through acceptance and the running job", async () => {
     const { fetch } = show(
-      view({ needsRepair: true, rebootRequired: true, removable: [{ name: "old-library", installed: "1" }] }),
+      view({ rebootRequired: true, removable: [{ name: "old-library", installed: "1" }] }),
       <>
         <RebootWarning hostId="h1" hostLabel="Alder" />
         <HostPackages hostId="h1" />
@@ -272,7 +274,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     sayInstall();
     await waitFor(() => expect(install.disabled).toBe(true));
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reboot now" }).disabled).toBe(true);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Repair dpkg" }).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Repair dpkg" })).toBeNull();
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Remove unused (1)" }).disabled).toBe(true);
     expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Select openssl" }).disabled).toBe(true);
     fireEvent.click(install);
@@ -418,7 +420,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     await refresh(view({ packages: [], recent: [{ ...recheck, status: "succeeded" }, finished] }));
     expect(await screen.findByText("Re-fetching available packages .. done")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Return to package list" }));
-    expect(await screen.findByText("All installed packages are up to date.")).toBeTruthy();
+    expect(await screen.findByText(TEXT.hostPackages.noneAtCheck)).toBeTruthy();
   });
 
   describe("a check after a finished package job that did not end well", () => {
@@ -440,12 +442,20 @@ describe("a host's packages, as drawn, with the details a click away", () => {
         ...over,
       });
     // The run is followed from when it is seen running, and the check comes once it has ended.
-    const shownWith = async (check: JobView) => {
+    const shownWith = async (check: JobView, overrides: Partial<HostPackagesView> = {}) => {
       const { refresh } = show(view({ running: started, recent: [started] }));
       await screen.findByRole("group", { name: TEXT.hostPackages.run.title });
-      await refresh(view({ checkedAt: CONFIRMED, recent: [check, finished] }));
+      await refresh(view({ checkedAt: CONFIRMED, recent: [check, finished], ...overrides }));
       return within(screen.getByRole("group", { name: TEXT.hostPackages.run.title }));
     };
+
+    it("keeps the install result without claiming a locked refresh finished", async () => {
+      const problem = "Could not get lock /var/lib/apt/lists/lock";
+      const run = await shownWith(after({ status: "succeeded" }), { refreshed: false, refreshProblem: problem });
+      expect(await screen.findByText(TEXT.hostPackages.notRefreshed(problem))).toBeTruthy();
+      expect(run.queryByText(TEXT.hostPackages.run.refetched)).toBeNull();
+      expect(run.getByText(".. install complete Upgraded openssl.")).toBeTruthy();
+    });
 
     it.each([
       ["failed", after({ status: "failed", outcome: "It failed: apt-get update exited with 100." })],
@@ -485,6 +495,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       }),
     );
     expect(await screen.findByText(/^\.\. It failed: E: Sub-process/)).toBeTruthy();
+    expect(screen.queryByText(/^Now updating/)).toBeNull();
   });
 
   it("lets a person tick and install where the host lists its updates", async () => {
@@ -498,7 +509,7 @@ describe("a host's packages, as drawn, with the details a click away", () => {
   });
 
   it("tells installing a selection from installing every listed package, and asks before a repair", async () => {
-    const { fetch } = show(view({ needsRepair: true }));
+    const { fetch, refresh } = show(view());
     fireEvent.click(await screen.findByRole("button", { name: REVIEW }));
     const all = screen.getByRole("group", { name: /^Install all 2 listed packages on / });
     expect(within(all).getByText(TEXT.hostPackages.ask.everyOne)).toBeTruthy();
@@ -512,6 +523,9 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(within(some).getByText("left for later: 1 not ticked")).toBeTruthy();
     fireEvent.click(within(some).getByRole("button", { name: "Cancel" }));
 
+    await refresh(view({ needsRepair: true }));
+    await screen.findByRole("button", { name: "Repair dpkg" });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: REVIEW }).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Repair dpkg" }));
     const repair = screen.getByRole("group", { name: /^Repair dpkg on / });
     expect(within(repair).getByRole("note").textContent).toBe(TEXT.hostPackages.ask.repairMeans);
@@ -532,6 +546,18 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(posted(fetch)).toEqual([]);
     fireEvent.click(within(question).getByRole("button", { name: "Remove 1" }));
     await waitFor(() => expect(posted(fetch)).toEqual([{ action: "autoremove_packages", packages: [] }]));
+  });
+
+  // HPU-007: each check Autoheal asked says why, beside what it did; a person's says who instead.
+  it("says why Autoheal asked each package check in its history", async () => {
+    const check = (id: string, checkCause: JobView["checkCause"]) =>
+      job({ id, action: "check_packages", status: "succeeded", requestedBy: "Autoheal", packages: [], checkCause });
+    show(view({ recent: [check("j3", "lists_changed"), check("j2", "routine"), check("j1", null)] }));
+    fireEvent.click(await screen.findByRole("button", { name: "What changed this week" }));
+    const history = screen.getByLabelText(TEXT.hostPackages.recentJobs);
+    expect(history.textContent).toContain(TEXT.hostPackages.checkCause.lists_changed);
+    expect(history.textContent).toContain(TEXT.hostPackages.checkCause.routine);
+    expect(history.textContent).not.toContain(TEXT.hostPackages.checkCause.nightly);
   });
 
   it("keeps this week's changes and the release's support behind a link, and warns when support is short or over", async () => {
@@ -585,6 +611,31 @@ describe("a host's packages, as drawn, with the details a click away", () => {
     expect(screen.queryByRole("button", { name: /Install/ })).toBeNull();
   });
 
+  it("dates an active APT refresh from delivery and keeps stale results explicit", async () => {
+    const started = Date.now() - 10000;
+    const checking = job({
+      action: "check_packages",
+      status: "delivered",
+      packages: [],
+      createdAt: started - 60000,
+      deliveredAt: started,
+    });
+    const { refresh } = show(view({ running: checking, recent: [checking] }));
+    expect(await screen.findByText("Refreshing package lists · Started at " + timeOfDay(started))).toBeTruthy();
+    await refresh(
+      view({
+        packages: [],
+        refreshed: false,
+        refreshProblem: "Could not get lock /var/lib/apt/lists/lock",
+        checkedAt: Date.now() - 7200000,
+      }),
+    );
+    expect(await screen.findByText(/Could not get lock/)).toBeTruthy();
+    expect(screen.getByText("2 hours ago")).toBeTruthy();
+    expect(screen.queryByText(TEXT.hostPackages.noneAtCheck)).toBeNull();
+    expect(screen.queryByText(/Refreshing package lists/)).toBeNull();
+  });
+
   it("says when the host's first check is under way", async () => {
     const checking = job({ action: "check_packages", status: "delivered", requestedBy: "Autoheal", packages: [] });
     show(view({ checkedAt: null, packages: [], automatic: [], forPerson: [], running: checking, recent: [checking] }));
@@ -598,6 +649,147 @@ describe("a host's packages, as drawn, with the details a click away", () => {
       await screen.findByText("This host was not booted by systemd, which runs Autoheal's package jobs."),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Install/ })).toBeNull();
+  });
+});
+
+// HPU-001: no all-clear for an old or incomplete result, each package counted once, and one check at a time.
+describe("what the card says of how current its packages are", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+  const HOUR = 60 * 60 * 1000;
+  const pkg = (name: string) => ({
+    name,
+    installed: "1",
+    candidate: "2",
+    security: true,
+    kind: "routine" as const,
+    held: false,
+    summary: null,
+    source: "noble-updates, noble-security",
+  });
+  const LIBTIRPC = [pkg("libtirpc-common"), pkg("libtirpc3t64")];
+  const HWE = ["linux-generic-hwe-24.04", "linux-headers-generic-hwe-24.04", "linux-image-generic-hwe-24.04"].map(pkg);
+  const quiet = { automatic: [], forPerson: [], unattended: [] };
+  const head = async () => (await screen.findByRole("heading", { name: "Host packages" })).closest("header")!;
+
+  it("says when an eleven-hour-old empty result was obtained, never that the host is up to date now (E02)", async () => {
+    show(view({ packages: [], ...quiet, checkedAt: Date.now() - 11 * HOUR }));
+    const line = (await head()).textContent!;
+    expect(line).toContain(TEXT.hostPackages.noneAtCheck);
+    expect(line).toContain("Checked 11 hours ago");
+    expect(line).not.toMatch(/up to date/);
+  });
+
+  it("shows three held packages as three, with nothing to tick or install (E03)", async () => {
+    show(view({ packages: [], keptBack: HWE, ...quiet }));
+    const line = (await head()).textContent!;
+    expect(line).toContain("3 available · 3 security · 3 not offered yet");
+    expect(line).not.toContain(TEXT.hostPackages.noneAtCheck);
+    for (const { name } of HWE) expect(screen.getByText(name)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: REVIEW })).toBeNull();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("shows all five of two offered and three held, and lets the owner review at most the two (E04-05)", async () => {
+    show(view({ packages: LIBTIRPC, keptBack: HWE, unattended: LIBTIRPC.map(({ name }) => name), automatic: [] }));
+    const line = (await head()).textContent!;
+    expect(line).toContain("5 available · 5 security · 3 not offered yet");
+    fireEvent.click(screen.getByText(TEXT.hostPackages.keptBack(3)));
+    for (const { name } of [...LIBTIRPC, ...HWE]) expect(screen.getByText(name)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Review 2 packages" })).toBeTruthy();
+    expect(screen.getAllByRole("checkbox", { name: /^Select (?!all)/ })).toHaveLength(2);
+  });
+
+  it.each([
+    ["lists that failed to refresh (E06-08)", { refreshed: false, refreshProblem: "Temporary failure resolving" }],
+    ["an audit it could not read", { auditUnknown: true }],
+  ])("gives no zero for %s, and says why first", async (_case, overrides) => {
+    show(view({ packages: [], ...quiet, ...overrides }));
+    const line = (await head()).textContent!;
+    expect(line).not.toContain(TEXT.hostPackages.noneAtCheck);
+    expect(line).toMatch(/could not be refreshed|unverified/);
+  });
+
+  it("keeps a check that failed in sight, though the one before it went well", async () => {
+    const failed = job({
+      id: "c2",
+      action: "check_packages",
+      status: "failed",
+      packages: [],
+      outcome: "the runner could not reach the host",
+      completedAt: Date.now() - 60_000,
+    });
+    show(view({ packages: [], ...quiet, checkedAt: Date.now() - 3 * HOUR, recent: [failed] }));
+    const line = (await head()).textContent!;
+    expect(line).toContain("The last check failed (the runner could not reach the host)");
+    expect(line).not.toContain(TEXT.hostPackages.noneAtCheck);
+  });
+
+  it("says a silent host's counts are what it last said", async () => {
+    show(view({ packages: [], ...quiet }), undefined, [{ id: "h1", label: "Alder", state: "silent" }]);
+    expect((await head()).textContent).toContain(TEXT.hostPackages.standing.offline);
+  });
+
+  // HPU-002: what the server says of the evidence it kept.
+  it("says a failed refresh at its own time, beside the real age of the lists kept", async () => {
+    show(
+      view({
+        ...quiet,
+        checkedAt: Date.now() - 5 * HOUR,
+        refreshed: false,
+        refreshProblem: "Temporary failure resolving",
+        attemptedAt: Date.now() - 60_000,
+        attemptProblem: "Temporary failure resolving",
+        coverage: "complete",
+      }),
+    );
+    const line = (await head()).textContent!;
+    expect(line).toContain("(tried 1 minute ago)");
+    expect(line).toContain("Checked 5 hours ago");
+  });
+
+  it("gives no zero for evidence of unknown completeness, nor while a change awaits its check", async () => {
+    show(view({ packages: [], ...quiet, coverage: null }));
+    expect((await head()).textContent).toContain(TEXT.hostPackages.standing.unconfirmed);
+    expect((await head()).textContent).not.toContain(TEXT.hostPackages.noneAtCheck);
+    cleanup();
+    show(view({ packages: [], ...quiet, coverage: "complete", verifying: ["curl"] }));
+    expect((await head()).textContent).toContain(TEXT.hostPackages.standing.verifying);
+    expect((await head()).textContent).not.toContain(TEXT.hostPackages.noneAtCheck);
+  });
+
+  // HPU-004: when the sources were last refreshed, apart from a check of the lists alone, and when the next is due.
+  it("says when the sources were refreshed and when the next check is due, and an overdue one as outdated", async () => {
+    show(
+      view({
+        packages: [],
+        ...quiet,
+        checkedAt: Date.now() - 2 * 60_000,
+        sourcesRefreshedAt: Date.now() - 3 * HOUR,
+        nextCheckAt: Date.now() + 58 * 60_000,
+        coverage: "complete",
+      }),
+    );
+    const line = (await head()).textContent!;
+    expect(line).toContain("Sources refreshed 3 hours ago");
+    expect(line).toContain("next check in 58 minutes");
+    cleanup();
+    show(view({ packages: [], ...quiet, nextCheckAt: Date.now() - 20 * 60_000, coverage: "complete" }));
+    expect((await head()).textContent).toContain(TEXT.hostPackages.standing.outdated);
+    expect((await head()).textContent).not.toContain(TEXT.hostPackages.noneAtCheck);
+  });
+
+  it("asks for one check however often it is pressed, and holds it while that check runs", async () => {
+    const { fetch } = show(view({ packages: [], ...quiet }));
+    const check = await screen.findByRole<HTMLButtonElement>("button", { name: TEXT.hostPackages.checkNow });
+    fireEvent.click(check);
+    fireEvent.click(check);
+    await waitFor(() => expect(posted(fetch)).toEqual([{ action: "check_packages", packages: [] }]));
+    await waitFor(() => expect(check.disabled).toBe(true));
+    fireEvent.click(check);
+    expect(posted(fetch)).toHaveLength(1);
   });
 });
 
@@ -649,7 +841,7 @@ describe("the reboot warning", () => {
     expect(screen.queryByText(/^Warning!/)).toBeNull();
   });
 
-  it("says what became of the reboot asked for since the last check, and forgets an older one", async () => {
+  it("keeps the last reboot result across package checks", async () => {
     const checkedAt = Date.now() - 60_000;
     const refused = job({
       id: "reboot-now",
@@ -671,7 +863,7 @@ describe("the reboot warning", () => {
 
     show(view({ rebootRequired: true, checkedAt, recent: [older] }), warning());
     expect(await screen.findByText(/^Warning! Recent package updates/)).toBeTruthy();
-    expect(screen.queryByText("Rebooting the host now.")).toBeNull();
+    expect(screen.getByText("Rebooting the host now.")).toBeTruthy();
   });
 
   it("says nothing while no reboot waits", async () => {

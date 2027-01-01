@@ -365,6 +365,70 @@ describe("application writer orchestration", () => {
       expect(result.safety).toMatchObject({ fingerprint: task.expectedFingerprint, payloadBytes: received.bytes });
     });
   });
+  // FIX-077: the runner that comes back after dying mid-restore still says what its safety copy held.
+  describe("a restore interrupted after its safety copy was taken", () => {
+    const RECEIPT = { fingerprint: "f".repeat(64), payloadBytes: 2048, payloadSha256: "e".repeat(64) };
+    const interrupted = async (f: ReturnType<typeof setup>, safety?: typeof RECEIPT) => {
+      const before = f.runtime();
+      await before.initialize();
+      await before.journal.save({
+        version: 1,
+        id: f.task.id,
+        revision: 0,
+        operation: "restore",
+        artifactId: f.task.artifactId,
+        phase: "restoring",
+        members: [{ name: "a", id: "id-a", running: true }],
+        blocked: true,
+        result: null,
+        ...(safety ? { safety } : {}),
+      });
+      const restarted = f.runtime();
+      await restarted.initialize();
+      return restarted;
+    };
+
+    it("names the copy in the report it makes at its start, and again when asked again", async () => {
+      const f = setup();
+      const restarted = await interrupted(f, RECEIPT);
+
+      await restarted.flush();
+      expect(f.results[0]).toMatchObject({ ok: false, recoveryRequired: true, stopped: ["a"], safety: RECEIPT });
+
+      // Reported twice, as after a lost answer: the same word both times.
+      const again = f.runtime();
+      await again.initialize();
+      await again.flush();
+      expect(
+        f.results.every((result) => result.safety === undefined || result.safety.payloadSha256 === "e".repeat(64)),
+      ).toBe(true);
+      expect(restarted.isBlocked("a")).toBe(true);
+    });
+
+    it("names no copy where none was on record", async () => {
+      const f = setup();
+      const restarted = await interrupted(f);
+
+      await restarted.flush();
+
+      expect(f.results[0]).toMatchObject({ ok: false, recoveryRequired: true });
+      expect(f.results[0]!.safety).toBeUndefined();
+    });
+
+    it("names it too when a recovery asked for again cannot settle what the last one left", async () => {
+      const f = setup();
+      const restarted = await interrupted(f, RECEIPT);
+      await restarted.flush();
+      f.docker.inspect = async () => {
+        throw new Error("Docker is not answering");
+      };
+
+      await restarted.run({ ...f.task, operation: "restore", resume: true, attempt: 1 });
+
+      const last = f.results.at(-1)!;
+      expect(last).toMatchObject({ attempt: 1, ok: false, recoveryRequired: true, safety: RECEIPT });
+    });
+  });
   it("refuses unlimited shutdown grace before stopping writers", async () => {
     const f = setup(),
       runtime = f.runtime();
@@ -630,6 +694,21 @@ describe("application writer orchestration", () => {
       const result = await booted(nowhere);
       expect(result.ok).toBe(false);
       expect(result.boot?.problem).toContain(APPLICATION_BOOT_TEXT.sqliteUnmapped("/nowhere"));
+    });
+
+    // FIX-242: the helper's request as a saved plan makes it, multibyte paths and all, and never one it would refuse.
+    it("hands the helper a plan's request whole, its paths in letters of more than one byte at their longest", async () => {
+      const fixture = setup();
+      const path = "é".repeat(512);
+      fixture.task.definition = {
+        ...fixture.task.definition,
+        containerName: "c",
+        sqlite: { mountTarget: "/data/0", path },
+      };
+      expect((await booted(fixture)).ok).toBe(true);
+      const sent = fixture.inputs.at(-1)!;
+      expect(Buffer.byteLength(sent)).toBeGreaterThan(1025);
+      expect(JSON.parse(sent)).toMatchObject({ sqlite: { mountTarget: "/data/0", path }, index: 1 });
     });
 
     it("starts the application on clones, says it did, leaves nothing, and touches nothing live", async () => {

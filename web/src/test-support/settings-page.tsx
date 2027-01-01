@@ -126,6 +126,11 @@ export function serve(extra: Record<string, unknown> = {}) {
     },
     [API_ROUTES.hostUpdateSettings]: { securityInWindow: true, windowStart: "03:00", windowEnd: "05:00" },
     [`PUT ${API_ROUTES.hostUpdateSettings}`]: { securityInWindow: false, windowStart: "03:00", windowEnd: "05:00" },
+    // Two hosts checked: one with three updates waiting, one of them security, the other with none.
+    [API_ROUTES.hostPackageSummaries]: [
+      { hostId: "h1", counts: { available: 3, security: 1, offered: 3, notOffered: 0 } },
+      { hostId: "h2", counts: { available: 0, security: 0, offered: 0, notOffered: 0 } },
+    ],
     [API_ROUTES.backups]: [],
     [API_ROUTES.containerBackupSettings]: BACKUP_SETTINGS_DEFAULT,
     [API_ROUTES.dataHousekeeping]: DATA,

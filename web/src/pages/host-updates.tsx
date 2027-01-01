@@ -17,7 +17,7 @@ import {
 } from "../components/update-card.js";
 import { TEXT } from "../constants.js";
 import { capitalized } from "../format.js";
-import { hostContainersQuery } from "../queries.js";
+import { hostContainersQuery, hostPackageSummariesQuery } from "../queries.js";
 import { runLine, stateIn, useUpdateRun } from "../update-runs.js";
 import { waitingUpdates } from "./fleet-page.js";
 import { HostPackages } from "./host-packages.js";
@@ -141,7 +141,8 @@ const reportsNoPackages = (host: HostView) => host.health !== null && (host.heal
 /** What waits to be updated on a host: its containers' images, and its own packages where it reports them. */
 export function HostUpdates({ host }: { host: HostView }) {
   const containers = useQuery(hostContainersQuery(host.id));
-  const waiting = waitingUpdates(host, containers.data ?? []);
+  const summaries = useQuery(hostPackageSummariesQuery);
+  const waiting = waitingUpdates(host, containers.data ?? [], summaries.data?.get(host.id));
   return (
     <section className="host-updates" aria-labelledby="host-updates-title">
       <header className="updates-head">

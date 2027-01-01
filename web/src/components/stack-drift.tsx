@@ -4,6 +4,7 @@ import { STACK_DRIFT_KIND, type StackDriftView } from "../../../src/shared/stack
 import { TEXT } from "../constants.js";
 import { ErrorNotice, TimeAgo } from "./common.js";
 import { useStackJob } from "./compose-panel.js";
+import { JobProblem } from "./container-actions.js";
 
 const text = TEXT.stacks.drift;
 const RECREATED_KINDS: ReadonlySet<string> = new Set([
@@ -85,6 +86,7 @@ export function StackDriftPanel({
           {job.outcome}
         </p>
       )}
+      <JobProblem job={null} lost={stackJob.lost} />
     </div>
   );
 }

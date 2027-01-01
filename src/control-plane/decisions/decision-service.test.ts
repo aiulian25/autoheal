@@ -23,11 +23,13 @@ import {
 } from "../../shared/api.js";
 import {
   BYTES_PER_GIBIBYTE,
+  DECISION_DEADLINE_MILLISECONDS,
   METRICS_INTERVAL_MILLISECONDS,
   METRICS_HISTORY_MILLISECONDS,
   PRIORITY_LIVE,
   PRIORITY_REPLAY,
   THINKING_TRACE_LIMIT,
+  TRACE,
 } from "../../shared/constants.js";
 import { containerSnapshot, containerUsage, heartbeatWith } from "../../../test/support/inventory.js";
 import {
@@ -368,6 +370,84 @@ describe("decisions on the control plane", () => {
     expect(told).not.toContain("immich");
   });
 
+  // FIX-107: a question can wait its turn while the model's settings change under it.
+  it("sends a prompt sized for what the model takes in as it is asked, not as it was when the question was queued", async () => {
+    const SMALL = 4_096;
+    const budget = (SMALL - 1_024) * 3;
+    const logs = `${"old line of the log\n".repeat(550)}NEWEST`;
+    const long = { ...submission, report: { ...submission.report, logs } };
+    const sent = () => ollama.requests.at(-1)!.messages.reduce((sum, message) => sum + message.content.length, 0);
+    await submit(long);
+    expect(sent()).toBeGreaterThan(budget);
+
+    // The next one is built for the same model, whose context is made smaller before its turn to be asked comes.
+    const { incidentsService, ollamaPool } = controlPlane.services;
+    const { client } = ollamaPool.serverFor("any-host");
+    const addEvent = incidentsService.addEvent.bind(incidentsService);
+    vi.spyOn(incidentsService, "addEvent").mockImplementation((incidentId, kind, payload) => {
+      if (kind === TRACE.promptBuilt) vi.spyOn(client, "contextTokens", "get").mockReturnValue(SMALL);
+      return addEvent(incidentId, kind, payload);
+    });
+
+    await submit({ ...long, detectedAt: long.detectedAt + 60_000 });
+    vi.restoreAllMocks();
+
+    expect(ollama.requests).toHaveLength(2);
+    expect(sent()).toBeLessThanOrEqual(budget);
+    expect(ollama.requests.at(-1)!.messages[1]!.content).toContain("NEWEST");
+  });
+
+  // FIX-125: what is kept of a decision is the model its question was sent to.
+  describe("with the model changed in Settings around a question", () => {
+    const OTHER = "qwen3:30b-a3b";
+    const switchModel = async () => {
+      ollama.models = { ...ollama.models, [OTHER]: {} };
+      const saved = await admin.put(API_ROUTES.ollamaSettings, {
+        url: ollama.url(),
+        model: OTHER,
+        contextTokens: 16_384,
+      });
+      expect(saved.statusCode, saved.body).toBe(204);
+    };
+    const decided = async (at = submission.detectedAt) => {
+      const { incidentId } = (await submit({ ...submission, detectedAt: at })).json<DecisionResponse>();
+      return detail(incidentId);
+    };
+
+    it("keeps the model that was asked when the change comes while its answer is awaited, and the new one for the next", async () => {
+      let switched = false;
+      ollama.handler = async () => {
+        if (!switched) {
+          switched = true;
+          await switchModel();
+        }
+        return answer({ action: "escalate", target: "paperless", diagnosis: "x" });
+      };
+
+      const first = await decided();
+      const second = await decided(submission.detectedAt + 60_000);
+
+      expect(ollama.requests.map(({ model }) => model)).toEqual(["qwen3:4b-instruct", OTHER]);
+      expect([first.modelName, second.modelName]).toEqual(["qwen3:4b-instruct", OTHER]);
+    });
+
+    it("keeps the model it is sent to when the change comes while it waits to be asked", async () => {
+      const { client } = controlPlane.services.ollamaPool.serverFor("any-host");
+      const chat = client.chat.bind(client);
+      vi.spyOn(client, "chat").mockImplementation(async (...question) => {
+        // Built and queued for the first model; its turn comes after the change.
+        vi.restoreAllMocks();
+        await switchModel();
+        return chat(...question);
+      });
+
+      const incident = await decided();
+
+      expect(ollama.requests.map(({ model }) => model)).toEqual([OTHER]);
+      expect(incident.modelName).toBe(OTHER);
+    });
+  });
+
   it("sends the logs fenced off as untrusted data", async () => {
     await submit();
     const [request] = ollama.requests;
@@ -439,6 +519,70 @@ describe("decisions on the control plane", () => {
     expect(told()).toEqual([first.incidentId]);
     const waiting = await admin.get(`${API_ROUTES.incidents}?status=awaiting_approval`);
     expect(waiting.json<{ id: string }[]>().map(({ id }) => id)).toEqual([first.incidentId]);
+  });
+
+  // FIX-262: a decision that fails on the control plane leaves no incident deciding; its runner's own report stands.
+  describe("a decision that fails here", () => {
+    const states = () =>
+      controlPlane.services.databaseHandle.database
+        .select({ id: incidents.id, status: incidents.status })
+        .from(incidents)
+        .all();
+    const handled = {
+      ...submission,
+      resultId: "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+      decision: { action: "restart", target: "paperless", diagnosis: "crashed" },
+      result: { outcome: "Restarted.", verdict: "restarted", executed: true },
+    };
+
+    it.each([
+      ["before the model is asked", "runbooks"],
+      ["after the model answered", "model"],
+    ] as const)("%s is cancelled saying why, and the runner's own report stands", async (_when, failing) => {
+      ollama.handler = () => answer({ action: "restart", target: "paperless", diagnosis: "crashed" });
+      if (failing === "runbooks") {
+        vi.spyOn(controlPlane.services.runbooksService, "instructionsFor").mockImplementation(() => {
+          throw new Error("the runbooks could not be read");
+        });
+      } else {
+        vi.spyOn(controlPlane.services.incidentsService, "foldRepeat").mockImplementation(() => {
+          throw new Error("the incident could not be folded");
+        });
+      }
+
+      expect((await submit()).statusCode).toBe(500);
+
+      const [failed] = states();
+      expect(failed!.status).toBe("cancelled");
+      const trace = (await detail(failed!.id)).trace;
+      expect(trace.at(-1)).toMatchObject({ kind: TRACE.decisionFailed });
+      vi.restoreAllMocks();
+      const reported = await controlPlane.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.handledIncidents,
+        payload: handled,
+        headers: { authorization: `Bearer ${runnerToken}` },
+      });
+      expect(reported.statusCode).toBeLessThan(300);
+      expect(
+        states()
+          .map(({ status }) => status)
+          .sort(),
+      ).toEqual(["cancelled", "resolved"]);
+    });
+
+    it("is ended by the reconciler once older than the decision deadline, a newer one left deciding", async () => {
+      const host = controlPlane.services.databaseHandle.database.select().from(hosts).get()!;
+      const old = controlPlane.services.incidentsService.create(host, submission, "deciding");
+      controlPlane.clock.now += DECISION_DEADLINE_MILLISECONDS;
+      const recent = controlPlane.services.incidentsService.create(host, submission, "deciding");
+
+      await controlPlane.services.incidentReconciler.run();
+
+      const byId = new Map(states().map(({ id, status }) => [id, status]));
+      expect([byId.get(old.id), byId.get(recent.id)]).toEqual(["cancelled", "deciding"]);
+      expect((await detail(old.id)).trace.at(-1)).toMatchObject({ kind: TRACE.decisionOverdue });
+    });
   });
 
   it("escalates and says so when Ollama fails", async () => {

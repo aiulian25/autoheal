@@ -143,7 +143,7 @@ export class SearchService {
           )
           .all({ number: Number(taskNumber), limit: 1, ...(hostId ? { hostId } : {}) })
       : get(
-          `SELECT id,title,host_id AS hostId,updated_at AS at,status,number FROM tasks WHERE title LIKE @prefix ESCAPE '\\' ${scope} ORDER BY title COLLATE NOCASE LIMIT @limit`,
+          `SELECT id,title,host_id AS hostId,updated_at AS at,status,number FROM tasks WHERE title LIKE @prefix ESCAPE '\\' ${scope} ORDER BY title COLLATE NOCASE,updated_at DESC,id LIMIT @limit`,
         );
     add(
       "task",
@@ -154,7 +154,7 @@ export class SearchService {
     add(
       "incident",
       get(
-        `SELECT id,container_name AS title,host_id AS hostId,detected_at AS at,status FROM incidents WHERE container_name LIKE @prefix ESCAPE '\\' ${scope} ORDER BY container_name COLLATE NOCASE LIMIT @limit`,
+        `SELECT id,container_name AS title,host_id AS hostId,detected_at AS at,status FROM incidents WHERE container_name LIKE @prefix ESCAPE '\\' ${scope} ORDER BY container_name COLLATE NOCASE,detected_at DESC,id LIMIT @limit`,
       ),
       (row) => `/incidents/${encodeURIComponent(row.id)}`,
       (row) => `Incident · ${row.status}`,
@@ -178,7 +178,7 @@ export class SearchService {
     // Only what the journal still keeps, as the host's own list shows it.
     const keptChanges = this.handle.sqlite
       .prepare<Record<string, string | number>, Row>(
-        `SELECT CAST(id AS TEXT) AS id,container_name AS title,host_id AS hostId,at,kind AS status FROM host_changes WHERE container_name LIKE @prefix ESCAPE '\\' AND at >= @keptSince ${scope} ORDER BY container_name COLLATE NOCASE,at DESC LIMIT @limit`,
+        `SELECT CAST(id AS TEXT) AS id,container_name AS title,host_id AS hostId,at,kind AS status FROM host_changes WHERE container_name LIKE @prefix ESCAPE '\\' AND at >= @keptSince ${scope} ORDER BY container_name COLLATE NOCASE,at DESC,id DESC LIMIT @limit`,
       )
       .all({ ...parameters, keptSince: this.clock() - HOST_CHANGE_RETENTION_MILLISECONDS });
     add("change", keptChanges, changeLink, (row) => `Host change · ${row.status}`);

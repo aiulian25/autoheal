@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { API_ROUTES, apiPath, type HostView } from "../../../src/shared/api.js";
 import { HOST_KIND, JOB_ACTION, RUNNER_UPDATE_REPORT } from "../../../src/shared/constants.js";
+import { NAS_UPDATE_COMMAND } from "../../../src/shared/runner-install.js";
 import { api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
 import { BAND_TONE, useConfirmBand } from "../components/confirm-band.js";
@@ -91,6 +92,8 @@ export function RunnerBehind({ host, warning }: { host: HostView; warning?: stri
       </div>
       <p className="muted">{TEXT.ssh.orOnHost}</p>
       <CommandBlock command={RUNNER_UPDATE_COMMAND} />
+      <p className="muted">{TEXT.ssh.orOnNas}</p>
+      <CommandBlock command={NAS_UPDATE_COMMAND} />
     </div>
   );
 }

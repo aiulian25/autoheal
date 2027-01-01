@@ -194,6 +194,8 @@ const EXPIRIES: readonly Expiry[] = [
 ];
 
 export type RetentionCounts = Record<string, number>;
+// What a sweep does besides its kinds of record, as its counts name them.
+const RETENTION_STEP = { previousDatabases: "previousDatabases", endedSessions: "endedSessions" } as const;
 
 /**
  * Removes finished records once they outlive their window, in bounded batches so no transaction grows large.
@@ -212,21 +214,46 @@ export class RetentionSweep {
     private readonly clock: () => number = Date.now,
   ) {}
 
+  /**
+   * Every step counts what it removed as it goes, and one that stops partway keeps that count: what a batch deleted is
+   * gone whether or not the next one works, and is said. A step that fails is named, the steps after it still run, and
+   * the next sweep takes up what was left.
+   */
   sweep(): RetentionCounts {
     const now = this.clock();
-    const removed: RetentionCounts = {
-      ...Object.fromEntries(EXPIRIES.map((expiry) => [expiry.name, this.expireOrSay(expiry, now - expiry.window)])),
-      previousDatabases: forgetSetAsideDatabases(this.databaseHandle.path, now - SET_ASIDE_KEPT_MILLISECONDS),
-      endedSessions: this.endSessions(now),
-    };
+    const removed: RetentionCounts = {};
+    const unfinished: string[] = [];
+    const steps: [string, (count: (rows: number) => void) => void][] = [
+      ...EXPIRIES.map((expiry): [string, (count: (rows: number) => void) => void] => [
+        expiry.name,
+        (count) => this.expire(expiry, now - expiry.window, count),
+      ]),
+      [
+        RETENTION_STEP.previousDatabases,
+        (count) => count(forgetSetAsideDatabases(this.databaseHandle.path, now - SET_ASIDE_KEPT_MILLISECONDS)),
+      ],
+      [RETENTION_STEP.endedSessions, (count) => count(this.endSessions(now))],
+    ];
+    for (const [name, step] of steps) {
+      removed[name] = 0;
+      try {
+        step((rows) => {
+          removed[name] = (removed[name] ?? 0) + rows;
+        });
+      } catch (error) {
+        unfinished.push(name);
+        log(RETENTION_TEXT.kindFailed(name, removed[name] ?? 0, describeError(error)));
+      }
+    }
     const total = Object.values(removed).reduce((sum, count) => sum + count, 0);
-    this.last = { of: this.databaseHandle.restore.databaseGeneration, sweep: { at: now, removed: total } };
+    const partly = unfinished.length === 0 ? {} : { unfinished };
+    this.last = { of: this.databaseHandle.restore.databaseGeneration, sweep: { at: now, removed: total, ...partly } };
     if (total > 0) {
       this.auditLog.record({
         actorKind: ACTOR_SYSTEM,
         actorLabel: SYSTEM_ACTOR_LABEL,
         action: AUDIT_ACTIONS.retentionSwept,
-        details: { removed },
+        details: { removed, ...partly },
       });
     }
     return removed;
@@ -257,32 +284,19 @@ export class RetentionSweep {
       .run(now, now - SESSION_IDLE_MILLISECONDS).changes;
   }
 
-  // One kind that cannot be cleaned up, a record of a shape nothing here expects say, is said and left as it is: the
-  // other kinds are still cleaned up, rather than every one after it waiting for a person.
-  private expireOrSay(expiry: Expiry, cutoff: number): number {
-    try {
-      return this.expire(expiry, cutoff);
-    } catch (error) {
-      log(RETENTION_TEXT.kindFailed(expiry.name, describeError(error)));
-      return 0;
-    }
-  }
-
+  // Each batch is counted as it is committed, so one that fails later takes nothing back from the count.
   // ponytail: batches run back to back on the event loop; yield between them if a first sweep of a years-old
   // database ever holds requests up noticeably.
-  private expire(expiry: Expiry, cutoff: number): number {
+  private expire(expiry: Expiry, cutoff: number, count: (rows: number) => void) {
     const sqlite = this.databaseHandle.sqlite;
     const select = sqlite.prepare(expiry.select);
     const deletes = expiry.deletes.map((statement) => sqlite.prepare(statement));
-    let removed = 0;
     for (;;) {
       const rows = select.all(...expiry.parameters(cutoff), RETENTION_SWEEP_BATCH_ROWS) as { id: string }[];
       const ids = JSON.stringify(rows.map((row) => row.id));
       sqlite.transaction(() => deletes.forEach((statement) => statement.run(ids)))();
-      removed += rows.length;
-      if (rows.length < RETENTION_SWEEP_BATCH_ROWS) {
-        return removed;
-      }
+      count(rows.length);
+      if (rows.length < RETENTION_SWEEP_BATCH_ROWS) return;
     }
   }
 }

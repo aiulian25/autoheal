@@ -85,8 +85,8 @@ export function registerContainerBackupRoutes(app: FastifyInstance, backups: Con
   });
   app.post(API_ROUTES.hostBackupStart, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);
-    const { target, include } = parseBody(backupStartBodySchema, request.body);
-    return backups.backUp(actorOf(request), hostId, target, include);
+    const { target, include, withoutComposeFiles } = parseBody(backupStartBodySchema, request.body);
+    return backups.backUp(actorOf(request), hostId, target, include, withoutComposeFiles);
   });
   app.post(API_ROUTES.hostBackupRestore, async (request) => {
     const { hostId } = parseBody(hostParameters, request.params);

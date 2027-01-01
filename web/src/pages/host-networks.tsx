@@ -421,16 +421,15 @@ export function LeftBehindOffer({ hostId, projects }: { hostId: string; projects
         type="button"
         className="danger"
         disabled={removal.isPending}
-        onClick={() => {
-          removal.mutate({ names });
-          setDismissed(true);
-        }}
+        onClick={() => removal.mutate({ names }, { onSuccess: () => setDismissed(true) })}
       >
         {text.removeToo(names.length)}
       </button>
       <button type="button" className="quiet" onClick={() => setDismissed(true)}>
         {text.keepAll(names.length)}
       </button>
+      {/* Gone only once the removal is accepted: a refusal is said here, both answers still offered. */}
+      <ErrorNotice error={removal.error} />
     </span>
   );
 }

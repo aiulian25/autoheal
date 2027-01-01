@@ -10,6 +10,8 @@ import {
   type RunbookView,
   type SessionView,
 } from "../../../src/shared/api.js";
+import { MILLISECONDS_PER_DAY } from "../../../src/shared/constants.js";
+import { DELIVERY_RETENTION_MILLISECONDS } from "../../../src/shared/notification-deliveries.js";
 import { PATHS, SESSION_QUERY_KEY, TEXT } from "../constants.js";
 import { IncidentDetailPage } from "./incident-page.js";
 
@@ -356,11 +358,27 @@ describe("incident detail", () => {
       expect(screen.getByText(alerts.cancelled(names.ntfy))).toBeTruthy();
     });
 
-    it("says none went out when none did, and that it cannot say when its records cannot be read", async () => {
-      renderIncident(incident, {
-        [deliveries]: { events: [], pendingCount: 0, overflowCount: 0, lastOverflowAt: null },
-      });
-      expect(await screen.findByText(alerts.none)).toBeTruthy();
+    // FIX-185: an empty list is no record, which is not the same as no alert.
+    it("says no record is kept, never that none went out, and that it cannot say when its records cannot be read", async () => {
+      const nothingKept = { events: [], pendingCount: 0, overflowCount: 0, lastOverflowAt: null };
+      renderIncident(incident, { [deliveries]: nothingKept });
+      expect(await screen.findByText(alerts.noRecord)).toBeTruthy();
+      expect(document.body.textContent).not.toMatch(/no alert went out/i);
+      cleanup();
+
+      // One that has waited past the time records are kept: its alert was sent, and its record cleared since.
+      const waitedDays = 31;
+      const old = { ...incident, detectedAt: Date.now() - waitedDays * MILLISECONDS_PER_DAY };
+      renderIncident(old, { [deliveries]: nothingKept });
+      expect(
+        await screen.findByText(alerts.recordsGone(DELIVERY_RETENTION_MILLISECONDS / MILLISECONDS_PER_DAY)),
+      ).toBeTruthy();
+      expect(document.body.textContent).not.toMatch(/no alert went out|may not have gone out/i);
+      cleanup();
+
+      // With its record still kept, an old one says what the record says.
+      renderIncident(old, { [deliveries]: inbox(delivery("gotify", "accepted", "d1")) });
+      expect(await screen.findByText(alerts.accepted(names.gotify))).toBeTruthy();
       cleanup();
 
       renderIncident(incident, { [deliveries]: () => new Response("<html>bad gateway</html>", { status: 502 }) });

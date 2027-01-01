@@ -15,6 +15,7 @@ import {
   type TotpSetupView,
 } from "../../shared/api.js";
 import { LOGIN_FREE_FAILURES, TOTP_PERIOD_SECONDS } from "../../shared/constants.js";
+import { LoginThrottle } from "../auth/login-throttle.js";
 
 const STEP_MILLISECONDS = TOTP_PERIOD_SECONDS * 1000;
 // Under the route's own limit of requests a minute.
@@ -103,6 +104,31 @@ describe("your own account", () => {
       (await signedIn("alex", NEW_ADMIN_PASSWORD, currentCode(secret, controlPlane.clock.now))).verified.statusCode,
     ).toBe(204);
     expect(auditActions()).toContain('"action":"account.renamed"');
+  });
+
+  // FIX-250: an account's places and the guesses at it go with its name.
+  it("keeps your places yours after a rename, strangers slowed as before, and the old name starting clean", async () => {
+    const throttle = new LoginThrottle(controlPlane.services.databaseHandle, () => controlPlane.clock.now);
+    const sqlite = controlPlane.services.databaseHandle.sqlite;
+    const home = (sqlite.prepare("SELECT ip FROM login_attempts WHERE succeeded = 1 LIMIT 1").get() as { ip: string })
+      .ip;
+    const before = (await account()).username;
+    const renamed = await admin.request({
+      method: "PATCH",
+      url: API_ROUTES.account,
+      payload: { username: "Rowan", currentPassword: NEW_ADMIN_PASSWORD },
+    });
+    expect(renamed.statusCode).toBe(200);
+
+    for (let index = 0; index < 40; index += 1) throttle.record("Rowan", `192.0.2.${index + 10}`, false);
+
+    expect(throttle.retryAfterSeconds("Rowan", home)).toBe(0);
+    expect(throttle.retryAfterSeconds("Rowan", "192.0.2.200")).toBeGreaterThan(0);
+    expect(throttle.retryAfterSeconds(before, "192.0.2.200")).toBe(0);
+    const kept = sqlite.prepare("SELECT count(*) AS count FROM login_attempts WHERE username = ?").get(before) as {
+      count: number;
+    };
+    expect(kept.count).toBe(0);
   });
 
   it("moves to a new authenticator with a current code, and keeps the old one until the new one is confirmed", async () => {

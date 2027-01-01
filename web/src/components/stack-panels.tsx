@@ -10,6 +10,7 @@ import { IMAGE_CHECK, imageCheckOf, type ImageCheck } from "../image-checks.js";
 import { ErrorNotice } from "./common.js";
 import { CheckSummary } from "./update-card.js";
 import { askStack, useStackJob } from "./compose-panel.js";
+import { JobProblem } from "./container-actions.js";
 
 const text = TEXT.stacks;
 // A row is green only for what will be updated, and stands out where its image's state is not known.
@@ -133,6 +134,8 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
   const [removeData, setRemoveData] = useState(false);
   const stackJob = useStackJob(hostId);
   const removal = facts.data?.removal ?? null;
+  const dataNotRemovable = removal?.dataNotRemovable ?? null;
+  const removesData = removeData && dataNotRemovable === null;
   const never = [...(removal?.sharedNetworks ?? []), ...(removal?.outside ?? []), text.remove.composeFile];
   const job = stackJob.job;
   return (
@@ -155,7 +158,7 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
               <button
                 type="button"
                 className="install-choice"
-                aria-pressed={!removeData}
+                aria-pressed={!removesData}
                 onClick={() => setRemoveData(false)}
               >
                 {text.remove.keepData}
@@ -163,13 +166,19 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
               <button
                 type="button"
                 className="install-choice"
-                aria-pressed={removeData}
+                aria-pressed={removesData}
+                disabled={dataNotRemovable !== null}
                 onClick={() => setRemoveData(true)}
               >
                 {text.remove.removeData}
               </button>
             </span>
           </div>
+          {dataNotRemovable !== null && (
+            <p className="small text-danger" role="note">
+              {dataNotRemovable}
+            </p>
+          )}
           <div className="stack-remove-row">
             <span className="muted">{text.remove.data}</span>
             <span>
@@ -218,6 +227,7 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
           {job.outcome ?? text.working.stack_remove(stack)}
         </p>
       )}
+      <JobProblem job={null} lost={stackJob.lost} />
       <div className="compose-foot">
         <button type="button" className="quiet" onClick={onClose}>
           {text.remove.cancel}
@@ -231,15 +241,15 @@ export function StackRemovePanel({ hostId, stack, onClose }: { hostId: string; s
             stackJob.start.mutate({
               action: JOB_ACTION.stackRemove,
               project: stack,
-              removeData,
+              removeData: removesData,
               // Exactly what is on the screen: the host removes nothing more than this, whatever changed since.
-              ...(removeData && removal !== null
+              ...(removesData && removal !== null
                 ? { reviewed: { data: removal.data.map(({ path }) => path), volumes: removal.volumes } }
                 : {}),
             })
           }
         >
-          {removeData ? text.remove.dataGo : text.remove.keepGo}
+          {removesData ? text.remove.dataGo : text.remove.keepGo}
         </button>
       </div>
     </div>

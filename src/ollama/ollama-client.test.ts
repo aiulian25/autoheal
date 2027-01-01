@@ -108,6 +108,27 @@ describe("OllamaClient", () => {
     );
   });
 
+  // FIX-125: settings are read at each call, so an answer must say itself which model it was asked of.
+  it("says which model each question was sent to, whatever is set by the time its answer comes", async () => {
+    const [INITIAL, CHANGED] = ["qwen3:4b-instruct", "qwen3:30b-a3b"];
+    ollama = await FakeOllama.start();
+    ollama.models = { ...ollama.models, [CHANGED]: {} };
+    const set = { url: ollama.url(), model: INITIAL, contextTokens: 16_384 };
+    const client = new OllamaClient(() => ({ ...set }));
+    ollama.handler = () => {
+      // Changed in Settings while this one is still being answered.
+      set.model = CHANGED;
+      return answer({ action: "escalate", target: "", diagnosis: "x" });
+    };
+
+    const first = await client.chat("the rules", "the report");
+    const second = await client.chat("the rules", "the report");
+
+    expect(ollama.requests.map(({ model }) => model)).toEqual([INITIAL, CHANGED]);
+    expect([first.model, second.model]).toEqual([INITIAL, CHANGED]);
+    expect(client.model).toBe(CHANGED);
+  });
+
   it("reports a bad status and caches the model digest", async () => {
     ollama = await FakeOllama.start();
     ollama.handler = () => ({ status: 500, body: { error: "out of memory" } });

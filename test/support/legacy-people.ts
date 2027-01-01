@@ -28,7 +28,17 @@ const ADDED_SINCE =
   "ALTER TABLE login_attempts DROP COLUMN step; DROP INDEX network_flows_by_pair; DROP TABLE checkpoint_exceptions; " +
   "ALTER TABLE jobs DROP COLUMN tag_ending; ALTER TABLE service_probes DROP COLUMN last_asked_at; " +
   "ALTER TABLE replay_results DROP COLUMN answered_model; ALTER TABLE replay_results DROP COLUMN answered_server_id; " +
-  "ALTER TABLE hosts DROP COLUMN host_terminal_user;";
+  "ALTER TABLE hosts DROP COLUMN host_terminal_user; ALTER TABLE jobs DROP COLUMN reboot_services; " +
+  "ALTER TABLE jobs DROP COLUMN needed_on_boot; ALTER TABLE work_items DROP COLUMN started_at; " +
+  "ALTER TABLE jobs DROP COLUMN start_by; ALTER TABLE jobs DROP COLUMN despite_half_installed; " +
+  "ALTER TABLE hosts DROP COLUMN package_sequence; DROP INDEX jobs_package_sequence; " +
+  "ALTER TABLE jobs DROP COLUMN package_sequence; ALTER TABLE host_package_checks DROP COLUMN sequence; " +
+  "ALTER TABLE host_package_checks DROP COLUMN attempted_at; ALTER TABLE host_package_checks DROP COLUMN attempt_job_id; " +
+  "ALTER TABLE host_package_checks DROP COLUMN attempt_problem; ALTER TABLE host_package_checks DROP COLUMN coverage; " +
+  "ALTER TABLE host_package_checks DROP COLUMN revision; ALTER TABLE host_package_checks DROP COLUMN verifying_json; " +
+  "ALTER TABLE jobs DROP COLUMN package_check_mode; ALTER TABLE host_package_checks DROP COLUMN sources_refreshed_at; " +
+  "ALTER TABLE host_package_checks DROP COLUMN notice_baseline_json; " +
+  "ALTER TABLE host_package_checks DROP COLUMN notice_pending_json; ALTER TABLE jobs DROP COLUMN package_check_cause;";
 
 /** A file made now, put back as that schema left it: no rule against a second person, grants and delegated jobs kept. */
 export function asBeforeOnePerson(handle: DatabaseHandle) {

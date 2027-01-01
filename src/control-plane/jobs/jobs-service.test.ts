@@ -324,6 +324,7 @@ describe("the jobs service's own rules", () => {
     const hostSays = (bootId: string, uptimeSeconds: number) =>
       changeHost({
         healthJson: JSON.stringify(hostHealth({ bootId, uptimeSeconds })),
+        lastHeartbeatAt: controlPlane.clock.now,
         healthAt: controlPlane.clock.now,
       });
     // A report as the runner's route takes it: recorded, then noted with the host as it was before.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildPrompt } from "./prompt.js";
+import { buildPrompt, composeSystemPrompt } from "./prompt.js";
 import type { IncidentReport } from "./report.js";
 
 const report = (logs: string): IncidentReport => ({
@@ -155,6 +155,103 @@ describe("buildPrompt", () => {
       expect(prompt.userPrompt).not.toContain("Left out");
       expect(prompt.userPrompt).toContain("Earlier incidents: none.");
       expect(prompt.userPrompt).toContain('["ok"]');
+    });
+  });
+
+  // FIX-107: the lists every prompt must carry can alone be more than a small model takes in.
+  describe("with more containers around the failure than its reader has room for", () => {
+    const budgetOf = (contextTokens: number) => (contextTokens - 1_024) * 3;
+    const named = (count: number) => Array.from({ length: count }, (_, index) => `dependency-probe-name-${index}`);
+    const withDependencies = (count: number): IncidentReport => ({
+      ...report("older line\nNEWEST LINE of its own log"),
+      composeProject: "paperless",
+      knownContainers: ["paperless", ...named(count)],
+      projectContainers: ["paperless", ...named(count)],
+      dependencies: named(count),
+    });
+    const sizeOf = (prompt: { systemPrompt: string; userPrompt: string }) =>
+      prompt.systemPrompt.length + prompt.userPrompt.length;
+
+    it.each([250, 500])("stays within its estimate and keeps the newest log line with %i it depends on", (count) => {
+      const prompt = buildPrompt(withDependencies(count), 4_096);
+
+      expect(sizeOf(prompt)).toBeLessThanOrEqual(budgetOf(4_096));
+      expect(prompt.userPrompt).toContain("NEWEST LINE of its own log");
+    });
+
+    it("names as many as fit, in order, and says how many it could not name", () => {
+      const prompt = buildPrompt(withDependencies(500), 4_096);
+      const shown = named(500).filter((name) => new RegExp(`${name}(,|$)`, "m").test(prompt.userPrompt)).length;
+
+      expect(shown).toBeGreaterThan(0);
+      expect(shown).toBeLessThan(500);
+      expect(prompt.userPrompt).toContain("dependency-probe-name-0,");
+      expect(prompt.userPrompt).toContain(`${500 - shown} of the containers it depends on`);
+    });
+
+    it("cuts the other containers of its project short before the ones it may name", () => {
+      const whole = withDependencies(40);
+      const neighbours = Array.from({ length: 500 }, (_, index) => ({
+        name: `neighbour-probe-name-${index}`,
+        status: "Up 3 hours",
+        logs: null,
+      }));
+      const prompt = buildPrompt({ ...whole, neighbours }, 4_096);
+
+      expect(sizeOf(prompt)).toBeLessThanOrEqual(budgetOf(4_096));
+      expect(prompt.userPrompt).toContain("dependency-probe-name-39");
+      expect(prompt.userPrompt).toContain("NEWEST LINE of its own log");
+      expect(prompt.userPrompt).toMatch(/\d+ of the other containers in its compose project/);
+      expect(prompt.userPrompt).not.toContain("of the containers it depends on");
+    });
+
+    it("says nothing of lists where they fit whole", () => {
+      const prompt = buildPrompt(withDependencies(20), 16_384);
+
+      expect(prompt.userPrompt).toContain("dependency-probe-name-19");
+      expect(prompt.userPrompt).not.toContain("Left out to fit");
+    });
+  });
+
+  it("keeps what an answer cannot be given without, though notes beside it are left out for room", () => {
+    const tried = "Already tried: restarted twice, and it exited again within a minute.";
+    const offered = "You may choose: recreate, report.";
+    const note = `Earlier incidents: ${"restarted and came back. ".repeat(600)}`;
+    const prompt = buildPrompt(report(`${"old ".repeat(10_000)}NEWEST`), 4_096, undefined, [note], [tried, offered]);
+
+    expect(prompt.userPrompt).toContain(tried);
+    expect(prompt.userPrompt).toContain(offered);
+    expect(prompt.userPrompt).not.toContain(note);
+    expect(prompt.userPrompt).toContain("1 of the notes the dashboard adds");
+    expect(prompt.userPrompt).toContain("NEWEST");
+    expect(prompt.systemPrompt.length + prompt.userPrompt.length).toBeLessThanOrEqual((4_096 - 1_024) * 3);
+  });
+
+  describe("the owner's runbooks beside the rules", () => {
+    const runbook = (index: number) => ({
+      runbookId: `r${index}`,
+      versionId: `v${index}`,
+      title: `Runbook ${index}`,
+      version: 1,
+      body: "When it fails, look at its volume first. ".repeat(40),
+    });
+    const three = [runbook(1), runbook(2), runbook(3)];
+
+    it("go in whole while they fit what reads them, and those that went in are the ones named", () => {
+      const roomy = composeSystemPrompt(three, undefined, 16_384);
+      const small = composeSystemPrompt(three, undefined, 4_096);
+
+      expect(roomy.included).toHaveLength(3);
+      expect(small.included.length).toBeLessThan(3);
+      for (const { body } of small.included) expect(small.systemPrompt).toContain(body);
+      expect(small.systemPrompt).not.toContain(`Runbook ${small.included.length + 1}`);
+      // The rules and the runbooks together leave at least half of the room for the incident.
+      const budget = (4_096 - 1_024) * 3;
+      expect(small.systemPrompt.length - composeSystemPrompt([]).systemPrompt.length).toBeLessThanOrEqual(budget / 2);
+    });
+
+    it("are bounded as before where nothing is said of what will read them", () => {
+      expect(composeSystemPrompt(three).included).toHaveLength(3);
     });
   });
 

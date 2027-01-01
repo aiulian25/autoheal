@@ -19,6 +19,7 @@ import {
   JSON_CONTENT_TYPE,
   NOTIFY_CHANNELS,
   NOTIFY_FROM_PRIORITY,
+  REOPENED_NOTICE_SPACING_MILLISECONDS,
   NOTIFY_MESSAGE_LIMIT,
   NOTIFY_RESOLVED_PRIORITY,
   NOTIFY_TEXT,
@@ -28,6 +29,7 @@ import {
   NTFY_TAGS,
   NTFY_VIEW_ACTION,
   TASK_LINK,
+  HOST_UPDATES_LINK,
   TASK_PRIORITIES,
   TASK_PRIORITY,
   type NotificationKind,
@@ -53,6 +55,18 @@ export interface NotifiedTask {
   description: string;
   priority: TaskPriority;
 }
+
+/** A batch of new package updates on one host, as its notice tells it. */
+export interface PackageNotice {
+  names: string[];
+  security: number;
+  // Of its security fixes: those installed by themselves in the window or by unattended-upgrades, those listed apart.
+  installedAlone: number;
+  heldBack: number;
+}
+
+// What a host's package notices are about, so a newer one or the updates' end calls off those that wait.
+const packageResource = (hostId: string) => `packages:${hostId}`;
 
 export interface NotificationChannels {
   gotify: GotifySettings | null;
@@ -221,6 +235,7 @@ export class Notifier {
     if (!atLeast(task.priority, NOTIFY_FROM_PRIORITY)) {
       return;
     }
+    if (reopened && this.reopenedLately(task)) return;
     const title = reopened
       ? NOTIFY_TEXT.reopened(task.number, task.title)
       : NOTIFY_TEXT.opened(task.number, task.title);
@@ -244,8 +259,20 @@ export class Notifier {
     );
   }
 
+  // Told of coming back within the spacing, at the same priority or higher: this return says nothing new.
+  private reopenedLately(task: NotifiedTask): boolean {
+    const last = this.outbox?.lastAbout(DELIVERY_RESOURCE.task, task.id, "task_reopened") ?? null;
+    if (last === null) return false;
+    const recent = this.clock() - last.createdAt < REOPENED_NOTICE_SPACING_MILLISECONDS;
+    const louder = task.priority !== last.priority && atLeast(task.priority, last.priority);
+    return recent && !louder;
+  }
+
   /** Only what was worth waking someone for is worth saying it is over: by itself, or how Autoheal ended it. */
   async taskResolved(task: NotifiedTask, body: string = NOTIFY_TEXT.resolvedBody) {
+    // Its opening may still wait, as through quiet hours: over now, it is not told later as if it were news. Before
+    // anything is said of the ending, which a lesser task never is and a full queue may refuse.
+    this.outbox?.withdraw(DELIVERY_RESOURCE.task, task.id);
     if (!atLeast(task.priority, TASK_PRIORITY.high)) {
       return;
     }
@@ -267,6 +294,43 @@ export class Notifier {
         hostId: task.hostId,
       },
     );
+  }
+
+  /**
+   * New package updates on a host, in one message for the batch, queued as every alert is: routed, held through quiet
+   * hours, tried again per channel. Its key makes the same batch one event however often it is handed over. Returns the
+   * event, or null where nothing queues alerts.
+   */
+  packageNotice(hostId: string, hostLabel: string, notice: PackageNotice, key: string): string | null {
+    if (this.outbox === undefined) return null;
+    const priority = notice.security > 0 ? TASK_PRIORITY.medium : TASK_PRIORITY.low;
+    return this.outbox.enqueue(
+      {
+        key,
+        kind: "package_notice",
+        resourceKind: DELIVERY_RESOURCE.system,
+        resourceId: packageResource(hostId),
+        hostId,
+      },
+      {
+        title: NOTIFY_TEXT.packageNotice(hostLabel, notice.names.length, notice.security),
+        body: NOTIFY_TEXT.packageNoticeBody(notice),
+        priority,
+        link: HOST_UPDATES_LINK(this.publicBaseUrl, hostId),
+        action: NOTIFY_TEXT.openUpdates,
+        tag: NTFY_TAGS[priority],
+      },
+    );
+  }
+
+  /** Whether a package notice has gone nowhere yet, so news since can still be told in its place. */
+  packageNoticeUnsent(eventId: string): boolean {
+    return this.outbox?.unsent(eventId) ?? false;
+  }
+
+  /** A host's package notices that wait are called off: what they told of is gone, or told in a newer one. */
+  withdrawPackageNotices(hostId: string, except: string | null = null) {
+    this.outbox?.withdraw(DELIVERY_RESOURCE.system, packageResource(hostId), except);
   }
 
   /** A runner handled an incident: worded as the runner would, on every channel set up here. */

@@ -240,16 +240,33 @@ export async function findLeftovers(root: string, budget: ScanBudget = new ScanB
   return found.toSorted((first, second) => second.bytes - first.bytes).slice(0, HOME_REVIEW_LIMITS.listed);
 }
 
-async function yamlNamesIn(root: string, folder: string, budget: ScanBudget, depth = 0): Promise<string[]> {
+// A folder that is simply not there: the usual folders are optional, and one missing is nothing left out.
+const isAbsent = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+
+/**
+ * The YAML in a folder and the folders inside it. A folder that is there and cannot be listed, or stops listing
+ * partway, is named in `unlisted`: what it holds was not looked at, which is not the same as it holding nothing.
+ */
+async function yamlNamesIn(
+  root: string,
+  folder: string,
+  budget: ScanBudget,
+  unlisted: string[],
+  depth = 0,
+): Promise<string[]> {
   const names: string[] = [];
   const subfolders: string[] = [];
-  for await (const entry of entriesOf(join(root, folder), budget)) {
-    const path = join(folder, entry.name);
-    if (YAML_NAME.test(entry.name)) names.push(path);
-    if (entry.isDirectory() && depth < HOME_REVIEW_LIMITS.scanDepth) subfolders.push(path);
+  try {
+    for await (const entry of entriesOf(join(root, folder), budget)) {
+      const path = join(folder, entry.name);
+      if (YAML_NAME.test(entry.name)) names.push(path);
+      if (entry.isDirectory() && depth < HOME_REVIEW_LIMITS.scanDepth) subfolders.push(path);
+    }
+  } catch (error) {
+    if (!isAbsent(error)) unlisted.push(folder);
   }
   for (const subfolder of subfolders) {
-    names.push(...(await yamlNamesIn(root, subfolder, budget, depth + 1).catch(() => [])));
+    names.push(...(await yamlNamesIn(root, subfolder, budget, unlisted, depth + 1)));
   }
   return names;
 }
@@ -268,12 +285,17 @@ export async function readYamlFiles(
     if (YAML_NAME.test(entry.name) && !LEFTOVER_NAME.test(entry.name)) names.push(entry.name);
   }
   const nested: string[] = [];
+  const unlisted: string[] = [];
   for (const folder of CODE_FOLDERS) {
-    nested.push(...(await yamlNamesIn(root, folder, budget).catch(() => [])));
+    nested.push(...(await yamlNamesIn(root, folder, budget, unlisted)));
   }
   const paths = [...names.toSorted(), ...nested.toSorted()].filter(isOpenable);
   const files: { path: string; text: string }[] = [];
-  const skipped: HomeSkippedFile[] = [];
+  // Said first, so a long list of files that could not be read never pushes a whole folder off it.
+  const skipped: HomeSkippedFile[] = unlisted.map((folder) => ({
+    path: `${folder}/`,
+    why: HOME_SKIPPED_WHY.unreadable,
+  }));
   let next = 0;
   const reader = async () => {
     while (next < paths.length && !budget.stopped) {

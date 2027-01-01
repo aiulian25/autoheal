@@ -18,7 +18,7 @@ import {
 } from "../../../test/support/control-plane.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { heartbeatWith } from "../../../test/support/inventory.js";
-import { AGENT_AUTOHEAL, JOB_ACTION } from "../../shared/constants.js";
+import { AGENT_AUTOHEAL, JOB_ACTION, type JobAction } from "../../shared/constants.js";
 
 describe("maintenance windows", () => {
   let plane: TestControlPlane;
@@ -136,5 +136,26 @@ describe("maintenance windows", () => {
     expect(plane.services.jobsService.take(hostRow)).toEqual([
       expect.objectContaining({ id: job.id, automatic: true }),
     ]);
+  });
+
+  // FIX-253: a window for one container holds that container, and the host's changes; a look at the packages goes on.
+  it.each([
+    ["for one container", "web", { check: false, upgrade: true, web: true, other: false }],
+    ["for the whole host", null, { check: true, upgrade: true, web: true, other: true }],
+  ] as const)("asked about the host itself under a window %s", async (_case, containerName, expected) => {
+    await heartbeat();
+    expect((await create(containerName)).statusCode).toBe(200);
+    const held = (name: string, action?: JobAction) => plane.services.maintenance.held(host.host.id, name, action);
+
+    expect({
+      check: held("", JOB_ACTION.checkPackages),
+      upgrade: held("", JOB_ACTION.upgradePackages),
+      web: held("web"),
+      other: held("paperless"),
+    }).toEqual(expected);
+    const actor = { kind: "agent", agent: AGENT_AUTOHEAL } as const;
+    const check = () => plane.services.jobsService.request(actor, host.host.id, "", JOB_ACTION.checkPackages, null);
+    if (expected.check) expect(check).toThrow("maintenance_active");
+    else expect(check()).toMatchObject({ action: JOB_ACTION.checkPackages });
   });
 });

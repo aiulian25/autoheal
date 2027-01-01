@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PackageFacts } from "../../shared/protocol.js";
 import { DISTRIBUTION_LIFECYCLE, LIFECYCLE_DATES_AS_OF } from "./distribution-lifecycle.js";
-import { lifecycleOf } from "./lifecycle.js";
+import { lifecycleOf, type LifecycleCatalog } from "./lifecycle.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const facts = (id: string, versionId: string, proxmox = false) =>
@@ -46,5 +46,44 @@ describe("how long a host's release gets security fixes", () => {
     expect(lifecycleOf(facts("debian", "99"), Date.now())).toBeNull();
     expect(lifecycleOf({ release: null } as unknown as PackageFacts, Date.now())).toBeNull();
     expect(lifecycleOf(null, Date.now())).toBeNull();
+  });
+});
+
+// FIX-231: on a catalog made here, so nothing below depends on what endoflife.date said last.
+describe("a catalog entry whose dates cannot all be read", () => {
+  const NOW = Date.UTC(2026, 11, 31);
+  const fedora = (eol: string | boolean, extendedSupport: string | boolean = false): LifecycleCatalog => ({
+    fedora: [{ cycle: "43", eol, extendedSupport }],
+  });
+  const status = (catalog: LifecycleCatalog, now = NOW) => lifecycleOf(facts("fedora", "43"), now, catalog)?.status;
+
+  it("reads real days and yes or no as before, the last supported day and the first unsupported one too", () => {
+    expect(status(fedora("2026-12-09"))).toBe("unsupported");
+    expect(status(fedora("2026-12-31"))).toBe("unsupported");
+    expect(status(fedora("2027-01-01"))).toBe("ending");
+    expect(status(fedora("2028-12-09"))).toBe("supported");
+    expect(status(fedora(false))).toBe("supported");
+    expect(status(fedora(true))).toBe("unsupported");
+    expect(status(fedora(true, true))).toBe("unsupported");
+    expect(status(fedora(true, "2030-01-01"))).toBe("extended");
+  });
+
+  it.each(["TBD", "", "soon", "2026-13-40"])(
+    "has no opinion when the end of free fixes is %j: never supported",
+    (eol) => {
+      expect(lifecycleOf(facts("fedora", "43"), NOW, fedora(eol))).toBeNull();
+    },
+  );
+
+  it("has no opinion when free fixes ended and the end of paid support cannot be read", () => {
+    expect(lifecycleOf(facts("fedora", "43"), NOW, fedora("2026-12-09", "TBD"))).toBeNull();
+  });
+
+  it("still knows a release whose free fixes go on, and gives no date for paid support it cannot read", () => {
+    expect(lifecycleOf(facts("fedora", "43"), NOW, fedora("2028-12-09", "TBD"))).toMatchObject({
+      status: "supported",
+      securityUntil: "2028-12-09",
+      extendedUntil: null,
+    });
   });
 });

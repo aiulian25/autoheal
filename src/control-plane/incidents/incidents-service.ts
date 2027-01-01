@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, gte, inArray, lt, ne, or, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, lt, lte, ne, or, type SQL } from "drizzle-orm";
 import {
   API_ERRORS,
   type ApprovalView,
@@ -42,7 +42,11 @@ export interface IncidentFilters {
   hostId?: string;
   containerName?: string;
   status?: IncidentStatus;
+  // Only those changed at or after this moment.
+  updatedSince?: number;
   limit?: number;
+  // The newest by when each was detected, not by when its report arrived: reports can arrive late and out of order.
+  byDetection?: boolean;
 }
 
 // Where a background pass stopped in its turn through the incidents in one status: the last one it was given.
@@ -368,6 +372,26 @@ export class IncidentsService {
     return stuck.length;
   }
 
+  /** Its decision failed here, saying why: its runner, refused, decides on its own and reports that. */
+  cancelFailedDecision(incidentId: string, reason: string) {
+    this.addEvent(incidentId, TRACE.decisionFailed, { reason });
+    this.update(incidentId, { status: INCIDENT_STATUS.cancelled });
+  }
+
+  /** Those still deciding since before `before`: no runner waits so long, so each has decided alone by now. */
+  cancelOverdueDecisions(before: number): number {
+    const overdue = this.databaseHandle.database
+      .select({ id: incidents.id })
+      .from(incidents)
+      .where(and(eq(incidents.status, INCIDENT_STATUS.deciding), lte(incidents.createdAt, before)))
+      .all();
+    for (const { id } of overdue) {
+      this.addEvent(id, TRACE.decisionOverdue);
+      this.update(id, { status: INCIDENT_STATUS.cancelled });
+    }
+    return overdue.length;
+  }
+
   /** The runner stopped waiting for this decision and handled the failure itself. */
   cancelAbandoned(incidentId: string) {
     this.addEvent(incidentId, TRACE.runnerGaveUp);
@@ -555,12 +579,17 @@ export class IncidentsService {
     if (filters.status !== undefined) {
       conditions.push(eq(incidents.status, filters.status));
     }
+    if (filters.updatedSince !== undefined) {
+      conditions.push(gte(incidents.updatedAt, filters.updatedSince));
+    }
     return this.databaseHandle.database
       .select({ incident: incidents, hostLabel: hosts.label })
       .from(incidents)
       .innerJoin(hosts, eq(hosts.id, incidents.hostId))
       .where(and(...conditions))
-      .orderBy(desc(incidents.createdAt))
+      .orderBy(
+        ...(filters.byDetection ? [desc(incidents.detectedAt), desc(incidents.id)] : [desc(incidents.createdAt)]),
+      )
       .limit(Math.min(filters.limit ?? most, most))
       .all()
       .map(({ incident, hostLabel }) => summaryView(incident, hostLabel));

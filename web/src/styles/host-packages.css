@@ -19,3 +19,9 @@
 .host-changes li {
   overflow-wrap: anywhere;
 }
+
+/* What changes how a host's package counts read (a failed refresh, a repair, a silent host), said before them. */
+.update-card .package-standing {
+  color: var(--warning);
+  font-weight: var(--weight-strong);
+}

@@ -13,10 +13,11 @@ import { rolloutJobSchema, type RolloutJob } from "../../shared/rollouts.js";
 import type { OwnerCheck } from "../auth/owner-check.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, lte, notInArray, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { API_ERRORS, type JobView } from "../../shared/api.js";
 import {
+  HOST_PACKAGE_OUTCOMES,
   ACTOR_SYSTEM,
   AGENT_AUTOHEAL,
   AGENT_NAMES,
@@ -39,6 +40,7 @@ import {
   CONTAINER_BACKUP_ACTIONS,
   CONTAINER_BACKUP_ANSWER_MILLISECONDS,
   JOB_EXPIRED,
+  JOB_HOST_REVOKED,
   JOB_EXPIRY_MILLISECONDS,
   JOB_LIST_LIMIT,
   JOB_NO_ANSWER,
@@ -61,10 +63,12 @@ import {
   type JobAction,
   JOB_OUTPUT_EVENT_MILLISECONDS,
   LIVE_EVENT,
+  type PackageCheckCause,
 } from "../../shared/constants.js";
 import type { Job, JobProgress, JobResult, UpdateProgress } from "../../shared/protocol.js";
 import type { AuditLog } from "../audit/audit-log.js";
 import type { DatabaseHandle } from "../database/connection.js";
+import { beforeReboot, checkRecovery, recoveryNotice } from "../power/service-recovery.js";
 import { hosts, jobs } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import type { HostRow } from "../hosts/hosts-service.js";
@@ -91,6 +95,9 @@ const storedBackupCovered = (json: string | null) =>
   json === null ? null : backupCovered(JSON.parse(json) as BackupJobDetails);
 // What a job names besides its container: the packages an upgrade upgrades, the images a removal removes.
 // What a job names besides its container, and whether an update is put back at once when it does not hold.
+// The one mode a package check is stored with besides the usual: of the lists as they are, no refresh.
+const RESCAN_MODE = "rescan";
+
 interface JobDetails {
   rollout?: RolloutJob;
   expectedResourcesFingerprint?: string;
@@ -107,6 +114,16 @@ interface JobDetails {
   tag?: string;
   // The registry digest of the image a person said yes to: the update goes to that image or not at all.
   expectedDigest?: string;
+  // The boot a reminder's reboot was asked on: handed out only while the host still needs one on that boot.
+  neededOnBoot?: string;
+  // The latest moment it may be handed to its host and started there: the close of the window it was scheduled in.
+  startBy?: number;
+  // A person's reboot, asked for though they were told the host's packages are half-installed.
+  despiteHalfInstalled?: boolean;
+  // A package check of the lists the host already has, without refreshing them.
+  rescan?: boolean;
+  // Why Autoheal asked a package check; none for a person's.
+  cause?: PackageCheckCause;
 }
 
 // Whether a job on its way was reviewed, or is a rollout's, otherwise than a request for the same action is: such a
@@ -147,7 +164,13 @@ export class JobsService {
   rolloutDispatchAllowed: (jobId: string) => boolean = () => false;
   // Why a waiting job may not be handed to its host now, asked as the host collects it: null when it may. For what
   // was queued on evidence that does not keep, as a reboot plan's step is. The job then fails, saying why.
-  deliveryProblem: (jobId: string) => string | null = () => null;
+  deliveryProblem: (
+    jobId: string,
+    hostId: string,
+    action: string,
+    neededOnBoot: string | null,
+    despiteHalfInstalled: boolean,
+  ) => string | null = () => null;
   private readonly finishedListeners: ((job: JobRow, succeeded: boolean) => void)[] = [];
   // Each update or recreate on its way: what its runner said of it last. Gone with the job's end, or a restart.
   private readonly progressOf = new Map<string, UpdateProgress>();
@@ -161,7 +184,7 @@ export class JobsService {
     private readonly inventory: Pick<InventoryService, "containers" | "unusedImages" | "networks" | "volumes">,
     private readonly live: Pick<LiveEvents, "publish">,
     private readonly clock: () => number = Date.now,
-    private readonly maintenanceHeld: (hostId: string, name: string) => boolean = () => false,
+    private readonly maintenanceHeld: (hostId: string, name: string, action: JobAction) => boolean = () => false,
     private readonly owner: Pick<OwnerCheck, "is" | "require">,
   ) {}
 
@@ -194,7 +217,7 @@ export class JobsService {
     )
       throw new DomainError(API_ERRORS.resourceForbidden);
     if (author.kind === "user") this.owner.require(author.actor.userId);
-    if ((author.kind === "agent" || details.rollout) && this.maintenanceHeld(hostId, containerName))
+    if ((author.kind === "agent" || details.rollout) && this.maintenanceHeld(hostId, containerName, action))
       throw new DomainError(API_ERRORS.maintenanceActive);
     // Once each, and sorted: the same images ticked in another order are the same removal.
     const images = [...new Set(details.images)].toSorted();
@@ -227,6 +250,7 @@ export class JobsService {
     const undoIfUnhealthy = details.undoIfUnhealthy ?? false;
     const expectedDigest = details.expectedDigest ?? null;
     const covered = backupCovered(details.backup);
+    const packageCheckMode = action === JOB_ACTION.checkPackages && details.rescan === true ? RESCAN_MODE : null;
     // Every open job that acts on the same things, however it is to be done.
     const open = this.database
       .select()
@@ -242,6 +266,8 @@ export class JobsService {
           volumeJson === null ? isNull(jobs.volumeJson) : eq(jobs.volumeJson, volumeJson),
           stackJson === null ? isNull(jobs.stackJson) : eq(jobs.stackJson, stackJson),
           targetTag === null ? isNull(jobs.targetTag) : eq(jobs.targetTag, targetTag),
+          // A check that refreshes the sources and one that does not are two checks; only the same kind is joined.
+          packageCheckMode === null ? isNull(jobs.packageCheckMode) : eq(jobs.packageCheckMode, packageCheckMode),
           inArray(jobs.status, OPEN_JOBS),
         ),
       )
@@ -263,12 +289,16 @@ export class JobsService {
       return this.view(waiting.id);
     }
     const now = this.clock();
+    const packageSequence = action === JOB_ACTION.checkPackages ? this.nextPackageSequence(hostId) : null;
     const job = this.database
       .insert(jobs)
       .values({
         id: randomUUID(),
         hostId,
         taskId,
+        packageSequence,
+        packageCheckMode,
+        packageCheckCause: action === JOB_ACTION.checkPackages ? (details.cause ?? null) : null,
         containerName,
         action,
         requestedByUserId: author.kind === "user" ? author.actor.userId : null,
@@ -286,6 +316,9 @@ export class JobsService {
         targetTag,
         expectedDigest,
         expectedResourcesFingerprint: details.expectedResourcesFingerprint ?? null,
+        neededOnBoot: details.neededOnBoot ?? null,
+        despiteHalfInstalled: details.despiteHalfInstalled === true,
+        startBy: details.startBy ?? null,
         rolloutJson: details.rollout ? JSON.stringify(rolloutJobSchema.parse(details.rollout)) : null,
       })
       .returning()
@@ -299,6 +332,18 @@ export class JobsService {
     return this.view(job.id);
   }
 
+  // The host's next package check number, taken as the check is asked for: one asked later is always newer. A job
+  // already on its way that a request joins keeps the number it has.
+  private nextPackageSequence(hostId: string): number {
+    const reserved = this.database
+      .update(hosts)
+      .set({ packageSequence: sql`${hosts.packageSequence} + 1` })
+      .where(eq(hosts.id, hostId))
+      .returning({ sequence: hosts.packageSequence })
+      .get();
+    return reserved!.sequence;
+  }
+
   /** This host's waiting actions, each delivered once; ones nobody collected in time expire. */
   take(host: HostRow): Job[] {
     this.expireStale();
@@ -309,21 +354,28 @@ export class JobsService {
       .where(and(eq(jobs.hostId, host.id), eq(jobs.status, JOB_STATUS.pending)))
       .all();
     const available = pending.filter((job) => {
-      const problem = this.deliveryProblem(job.id);
+      const problem = this.deliveryProblem(job.id, host.id, job.action, job.neededOnBoot, job.despiteHalfInstalled);
       if (problem !== null) {
         this.failBeforeDelivery(job, now, problem);
         return false;
       }
+      // Scheduled into a window that has closed since: asked in time, collected too late.
+      if (job.startBy !== null && now >= job.startBy) {
+        this.failBeforeDelivery(job, now, HOST_PACKAGE_OUTCOMES.windowClosed);
+        return false;
+      }
       if (
         job.rolloutJson !== null &&
-        (!host.rollouts || !this.rolloutDispatchAllowed(job.id) || this.maintenanceHeld(host.id, job.containerName))
+        (!host.rollouts ||
+          !this.rolloutDispatchAllowed(job.id) ||
+          this.maintenanceHeld(host.id, job.containerName, job.action))
       )
         return false;
       if (job.expectedResourcesFingerprint !== null && !host.operationPreviews) {
         this.failBeforeDelivery(job, now, JOB_OUTCOMES.reviewedScopeUnsupported);
         return false;
       }
-      if (job.requestedByAgent !== null) return !this.maintenanceHeld(host.id, job.containerName);
+      if (job.requestedByAgent !== null) return !this.maintenanceHeld(host.id, job.containerName, job.action);
       try {
         if (!job.requestedByUserId) throw new DomainError(API_ERRORS.resourceForbidden);
         this.owner.require(job.requestedByUserId);
@@ -361,7 +413,12 @@ export class JobsService {
         const deliveredBootId = isPowerAction(job.action) ? bootId : null;
         this.database
           .update(jobs)
-          .set({ status: JOB_STATUS.delivered, deliveredAt: now, deliveredBootId })
+          .set({
+            status: JOB_STATUS.delivered,
+            deliveredAt: now,
+            deliveredBootId,
+            rebootServices: job.action === JOB_ACTION.reboot ? beforeReboot(host) : null,
+          })
           .where(eq(jobs.id, job.id))
           .run();
       }
@@ -382,7 +439,17 @@ export class JobsService {
       expiresAt: job.expiresAt,
     };
     if (isHostPackageAction(job.action)) {
-      return { ...delivered, action: job.action, packages: requestedPackagesOf(job.packagesJson) };
+      const startBy = job.startBy === null ? {} : { startBy: job.startBy };
+      const despite = job.despiteHalfInstalled ? { despiteHalfInstalled: true as const } : {};
+      const rescan = job.packageCheckMode === RESCAN_MODE ? { rescan: true as const } : {};
+      return {
+        ...delivered,
+        ...startBy,
+        ...despite,
+        ...rescan,
+        action: job.action,
+        packages: requestedPackagesOf(job.packagesJson),
+      };
     }
     if (job.action === JOB_ACTION.removeImages) {
       return { ...delivered, action: job.action, images: imagesOf(job.imagesJson) };
@@ -441,6 +508,17 @@ export class JobsService {
     };
   }
 
+  /**
+   * A job nobody has collected, taken back by what asked for it, with why. False where its host already has it, or it
+   * has ended: that one is followed to its end instead.
+   */
+  withdraw(jobId: string, outcome: string): boolean {
+    const job = this.database.select().from(jobs).where(eq(jobs.id, jobId)).get();
+    if (job?.status !== JOB_STATUS.pending) return false;
+    this.failBeforeDelivery(job, this.clock(), outcome);
+    return true;
+  }
+
   private failBeforeDelivery(job: JobRow, now: number, outcome: string, workOutcome: string = outcome) {
     this.database
       .update(jobs)
@@ -465,7 +543,7 @@ export class JobsService {
       host.rollouts &&
       this.owner.is(job.requestedByUserId) &&
       this.rolloutDispatchAllowed(job.id) &&
-      !members.some((member) => this.maintenanceHeld(host.id, member.name))
+      !members.some((member) => this.maintenanceHeld(host.id, member.name, job.action))
     );
   }
 
@@ -479,7 +557,11 @@ export class JobsService {
     const boot = bootOf(host);
     // A host that came back from a new boot did what its reboot or shutdown asked, whatever its runner could say:
     // one that restarted with it may only know that it was interrupted.
-    const result = this.cameBack(job, boot) ? this.poweredOff(job) : reported;
+    const back = this.cameBack(job, boot);
+    // A successful systemctl request is an acknowledgement, not evidence of a boot.
+    if (job.action === JOB_ACTION.reboot && reported.succeeded && !back && job.deliveredBootId) return;
+    if (back && this.waitingForServices(job, host)) return;
+    const result = back ? this.poweredOff(job) : reported;
     const finished = this.settle(job, result, awaitingLateResult);
     // What became of it is its host's to say, at its next report: nobody is told of an end before that (`noteBoot`).
     if (this.awaitsItsHost(finished, boot)) {
@@ -554,6 +636,17 @@ export class JobsService {
    * the host's first report since says what became of the job, and only then is anyone told of its end. Called once
    * a report is recorded, with the host as it was before it.
    */
+  private waitingForServices(job: JobRow, host: HostRow) {
+    if (!job.rebootServices) return false;
+    const snapshot = checkRecovery(job.rebootServices, host, this.clock());
+    const raw = JSON.stringify(snapshot);
+    if (raw !== job.rebootServices) {
+      this.database.update(jobs).set({ rebootServices: raw }).where(eq(jobs.id, job.id)).run();
+      job.rebootServices = raw;
+    }
+    return recoveryNotice(raw, this.clock())?.overdue === false;
+  }
+
   noteBoot(asItWas: HostRow) {
     const host = this.database.select().from(hosts).where(eq(hosts.id, asItWas.id)).get();
     if (host === undefined) {
@@ -571,6 +664,15 @@ export class JobsService {
         ),
       )
       .all();
+    for (const job of powerJobs) {
+      if (
+        job.status === JOB_STATUS.failed &&
+        job.rebootServices &&
+        recoveryNotice(job.rebootServices, this.clock()) &&
+        this.cameBack(job, boot)
+      )
+        this.waitingForServices(job, host);
+    }
     const poweredOff = powerJobs.filter((job) => job.status === JOB_STATUS.delivered && this.cameBack(job, boot));
     for (const job of poweredOff) {
       this.complete(host, job.id, this.poweredOff(job));
@@ -583,7 +685,16 @@ export class JobsService {
     // word.
     const shownDone = (job: JobRow) => decidedNow(job) && this.cameBack(job, boot);
     const knownDone = (job: JobRow) => cutShortByRestart(job) && bootedMeanwhile(job, boot);
-    const doneAfterAll = powerJobs.filter((job) => shownDone(job) || knownDone(job));
+    const doneAfterAll = powerJobs.filter(
+      (job) =>
+        (shownDone(job) ||
+          knownDone(job) ||
+          (cutShortByRestart(job) &&
+            this.cameBack(job, boot) &&
+            job.rebootServices &&
+            JSON.parse(job.rebootServices).checkedAt)) &&
+        !this.waitingForServices(job, host),
+    );
     for (const job of doneAfterAll) {
       const done = this.poweredOff(job);
       this.announce(this.settle(job, done, true), done.succeeded);
@@ -635,6 +746,8 @@ export class JobsService {
     if (job.action === JOB_ACTION.shutdown) {
       return { succeeded: true, outcome: POWER_OUTCOMES.shutDown, output: null };
     }
+    const notice = recoveryNotice(job.rebootServices, this.clock());
+    if (notice) return { succeeded: false, outcome: notice.message, output: null };
     const minutes = Math.round((this.clock() - (job.deliveredAt ?? this.clock())) / MILLISECONDS_PER_MINUTE);
     return { succeeded: true, outcome: JOB_REBOOTED(minutes), output: null };
   }
@@ -917,6 +1030,23 @@ export class JobsService {
     for (const job of [...expired, ...unanswered]) {
       this.announce(job, false);
     }
+  }
+
+  /**
+   * A revoked host's actions not yet handed to its runner end with it, saying why, their tasks back with a person:
+   * should the host be let back, none of them is handed over then. What it was handed already keeps its own end.
+   */
+  endForRevokedHost(hostId: string) {
+    const ended = this.database
+      .update(jobs)
+      .set({ status: JOB_STATUS.expired, completedAt: this.clock(), outcome: JOB_HOST_REVOKED })
+      .where(and(eq(jobs.hostId, hostId), eq(jobs.status, JOB_STATUS.pending)))
+      .returning()
+      .all();
+    for (const job of ended.filter((candidate) => candidate.taskId !== null)) {
+      this.finishWork(job, false, JOB_HOST_REVOKED);
+    }
+    for (const job of ended) this.announce(job, false);
   }
 
   private announce(job: JobRow, succeeded: boolean) {

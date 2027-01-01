@@ -6,6 +6,7 @@ import {
   composeOf,
   draftOf,
   envLine,
+  folderSharedWithDatabase,
   installSpecSchema,
   isDeniedSource,
   looksLikeImage,
@@ -176,6 +177,36 @@ describe("a new app's first proposal", () => {
         { source: "./data", target: "/app/data" },
         { source: "./data-2", target: "/data" },
       ]);
+    });
+
+    // FIX-106: the database added beside an app keeps its data in ./db, whatever the app's image calls its own.
+    it("never takes the folder the app's own database keeps its data in, with a database or before one is added", () => {
+      const withDatabase = draftOf(mealie.image, facts({ volumes: ["/srv/db"] }), profile, mealie).spec;
+      expect(withDatabase.database).not.toBeNull();
+      expect(sourcesOf(withDatabase)).toEqual(["./data", "./srv-db"]);
+      expect(folderSharedWithDatabase(withDatabase)).toBeNull();
+      // Each folder is mounted into one container only.
+      const compose = composeOf(withDatabase);
+      expect(compose.match(/"\.\/db:/g)).toHaveLength(1);
+      expect(compose).toContain('"./db:/var/lib/postgresql/data"');
+      expect(compose).toContain('"./srv-db:/srv/db"');
+
+      const withoutOne = draftOf("a/b", facts({ volumes: ["/srv/db", "/db"] }), profile).spec;
+      expect(withoutOne.database).toBeNull();
+      expect(sourcesOf(withoutOne)).toEqual(["./srv-db", "./db-2"]);
+    });
+
+    it("says which of an app's folders is its database's too, however the path is written, and only with a database", () => {
+      const app = draftOf(mealie.image, facts(), profile, mealie).spec;
+      const mounting = (source: string) => ({ ...app, mounts: [...app.mounts, { source, target: "/srv/db" }] });
+      expect(folderSharedWithDatabase(mounting("./db"))).toBe("./db");
+      expect(folderSharedWithDatabase(mounting("./db/"))).toBe("./db/");
+      expect(folderSharedWithDatabase(mounting("././db"))).toBe("././db");
+      // Other folders, the same name elsewhere on the host, and an app with no database of its own.
+      expect(folderSharedWithDatabase(mounting("./db-2"))).toBeNull();
+      expect(folderSharedWithDatabase(mounting("./db/files"))).toBeNull();
+      expect(folderSharedWithDatabase(mounting("/srv/db"))).toBeNull();
+      expect(folderSharedWithDatabase({ ...mounting("./db"), database: null })).toBeNull();
     });
 
     it("is named as before where nothing else wants that name", () => {

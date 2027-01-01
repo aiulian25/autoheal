@@ -13,6 +13,7 @@ import {
   type BoardView,
   type ContainerView,
   type HostMetricsView,
+  type HostPackageSummaryView,
   type HostView,
 } from "../../../src/shared/api.js";
 import {
@@ -35,6 +36,7 @@ import {
   boardQuery,
   containersQuery,
   enrolledHostsQuery,
+  hostPackageSummariesQuery,
   hostsQuery,
   localHostQuery,
   overviewQuery,
@@ -234,16 +236,28 @@ function HostCard({ host, facts }: { host: HostView; facts: HostFacts }) {
   );
 }
 
-/** New images for the host's containers, and its own packages' updates: everything the host's Updates hold. */
-export const waitingUpdates = (host: HostView, containers: readonly ContainerView[]) =>
+/**
+ * New images for the host's containers, and its own packages' updates: everything the host's Updates hold. Its
+ * packages as its last check counted them, as its own card does; Ubuntu's own hint only for a host never checked.
+ */
+export const waitingUpdates = (
+  host: HostView,
+  containers: readonly ContainerView[],
+  packages: HostPackageSummaryView | undefined,
+) =>
   containers.filter((container) => container.hostId === host.id && hasUpdate(container)).length +
-  (host.health?.pendingUpdates ?? 0);
+  (packages?.counts.available ?? host.health?.pendingUpdates ?? 0);
 
 // The same counts the Attention page groups under Updates, Fix and Decide, host by host.
-function factsOf(host: HostView, containers: readonly ContainerView[], board: BoardView | undefined): HostFacts {
+function factsOf(
+  host: HostView,
+  containers: readonly ContainerView[],
+  board: BoardView | undefined,
+  packages: HostPackageSummaryView | undefined,
+): HostFacts {
   const { decisions, problems } = whatNeedsYou(board?.needsYou ?? []);
   return {
-    updates: waitingUpdates(host, containers),
+    updates: waitingUpdates(host, containers, packages),
     problems: problems.filter((card) => card.task.hostId === host.id).length,
     decisions: decisions.filter((card) => card.incident.hostId === host.id).length,
   };
@@ -302,6 +316,7 @@ export function FleetPage() {
   const board = useQuery(boardQuery);
   const overview = useQuery(overviewQuery);
   const local = useQuery(localHostQuery);
+  const summaries = useQuery(hostPackageSummariesQuery);
   if (hosts.data === undefined) {
     return (
       <div className="page">
@@ -326,7 +341,7 @@ export function FleetPage() {
       {hosts.data.length === 0 && <p className="card muted">{TEXT.hosts.empty}</p>}
       <div className="host-grid">
         {hosts.data.map((host) => (
-          <HostCard key={host.id} host={host} facts={factsOf(host, list, board.data)} />
+          <HostCard key={host.id} host={host} facts={factsOf(host, list, board.data, summaries.data?.get(host.id))} />
         ))}
         {home !== null && <HomeAssistantFleetCard home={home} />}
         {<ConnectHostTile hosts={hosts.data} />}

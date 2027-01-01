@@ -20,8 +20,9 @@ export class RestoreCoordinator {
   private closed = false;
   private restoresEnded = false;
   private restoring: Promise<unknown> | null = null;
+  // From the first step of a shutdown on: a restore that ends while the shutdown waits for it starts nothing again.
   get shuttingDown() {
-    return this.stopping;
+    return this.stopping || this.restoresEnded;
   }
   get busy() {
     return this.stopping || this.owner !== null;
@@ -113,7 +114,9 @@ export class RestoreCoordinator {
     this.reconciled = false;
     const operation = this.context.run({ generation: this.generation, owner }, async () => {
       try {
-        for (const pause of this.paused) pause();
+        // Each is paused, then the restore is refused if any could not be; the resume below follows either way.
+        const failures = this.pauseAll();
+        if (failures.length > 0) throw failures[0];
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => reject(new DomainError(API_ERRORS.restoreDrainBusy)), timeoutMilliseconds);
@@ -168,15 +171,31 @@ export class RestoreCoordinator {
   /** Permanently stop admission, quiesce streams/connectors and drain before SQLite is closed. */
   async shutdown() {
     return this.context.run({ generation: this.generation }, async () => {
+      let failures: unknown[] = [];
       if (!this.stopping) {
         this.stopping = true;
-        for (const pause of this.paused) pause();
+        failures = this.pauseAll();
       }
       await this.restoreOver();
       while (this.active.size > 0) await Promise.allSettled([...this.active]);
       this.closed = true;
       this.generation += 1;
+      // Told only once all is drained and closed to calls: one step that failed never leaves the rest running.
+      if (failures.length > 0) throw failures[0];
     });
+  }
+
+  // Every pause step, though one before it failed; what failed, in order.
+  private pauseAll(): unknown[] {
+    const failures: unknown[] = [];
+    for (const pause of this.paused) {
+      try {
+        pause();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    return failures;
   }
 
   private track(promise: Promise<unknown>) {

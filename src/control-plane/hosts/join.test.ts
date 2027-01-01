@@ -35,6 +35,7 @@ import {
 import { sha256Hex } from "../../shared/hash.js";
 import { decodeEnrolment, decodeJoinCode, encodeJoinCode, newToken } from "../../shared/join-code.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
+import { nasRejoinCommand } from "../../shared/runner-install.js";
 import { auditEvents, hosts as hostRows } from "../database/schema.js";
 import { HostsService } from "./hosts-service.js";
 
@@ -559,6 +560,11 @@ describe("joining runners", () => {
       expect(renewed.joinCodeExpiresAt).toBe(controlPlane.clock.now + AN_HOUR);
       expect(decodeEnrolment(renewed.joinCode)!.url).toBe("https://192.168.10.83:9443");
       expect(renewed.rejoinCommand).toContain(`|AUTOHEAL_JOIN=${renewed.joinCode}|' .env && docker compose up -d`);
+      // FIX-230: the same code for a NAS, with its Compose found before the .env is touched.
+      expect(renewed.nasRejoinCommand).toBe(nasRejoinCommand(renewed.joinCode));
+      expect(renewed.nasRejoinCommand.indexOf("docker-compose")).toBeLessThan(
+        renewed.nasRejoinCommand.indexOf("sed -i"),
+      );
       expect((await heartbeat(before)).statusCode).toBe(200);
 
       const after = newToken();

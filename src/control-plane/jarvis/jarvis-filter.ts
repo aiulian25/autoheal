@@ -109,9 +109,18 @@ export function memberOf(key: string) {
 const keyOf = ({ taskId, ask }: JarvisCandidate) => (ask === undefined ? null : memberKey(taskId, ask.brings));
 
 /**
+ * What a yes would bring while its host has not checked again since its runner started, or has not said lately whether
+ * it still needs its restart: it is neither asked nor told until known, and a question open about it stands. No image
+ * digest, tag, boot or updates key is ever empty.
+ */
+export const NOT_KNOWN_YET = "";
+
+/**
  * Whether a question still holds back what it asked about: asked before, and one of its updates still waits as it was,
  * the same task and the very image, version, updates or boot. Kept for that past the time messages are kept, it goes
- * with the rest once that changed or its task closed.
+ * with the rest once that changed or its task closed. A task whose image, updates or boot is not known just now has
+ * not changed: only a reading that says otherwise lets the question go, or the same no would be asked for again when
+ * the same image is read once more.
  */
 export function stillHoldsBack(
   question: Pick<JarvisQuestion, "status" | "members">,
@@ -119,15 +128,9 @@ export function stillHoldsBack(
 ): boolean {
   if (!ASKED_BEFORE.includes(question.status)) return false;
   const waiting = new Set(candidates.flatMap((candidate) => keyOf(candidate) ?? []));
-  return question.members.some((member) => waiting.has(member));
+  const notKnown = new Set(candidates.flatMap(({ taskId, ask }) => (ask?.brings === NOT_KNOWN_YET ? [taskId] : [])));
+  return question.members.some((member) => waiting.has(member) || notKnown.has(memberOf(member).taskId));
 }
-
-/**
- * What a yes would bring while its host has not checked again since its runner started, or has not said lately whether
- * it still needs its restart: it is neither asked nor told until known, and a question open about it stands. No image
- * digest, tag, boot or updates key is ever empty.
- */
-export const NOT_KNOWN_YET = "";
 export const isKnown = ({ ask }: Pick<JarvisCandidate, "ask">) => ask?.brings !== NOT_KNOWN_YET;
 
 // Asked first: a container's update, and a host's updates or its restart; a newer version last. Each kind longest

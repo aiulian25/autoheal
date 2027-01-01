@@ -26,13 +26,20 @@ import { heartbeatWith } from "../../../test/support/inventory.js";
 import { fullySignedInAdmin } from "../../../test/support/second-factor.js";
 import { localRunnerPorts } from "../../runner/application.js";
 import { API_ROUTES, apiPath, type HostView } from "../../shared/api.js";
-import { HOST_KIND, JOIN_FILE_NAME, LOCAL_HOST } from "../../shared/constants.js";
+import {
+  HOST_KIND,
+  JOB_ACTION,
+  JOB_HOST_REVOKED,
+  JOB_STATUS,
+  JOIN_FILE_NAME,
+  LOCAL_HOST,
+} from "../../shared/constants.js";
 import { publicKeyPin, sha256Hex } from "../../shared/hash.js";
 import { decodeJoinCode, newToken } from "../../shared/join-code.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import { SecretBox } from "../database/secret-box.js";
 import { buildRunnerServer } from "../runner-api/runner-server.js";
-import { hosts as hostsTable } from "../database/schema.js";
+import { hosts as hostsTable, users } from "../database/schema.js";
 import { LocalHostRunner } from "./local-host-runner.js";
 import { LocalHostService } from "./local-host-service.js";
 
@@ -195,6 +202,34 @@ describe("the control plane's own machine, looked after in place", () => {
       () => runner.inPlaceOf(host.id),
       (inPlace) => inPlace?.problem === null,
     );
+  });
+
+  // FIX-251: this machine's host comes back as the same host; nothing queued for it before a revoke goes to it then.
+  it("hands none of what was queued before a revoke to the machine once it is added again", async () => {
+    runner.begin();
+    const host = (await until(local, (view) => view?.containerCount === 2))!;
+    await runner.stop();
+    const owner = controlPlane.services.databaseHandle.database.select().from(users).get()!;
+    const actor = {
+      kind: "user",
+      actor: { userId: owner.id, username: owner.username, ip: "127.0.0.1", requestId: "test" },
+    } as const;
+    const queued = controlPlane.services.jobsService.request(actor, host.id, "paperless", JOB_ACTION.restart, null);
+
+    await admin.post(apiPath(API_ROUTES.hostRevoke, { hostId: host.id }));
+    const again = await admin.post(API_ROUTES.localHostReenroll);
+    expect(again.json<HostView>()).toMatchObject({ id: host.id, kind: HOST_KIND.local });
+
+    const row = controlPlane.services.databaseHandle.database
+      .select()
+      .from(hostsTable)
+      .where(eq(hostsTable.id, host.id))
+      .get()!;
+    expect(controlPlane.services.jobsService.take(row)).toEqual([]);
+    expect(controlPlane.services.jobsService.view(queued.id)).toMatchObject({
+      status: JOB_STATUS.expired,
+      outcome: JOB_HOST_REVOKED,
+    });
   });
 
   it("waits for the same one stop however many ticks find its host revoked, and still starts after it", async () => {

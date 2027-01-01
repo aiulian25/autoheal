@@ -26,7 +26,7 @@ import { hostAddress } from "./host-address.js";
 import { localFilesystems, readDrives } from "./host-drives.js";
 import { LOCAL_HOST_FILES, osReleaseValue, requiredText, type HostFiles } from "./host-files.js";
 import { cpuTemperatures } from "./host-sensors.js";
-import { packagesChangedAt, readPackageFacts } from "./package-facts.js";
+import { listsChangedAt, packagesChangedAt, readPackageFacts } from "./package-facts.js";
 
 interface HostHealthSettings {
   // The host's own filesystem, mounted read-only into the runner's container.
@@ -208,6 +208,7 @@ export async function readHostHealth(settings: HostHealthSettings): Promise<Host
 interface WatchedFacts {
   rebootRequired: boolean | null;
   packagesChangedAt: number | null;
+  listsChangedAt: number | null;
 }
 
 /**
@@ -226,6 +227,7 @@ export class HostFactsWatch {
     const facts = {
       rebootRequired: health.rebootRequired,
       packagesChangedAt: health.packages?.databaseChangedAt ?? null,
+      listsChangedAt: health.packages?.listsChangedAt ?? null,
     };
     this.last = { facts, manager: health.packages?.manager ?? null };
   }
@@ -235,18 +237,22 @@ export class HostFactsWatch {
     if (last === null) return false;
     const facts = await this.read(last.manager);
     const same =
-      facts.rebootRequired === last.facts.rebootRequired && facts.packagesChangedAt === last.facts.packagesChangedAt;
+      facts.rebootRequired === last.facts.rebootRequired &&
+      facts.packagesChangedAt === last.facts.packagesChangedAt &&
+      facts.listsChangedAt === last.facts.listsChangedAt;
     this.last = { ...last, facts };
     return !same;
   }
 
   // As a full report reads them, so that only a real change is told.
   private async read(manager: HostPackageManager | null): Promise<WatchedFacts> {
-    if (!(await this.files.exists(this.hostRoot))) return { rebootRequired: null, packagesChangedAt: null };
+    if (!(await this.files.exists(this.hostRoot)))
+      return { rebootRequired: null, packagesChangedAt: null, listsChangedAt: null };
     const host = (file: string) => join(this.hostRoot, file);
     return {
       rebootRequired: await this.files.exists(host(HOST_FILES.rebootRequired)),
       packagesChangedAt: await packagesChangedAt(host, manager, this.files),
+      listsChangedAt: await listsChangedAt(host, manager, this.files),
     };
   }
 }

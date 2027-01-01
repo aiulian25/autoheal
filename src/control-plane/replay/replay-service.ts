@@ -246,7 +246,7 @@ export class ReplayService {
     };
     const report = incidentsService.reportOf(incident.id);
     try {
-      const { systemPrompt } = composeSystemPrompt(runbooks.instructionsFor(report!, drafts));
+      const instructions = runbooks.instructionsFor(report!, drafts);
       const evidence = incidentsService.evidenceOf(incident.id);
       // Built for the server that answers, as a live prompt is: the default, when the host's own cannot, may read less.
       // Which one that was is kept with the answer.
@@ -254,9 +254,13 @@ export class ReplayService {
         incident.hostId,
         PRIORITY_REPLAY,
         async (server, signal) => {
-          const prompt = buildPrompt(report!, server.client.contextTokens, systemPrompt, evidence);
+          const { contextTokens } = server.client;
+          const { systemPrompt } = composeSystemPrompt(instructions, undefined, contextTokens);
+          const prompt = buildPrompt(report!, contextTokens, systemPrompt, evidence);
+          // Read before the wait, for a stand-in that does not say which model it asked.
+          const set = server.client.model;
           const answer = await server.client.chat(prompt.systemPrompt, prompt.userPrompt, signal);
-          return { content: answer.content, answeredModel: server.client.model, answeredServerId: server.id };
+          return { content: answer.content, answeredModel: answer.model ?? set, answeredServerId: server.id };
         },
       );
       const decision = parseDecision(content, report!);

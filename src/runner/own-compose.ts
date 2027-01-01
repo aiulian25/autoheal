@@ -103,10 +103,12 @@ const serviceOf = (container: ContainerSummary) => container.Labels?.[COMPOSE_SE
 const isOneOff = (container: ContainerSummary) => container.Labels?.[COMPOSE_ONE_OFF_LABEL] === COMPOSE_ONE_OFF_VALUE;
 // The services Compose starts: the files as Compose read them leave out those behind a profile that is off, and one
 // scaled to none starts nothing.
+const replicasOf = (service: Service) => service.deploy?.replicas ?? service.scale ?? 1;
+// Each service Compose starts, with how many containers of it: what is shown before, and what is counted after.
 const wantedServicesOf = (config: Config) =>
   Object.entries(config.services ?? {})
-    .filter(([, service]) => (service.deploy?.replicas ?? service.scale) !== 0)
-    .map(([service]) => service);
+    .map(([service, definition]) => ({ service, replicas: replicasOf(definition) }))
+    .filter(({ replicas }) => replicas > 0);
 const isDefined = <Item>(item: Item | undefined): item is Item => item !== undefined;
 
 // In a throwaway folder named as the real one, so Compose reads it under the name it will really have.
@@ -360,7 +362,13 @@ export class OwnCompose {
         .map(([key, each]) => each.name ?? `${project}_${key}`);
     return {
       project,
-      containers: services.map(([name, service]) => service.container_name ?? `${project}-${name}-1`),
+      // As many as it asks for of each, none of one scaled to none: the same count its start is then held to.
+      containers: services.flatMap(([name, service]) =>
+        Array.from(
+          { length: Math.max(0, replicasOf(service)) },
+          (_, index) => service.container_name ?? `${project}-${name}-${index + 1}`,
+        ),
+      ),
       networks: made(config.networks),
       volumes: made(config.volumes),
       port: port ?? null,
@@ -442,22 +450,25 @@ export class OwnCompose {
     const members = (await docker.containerSummaries()).filter(
       (container) => projectOf(container) === project && !isOneOff(container),
     );
-    const present = new Set(members.map(serviceOf));
-    const missing = wanted.filter((service) => !present.has(service));
-    if (missing.length > 0) {
+    const made = (service: string) => members.filter((container) => serviceOf(container) === service).length;
+    // Every container asked for, not one of each: two replicas with one made is a launch that did not finish.
+    const short = wanted.filter(({ service, replicas }) => made(service) < replicas);
+    if (short.length > 0) {
+      const missing = short.map(({ service, replicas }) =>
+        replicas === 1 ? service : OWN_COMPOSE_TEXT.replicasShort(service, made(service), replicas),
+      );
       return { succeeded: false, outcome: INSTALL_OUTCOMES.servicesMissing(name, missing), logsOf: null };
     }
     for (const container of members) {
       const member = nameOf(container);
       const details = await docker.inspect(member);
-      // What ran once and finished, such as a setup step, is not a failure; what stopped with an error is.
+      // What ran once and finished, such as a setup step, is not a failure; what stopped with an error is. That it
+      // finished well is only what Docker says in so many words: gone since, or with no exit code, it is not known.
       if (container.State === "exited") {
-        if ((details?.State.ExitCode ?? 0) === 0) continue;
-        return {
-          succeeded: false,
-          outcome: INSTALL_OUTCOMES.startedBadly(member, OWN_COMPOSE_TEXT.exited),
-          logsOf: member,
-        };
+        const exitCode = details?.State.ExitCode;
+        if (exitCode === 0) continue;
+        const problem = exitCode === undefined ? OWN_COMPOSE_TEXT.endUnknown : OWN_COMPOSE_TEXT.exited;
+        return { succeeded: false, outcome: INSTALL_OUTCOMES.startedBadly(member, problem), logsOf: member };
       }
       const problem = await untilSettled(
         (each) => docker.inspect(each),

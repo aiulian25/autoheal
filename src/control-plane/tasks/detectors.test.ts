@@ -30,6 +30,7 @@ import {
   NOTIFICATIONS_LOST_WINDOW_MILLISECONDS,
   DETECTOR_KEY_SEPARATOR,
   DETECTOR_KEYS,
+  HOST_CHANGE,
   HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_HEALTH_UNREAD_TASK_AFTER_MILLISECONDS,
   HOST_SILENT_AFTER_MILLISECONDS,
@@ -37,6 +38,7 @@ import {
   LOGIN_FREE_FAILURES_PER_ACCOUNT,
   METRICS_INTERVAL_MILLISECONDS,
   NOTIFY_TEXT,
+  REPORT_LIMITS,
   SIGN_IN_GUESSES_TEXT,
   SIGN_IN_STEP,
   TASK_ABOUT,
@@ -372,6 +374,45 @@ describe("detectors", () => {
     await detector.run();
     expect(await tasks()).toEqual([]);
     expect((await hostOf()).containersStaleSince).toBeNull();
+  });
+
+  // FIX-235: what a runner sends where its host's containers are more than a report holds, by count or by size.
+  it("keeps the last whole list of as many containers as a report holds, with nothing removed, until a whole one comes again", async () => {
+    const MOST = REPORT_LIMITS.containers;
+    const fleet = Array.from({ length: MOST }, (_, index) =>
+      containerSnapshot({ name: `app-${String(index + 1).padStart(4, "0")}` }),
+    );
+    const names = async () => controlPlane.services.inventoryService.containers({ hostId }).length;
+    const hostOf = async () =>
+      (await admin.get(API_ROUTES.hosts)).json<HostView[]>().find((view) => view.id === hostId)!;
+    const removals = async () =>
+      (await admin.get(apiPath(API_ROUTES.hostChanges, { hostId })))
+        .json<{ kind: string }[]>()
+        .filter(({ kind }) => kind === HOST_CHANGE.removed || kind === HOST_CHANGE.appeared).length;
+    await report(fleet);
+    const listedAt = controlPlane.clock.now;
+    const before = await removals();
+    expect(await names()).toBe(MOST);
+
+    // One container more than a report holds, or a list too large to send: no containers, and that it is not current.
+    later(MINUTE);
+    await report([], { containersStale: true });
+    expect(await names()).toBe(MOST);
+    expect((await hostOf()).containersStaleSince).toBe(listedAt);
+    expect(await removals()).toBe(before);
+
+    // The same containers, listed the other way round: whole again, and nothing came or went.
+    later(MINUTE);
+    await report(fleet.toReversed());
+    expect(await names()).toBe(MOST);
+    expect((await hostOf()).containersStaleSince).toBeNull();
+    expect(await removals()).toBe(before);
+  });
+
+  it("never takes a host for empty whose first report could not hold its containers: the list is not current", async () => {
+    await report([], { containersStale: true });
+    const host = (await admin.get(API_ROUTES.hosts)).json<HostView[]>().find((view) => view.id === hostId)!;
+    expect(host.containersStaleSince).not.toBeNull();
   });
 
   describe("wrong tries at the owner's sign-in that keep coming", () => {
@@ -1364,6 +1405,72 @@ describe("detectors", () => {
     };
     await detector.run();
     expect((await detail(battery.id)).title).toBe("Buy a CR2032 for the kitchen");
+  });
+
+  // FIX-092: a device that is not in the list was not read, which is no word that its alarm is quiet.
+  describe("a safety device with a task open that stops being read", () => {
+    const smoke = (problems: string[]) => ({
+      id: "hall",
+      name: "Hallway Smoke",
+      area: "Hallway",
+      model: "XS01-M",
+      available: true,
+      alarm: problems.includes("alarm"),
+      online: true,
+      batteryLow: false,
+      fault: false,
+      problems,
+    });
+    const TITLE = "Hallway Smoke: alarm";
+    // The detector with Home Assistant's own list of the devices it has, as the application gives it.
+    const watching = (devices: () => string[]) =>
+      new DetectorService({
+        ...dependencies,
+        homeAssistant: { view: () => homeAssistant!, deviceIds: () => new Set(devices()) },
+      });
+    const openTitles = async () => (await tasks()).map((task) => task.title);
+
+    it("keeps its task open, and says nothing of a recovery, while Home Assistant still has the device", async () => {
+      const detector = watching(() => ["hall"]);
+      homeAssistant = homeAssistantView({ safety: [smoke(["alarm"])] as never });
+      await detector.run();
+      expect(await openTitles()).toEqual([TITLE]);
+
+      homeAssistant = homeAssistantView({ safety: [] });
+      await detector.run();
+      later(10 * MINUTE);
+      await detector.run();
+
+      expect(await openTitles()).toEqual([TITLE]);
+      expect(resolved).toEqual([]);
+    });
+
+    it("closes it on a reading that shows nothing wrong", async () => {
+      const detector = watching(() => ["hall"]);
+      homeAssistant = homeAssistantView({ safety: [smoke(["alarm"])] as never });
+      await detector.run();
+      homeAssistant = homeAssistantView({ safety: [] });
+      await detector.run();
+
+      homeAssistant = homeAssistantView({ safety: [smoke([])] as never });
+      await detector.run();
+
+      expect(await openTitles()).toEqual([]);
+      expect(resolved).toEqual([TITLE]);
+    });
+
+    it("closes it once Home Assistant no longer has the device", async () => {
+      let devices = ["hall"];
+      const detector = watching(() => devices);
+      homeAssistant = homeAssistantView({ safety: [smoke(["alarm"])] as never });
+      await detector.run();
+
+      homeAssistant = homeAssistantView({ safety: [] });
+      devices = [];
+      await detector.run();
+
+      expect(await openTitles()).toEqual([]);
+    });
   });
 
   it("opens a task when CPU stays above 90% for 10 minutes, not for a spike", async () => {

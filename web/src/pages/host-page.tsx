@@ -42,7 +42,7 @@ import {
   TEXT,
 } from "../constants.js";
 import { dateTime, duration, timeAgo } from "../format.js";
-import { hostContainersQuery, hostTasksQuery, hostsQuery } from "../queries.js";
+import { hostContainersQuery, hostPackageSummariesQuery, hostTasksQuery, hostsQuery } from "../queries.js";
 import { useScrollToHash } from "../components/section-tabs.js";
 import { RecoveryHoldBadge, StateBadge, waitingUpdates } from "./fleet-page.js";
 import { HostChanges } from "./host-changes.js";
@@ -323,6 +323,7 @@ export function HostPage() {
   const [containersAsked, setContainersAsked] = useState(0);
   const hosts = useQuery(hostsQuery);
   const containers = useQuery({ ...hostContainersQuery(hostId), enabled: hostId !== "" });
+  const summaries = useQuery(hostPackageSummariesQuery);
   const page = usePageArrangement(CARD_PAGES.host, hostId);
   const linkedTo = useLocation().hash.slice(1);
   // A link from Attention or a task to one section lands on it once the host is drawn.
@@ -407,7 +408,7 @@ export function HostPage() {
       {isRunnerHost(host) && <RunnerBehind host={host} />}
       <HostTabs
         containers={host.containerCount}
-        updates={waitingUpdates(host, containers.data ?? [])}
+        updates={waitingUpdates(host, containers.data ?? [], summaries.data?.get(host.id))}
         docker={hasDocker}
         hidden={hiddenSections}
         onContainers={() => setContainersAsked((asked) => asked + 1)}

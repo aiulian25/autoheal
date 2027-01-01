@@ -421,3 +421,86 @@ describe("a stranger's file", () => {
     expect(app.containers).toEqual(["web"]);
   });
 });
+
+// FIX-106: what two services keep apart in their file stays apart beside it.
+describe("where a project's data is kept beside its Compose file", () => {
+  const project = (volumes: Record<string, { source: string; target: string; type: string }[]>): ComposeConfig => ({
+    services: Object.fromEntries(
+      Object.entries(volumes).map(([name, mounted], index) => [
+        name,
+        {
+          image: `example/${name}:1`,
+          ...(index === 0 ? { ports: [{ target: 8080, published: "8080" }] } : {}),
+          volumes: mounted,
+        },
+      ]),
+    ),
+  });
+  const sourcesOf = (config: ComposeConfig) =>
+    imported(config).mounts.map(({ service, source }) => `${service} ${source}`);
+
+  it("gives two services' folders of the same last name a folder each", () => {
+    const config = project({
+      a: [{ source: "/srv/a/data", target: "/data", type: "bind" }],
+      b: [{ source: "/srv/b/data", target: "/data", type: "bind" }],
+    });
+    expect(sourcesOf(config)).toEqual(["a ./data", "b ./b-data"]);
+  });
+
+  it("keeps apart a volume and a folder of the same name, the folder beside the file keeping its path", () => {
+    const config = project({
+      a: [{ source: "data", target: "/data", type: "volume" }],
+      b: [{ source: "./data", target: "/data", type: "bind" }],
+    });
+    expect(sourcesOf(config)).toEqual(["a ./data-2", "b ./data"]);
+  });
+
+  it("numbers what even its last two names cannot tell apart", () => {
+    const config = project({
+      a: [{ source: "/srv/x/data", target: "/data", type: "bind" }],
+      b: [{ source: "/mnt/x/data", target: "/data", type: "bind" }],
+      c: [{ source: "/opt/x/data", target: "/data", type: "bind" }],
+    });
+    expect(sourcesOf(config)).toEqual(["a ./data", "b ./x-data", "c ./data-2"]);
+  });
+
+  it("keeps one folder for the one volume or folder two services share, as their file meant", () => {
+    const config = project({
+      a: [
+        { source: "media", target: "/media", type: "volume" },
+        { source: "/srv/shared/data", target: "/data", type: "bind" },
+      ],
+      b: [
+        { source: "media", target: "/library", type: "volume" },
+        { source: "/srv/shared/data", target: "/import", type: "bind" },
+      ],
+    });
+    expect(sourcesOf(config)).toEqual(["a ./media", "a ./data", "b ./media", "b ./data"]);
+  });
+
+  it("writes each service its own folder in the Compose file made from it", () => {
+    const app = imported(
+      project({
+        a: [{ source: "/srv/a/data", target: "/data", type: "bind" }],
+        b: [{ source: "/srv/b/data", target: "/data", type: "bind" }],
+      }),
+    );
+    const compose = composeOf({
+      name: "example",
+      slug: "example",
+      image: app.mainImage,
+      folder: "/home/me/docker/example",
+      restartPolicy: "unless-stopped",
+      owner: null,
+      networks: [],
+      port: null,
+      mounts: app.mounts,
+      environment: [],
+      secrets: [],
+      database: null,
+      document: app.document,
+    });
+    expect(compose.match(/"\.\/data:\/data"/g)).toHaveLength(1);
+    expect(compose.match(/"\.\/b-data:\/data"/g)).toHaveLength(1);
+  });
+});

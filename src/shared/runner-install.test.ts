@@ -27,7 +27,15 @@ import {
   SHUTDOWN_DEADLINE_MILLISECONDS,
 } from "./constants.js";
 import { COMPOSE_FILE } from "./install.js";
-import { imageCanBePulled, imageCopyCommand, installCommand, nasInstallCommand } from "./runner-install.js";
+import {
+  NAS_UPDATE_COMMAND,
+  imageCanBePulled,
+  imageCopyCommand,
+  installCommand,
+  nasApplyCommand,
+  nasInstallCommand,
+  nasRejoinCommand,
+} from "./runner-install.js";
 
 const EXECUTABLE = 0o755;
 const DESKTOP = "3";
@@ -227,9 +235,25 @@ describe("how long Docker lets Autoheal finish before killing it", () => {
 
 describe("the install command for a NAS", () => {
   const LOCAL_IMAGE = "autoheal:dev-latest";
+  const OLD_COMPOSE = "services:\n  autoheal:\n    image: ghcr.io/owner/autoheal:1\n";
+  const OLD_ENV = "AUTOHEAL_JOIN=ahj_before\nDOCKER_GID=101\n";
+  // Docker's own words where a kernel cannot limit a container's CPU.
+  const CPU_LIMIT_REFUSED =
+    "Error response from daemon: NanoCPUs can not be set, as your kernel does not support CPU CFS scheduler or the cgroup is not mounted";
   const nas = (
     image: string,
-    machine: { compose?: "plugin" | "old" | "none"; imageThere?: boolean; imageFile?: boolean; refusesCpu?: boolean },
+    machine: {
+      compose?: "plugin" | "old" | "none";
+      imageThere?: boolean;
+      imageFile?: boolean;
+      refusesCpu?: boolean;
+      // The start fails for another reason, said in these words.
+      startFails?: string;
+      // A runner's files already there, from an install before.
+      existing?: boolean;
+      // Which of the two files cannot be written.
+      cannotWrite?: "compose" | "env";
+    },
   ) => {
     const root = mkdtempSync(join(tmpdir(), "autoheal-nas-"));
     made.push(root);
@@ -247,7 +271,18 @@ describe("the install command for a NAS", () => {
     }
     // Reads its input, as a program may: anything run without care would swallow the rest of the script.
     const reading = "cat > /dev/null";
-    const up = machine.refusesCpu ? 'if grep -q "cpus:" docker-compose.yml; then echo refused; exit 1; fi' : ":";
+    const refusal = machine.startFails !== undefined ? `echo "${machine.startFails}" >&2; exit 1` : ":";
+    const up = machine.refusesCpu
+      ? `if grep -q "cpus:" docker-compose.yml; then echo "${CPU_LIMIT_REFUSED}" >&2; exit 1; fi`
+      : refusal;
+    if (machine.existing || machine.cannotWrite !== undefined) mkdirSync(folder, { recursive: true });
+    if (machine.existing) {
+      writeFileSync(join(folder, "docker-compose.yml"), OLD_COMPOSE);
+      writeFileSync(join(folder, ".env"), OLD_ENV);
+    }
+    // A folder where the new file would be written: the write fails, as on a full or read-only disk.
+    if (machine.cannotWrite === "compose") mkdirSync(join(folder, "docker-compose.yml.autoheal-new"));
+    if (machine.cannotWrite === "env") mkdirSync(join(folder, ".env.autoheal-new"));
     const hasPlugin = (machine.compose ?? "plugin") === "plugin";
     executable(
       "docker",
@@ -261,7 +296,12 @@ describe("the install command for a NAS", () => {
         "esac",
       ].join("\n"),
     );
-    if (machine.compose === "old") executable("docker-compose", `${reading}\necho "old $*" >> ${calls}`);
+    if (machine.compose === "old") {
+      executable(
+        "docker-compose",
+        [reading, `echo "old $*" >> ${calls}`, `[ "$*" != "up -d" ] || { ${up}; }`].join("\n"),
+      );
+    }
     executable("sudo", `echo sudo >> ${calls}\nexec "$@"`);
     const result = spawnSync("sh", ["-c", nasInstallCommand(image, "ahj_test", folder)], {
       cwd: root,
@@ -308,12 +348,74 @@ describe("the install command for a NAS", () => {
     expect(file(".env")).toBeNull();
   });
 
-  it("starts without the CPU limit where the kernel refuses it, keeping the other limits", () => {
-    const { status, said, file } = nas("ghcr.io/owner/autoheal:2", { refusesCpu: true });
+  it.each([
+    ["the plugin", "plugin", "compose up -d"],
+    ["the older docker-compose", "old", "old up -d"],
+  ] as const)(
+    "starts without the CPU limit where the kernel refuses it, keeping the other limits, with %s",
+    (_has, compose, up) => {
+      const { status, stderr, said, file } = nas("ghcr.io/owner/autoheal:2", { refusesCpu: true, compose });
+      expect(status).toBe(0);
+      expect(ups(said)).toEqual([up, up]);
+      expect(stderr).toContain(CPU_LIMIT_REFUSED);
+      expect(file("docker-compose.yml")).not.toContain("cpus:");
+      expect(file("docker-compose.yml")).toContain("mem_limit:");
+    },
+  );
+
+  // FIX-093: nothing starts from files that were not both written, and one start is tried unless the CPU limit is why.
+  it.each([
+    ["the plugin", "plugin"],
+    ["the older docker-compose", "old"],
+  ] as const)("tells any other failure to start as it is, with %s: one try, the CPU limit kept", (_has, compose) => {
+    const why = "Error response from daemon: pull access denied for owner/autoheal";
+    const { status, stderr, said, file } = nas("ghcr.io/owner/autoheal:2", { startFails: why, compose });
+    expect(status).not.toBe(0);
+    expect(stderr).toContain(why);
+    expect(ups(said)).toHaveLength(1);
+    expect(file("docker-compose.yml")).toContain("cpus:");
+  });
+
+  it.each([
+    ["its Compose file", "compose"],
+    ["its .env", "env"],
+  ] as const)(
+    "starts nothing when %s cannot be written, and leaves the files of an install before as they were",
+    (_what, cannotWrite) => {
+      const { status, stderr, said, file, folder } = nas("ghcr.io/owner/autoheal:2", { existing: true, cannotWrite });
+      expect(status).toBe(1);
+      expect(stderr).toContain(RUNNER_NAS_TEXT.notWritten(folder));
+      expect(ups(said)).toEqual([]);
+      expect(file("docker-compose.yml")).toBe(OLD_COMPOSE);
+      expect(file(".env")).toBe(OLD_ENV);
+      // Nothing half-written is left beside them, but for what stood in the way.
+      const left = readdirSync(folder).filter((name) => name.includes(".autoheal-"));
+      expect(left).toEqual([cannotWrite === "compose" ? "docker-compose.yml.autoheal-new" : ".env.autoheal-new"]);
+    },
+  );
+
+  it.each([
+    ["its Compose file", "compose"],
+    ["its .env", "env"],
+  ] as const)(
+    "starts nothing and leaves neither file when %s cannot be written on a first install",
+    (_what, cannotWrite) => {
+      const { status, said, file } = nas("ghcr.io/owner/autoheal:2", { cannotWrite });
+      expect(status).toBe(1);
+      expect(ups(said)).toEqual([]);
+      expect(file("docker-compose.yml")).toBeNull();
+      expect(file(".env")).toBeNull();
+    },
+  );
+
+  it("takes the place of the files of an install before, both of them, and leaves nothing else behind", () => {
+    const { status, said, file, folder } = nas("ghcr.io/owner/autoheal:2", { existing: true });
     expect(status).toBe(0);
-    expect(ups(said)).toHaveLength(2);
-    expect(file("docker-compose.yml")).not.toContain("cpus:");
-    expect(file("docker-compose.yml")).toContain("mem_limit:");
+    expect(ups(said)).toEqual(["compose up -d"]);
+    expect(file("docker-compose.yml")).toContain("image: ghcr.io/owner/autoheal:2");
+    expect(file(".env")).toMatch(/^AUTOHEAL_JOIN=ahj_test\nDOCKER_GID=\d+\n$/);
+    expect(statSync(join(folder, ".env")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(folder).sort()).toEqual([".env", "docker-compose.yml"]);
   });
 
   it("loads a home-built image from the file copied there", () => {
@@ -342,5 +444,143 @@ describe("the install command for a NAS", () => {
     expect(imageCopyCommand(LOCAL_IMAGE)).toBe(
       "docker save autoheal:dev-latest | gzip -1 > ~/autoheal-image.tar.gz && ls -lh ~/autoheal-image.tar.gz",
     );
+  });
+});
+
+// FIX-230: a runner already on a NAS is joined again, updated by hand and started again with whichever Compose it has.
+describe("the commands for a runner already on a NAS", () => {
+  const OLD_ENV = "AUTOHEAL_JOIN=ahj_old\nDOCKER_GID=101\n";
+  const NEW_ENV = "AUTOHEAL_JOIN=ahj_new\nDOCKER_GID=101\n";
+  interface Machine {
+    plugin?: boolean;
+    standalone?: boolean;
+    // The Compose it has refuses to start the runner.
+    upFails?: boolean;
+    // Pasted somewhere other than the runner's folder.
+    elsewhere?: boolean;
+  }
+  const onNas = (command: (folder: string) => string, machine: Machine, pastedIn: "folder" | "root" = "folder") => {
+    const root = mkdtempSync(join(tmpdir(), "autoheal-nas-"));
+    made.push(root);
+    const bin = join(root, "bin");
+    const folder = join(root, "volume1", "docker", "autoheal");
+    const calls = join(root, "calls");
+    mkdirSync(bin);
+    mkdirSync(folder, { recursive: true });
+    if (!machine.elsewhere) {
+      writeFileSync(join(folder, COMPOSE_FILE), "services: {}\n");
+      writeFileSync(join(folder, ".env"), OLD_ENV);
+    }
+    const executable = (name: string, body: string) => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name), EXECUTABLE);
+    };
+    const reading = "cat > /dev/null";
+    const up = machine.upFails ? "echo refused >&2; exit 1" : ":";
+    executable(
+      "docker",
+      [
+        reading,
+        `echo "plugin $* in $(pwd)" >> ${calls}`,
+        `case "$*" in`,
+        `"compose version") ${machine.plugin ? "exit 0" : "exit 1"};;`,
+        `"compose up -d") ${up};;`,
+        "esac",
+      ].join("\n"),
+    );
+    if (machine.standalone) {
+      executable(
+        "docker-compose",
+        [reading, `echo "standalone $* in $(pwd)" >> ${calls}`, `[ "$*" != "up -d" ] || { ${up}; }`].join("\n"),
+      );
+    }
+    executable("sudo", `echo sudo >> ${calls}\nexec "$@"`);
+    const result = spawnSync("sh", ["-c", command(folder)], {
+      cwd: pastedIn === "folder" ? folder : root,
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root },
+      encoding: "utf8",
+    });
+    const said = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
+    // What was asked of Compose, and through which of the two, the question of which one it has left out.
+    const asked = said.filter((line) => line !== "sudo" && !line.startsWith("plugin compose version"));
+    const env = existsSync(join(folder, ".env")) ? readFileSync(join(folder, ".env"), "utf8") : null;
+    return { status: result.status, stderr: result.stderr, said, asked, env, folder };
+  };
+  const rejoin = () => nasRejoinCommand("ahj_new");
+  const update = () => NAS_UPDATE_COMMAND;
+
+  it.each([
+    ["only the plugin", { plugin: true }, "plugin compose"],
+    ["only the older docker-compose", { standalone: true }, "standalone"],
+    ["both, where the plugin is the one used", { plugin: true, standalone: true }, "plugin compose"],
+  ])(
+    "joins again with %s: the new code in its .env, the rest kept, and the runner started",
+    (_has, machine, through) => {
+      const { status, said, asked, env, folder } = onNas(rejoin, machine);
+      expect(status).toBe(0);
+      expect(said[0]).toBe("sudo");
+      expect(env).toBe(NEW_ENV);
+      expect(asked).toEqual([`${through} up -d in ${folder}`]);
+    },
+  );
+
+  it.each([
+    ["only the plugin", { plugin: true }, "plugin compose"],
+    ["only the older docker-compose", { standalone: true }, "standalone"],
+    ["both, where the plugin is the one used", { plugin: true, standalone: true }, "plugin compose"],
+  ])("updates by hand with %s: the image its file names, then the runner started", (_has, machine, through) => {
+    const { status, asked, env, folder } = onNas(update, machine);
+    expect(status).toBe(0);
+    expect(asked).toEqual([`${through} pull in ${folder}`, `${through} up -d in ${folder}`]);
+    expect(env).toBe(OLD_ENV);
+  });
+
+  it.each([
+    ["only the plugin", { plugin: true }, "plugin compose"],
+    ["only the older docker-compose", { standalone: true }, "standalone"],
+    ["both, where the plugin is the one used", { plugin: true, standalone: true }, "plugin compose"],
+  ])(
+    "starts it again after a changed setting with %s, in its folder wherever it is pasted",
+    (_has, machine, through) => {
+      const { status, said, asked, folder } = onNas(nasApplyCommand, machine, "root");
+      expect(status).toBe(0);
+      expect(said[0]).toBe("sudo");
+      expect(asked).toEqual([`${through} up -d in ${folder}`]);
+    },
+  );
+
+  it.each([
+    ["joining again", rejoin],
+    ["updating by hand", update],
+    ["starting it again", nasApplyCommand],
+  ])("%s on a machine with neither says so, and leaves its settings as they were", (_what, command) => {
+    const { status, stderr, asked, env } = onNas(command, {});
+    expect(status).toBe(1);
+    expect(stderr).toContain(RUNNER_NAS_TEXT.noCompose);
+    expect(asked).toEqual([]);
+    expect(env).toBe(OLD_ENV);
+  });
+
+  it.each([
+    ["joining again", rejoin, 1],
+    ["updating by hand", update, 2],
+    ["starting it again", nasApplyCommand, 1],
+  ])("%s tells the failure of the Compose it chose, and never tries the other one", (_what, command, steps) => {
+    const { status, stderr, asked } = onNas(command, { plugin: true, standalone: true, upFails: true });
+    expect(status).not.toBe(0);
+    expect(stderr).toContain("refused");
+    expect(asked).toHaveLength(steps);
+    expect(asked.every((line) => line.startsWith("plugin compose"))).toBe(true);
+  });
+
+  it.each([
+    ["joining again", rejoin],
+    ["updating by hand", update],
+  ])("%s outside the runner's folder says so, and asks nothing of Compose", (_what, command) => {
+    const { status, stderr, asked, env } = onNas(command, { plugin: true, elsewhere: true });
+    expect(status).toBe(1);
+    expect(stderr).toContain(RUNNER_NAS_TEXT.notItsFolder);
+    expect(asked).toEqual([]);
+    expect(env).toBeNull();
   });
 });

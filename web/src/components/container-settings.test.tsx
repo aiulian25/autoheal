@@ -103,9 +103,11 @@ describe("a container's settings, in the dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove com.docker.compose.project" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
 
-    const asked = screen.getByRole("group", {
-      name: "Recreate paperless with these settings? It stops for a moment. In a Compose app, its file changes too.",
-    });
+    const question = TEXT.containerSettings.confirm("paperless");
+    // Both ways it can end are said before a yes: the file changed with it, or the container alone.
+    expect(question).toContain("where that can be done safely");
+    expect(question).toContain("only the container changes");
+    const asked = screen.getByRole("group", { name: question });
     expect(sent).toEqual([]);
     fireEvent.click(within(asked).getByRole("button", { name: TEXT.yes }));
     await waitFor(() =>

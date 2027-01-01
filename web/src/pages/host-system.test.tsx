@@ -71,8 +71,26 @@ const update = (name: string, security: boolean): AssessedPackageView => ({
 });
 
 // Its last check, as the OS updates further down have it.
-function servePackages(checkedAt: number | null, packages: AssessedPackageView[]) {
-  const answer = { checkedAt, packages } as Partial<HostPackagesView>;
+function servePackages(
+  checkedAt: number | null,
+  packages: AssessedPackageView[],
+  more: Partial<HostPackagesView> = {},
+) {
+  const answer: Partial<HostPackagesView> = {
+    facts: { setting: "apply", unsupported: null } as HostPackagesView["facts"],
+    checkedAt,
+    packages,
+    keptBack: [],
+    recent: [],
+    running: null,
+    refreshed: true,
+    refreshProblem: null,
+    needsRepair: false,
+    auditUnknown: false,
+    coverage: "complete",
+    verifying: [],
+    ...more,
+  };
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } })),
@@ -270,11 +288,23 @@ describe("a host's system information", () => {
     expect(screen.queryByText(TEXT.hostSystem.detailsStale, { exact: false })).toBeNull();
   });
 
-  it("says when every installed package is up to date", async () => {
+  // HPU-005: the overview says a zero as the package card does, never as an all-clear.
+  it("says none were found at the check, and why a zero is not sure where it is not", async () => {
     servePackages(Date.now(), []);
     show(alder(), health);
+    expect(await screen.findByText(TEXT.hostPackages.noneAtCheck)).toBeTruthy();
+    cleanup();
 
-    expect(await screen.findByText("All up to date")).toBeTruthy();
+    servePackages(Date.now(), [], { refreshed: false });
+    show(alder(), health);
+    expect(await screen.findByText(TEXT.hostPackages.standing.source_failed)).toBeTruthy();
+    expect(screen.queryByText(TEXT.hostPackages.noneAtCheck)).toBeNull();
+    cleanup();
+
+    // Never checked: Ubuntu's own zero is a hint.
+    servePackages(null, []);
+    show(alder(), { ...health, pendingUpdates: 0 });
+    expect(await screen.findByText(TEXT.hostSystem.noneByNotifier)).toBeTruthy();
   });
 });
 

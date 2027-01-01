@@ -15,6 +15,8 @@ const FAST = { reconnectFirstMilliseconds: 50, reconnectMostMilliseconds: 200 };
 const SETTLE_MILLISECONDS = 5_000;
 // A whole second, as SFTP gives a file's time.
 const SMART_READ_AT_SECONDS = 1_793_000_000;
+// When the host's reboot marker was written, to the millisecond.
+const MARKER_AT_SECONDS = 1_790_000_000.948;
 const diskLine = (name: string, sectorsRead: number, sectorsWritten: number) =>
   `   8 0 ${name} 10 0 ${sectorsRead} 0 20 0 ${sectorsWritten} 0 0 0 0`;
 const DISK_FREE: Record<string, string> = {
@@ -99,6 +101,8 @@ describe("an SSH host's files, read over its session", () => {
     directory("run/systemd/system");
     write("run/systemd/units/invocation:chrony.service", "");
     write("run/reboot-required", "*** System restart required ***\n");
+    // A moment with a fraction of a second, set by hand: a mount gives it whole, an SSH session to the second.
+    utimesSync(join(root, "run/reboot-required"), MARKER_AT_SECONDS, MARKER_AT_SECONDS);
     write("run/reboot-required.pkgs", "linux-image-6.8.0-88-generic\n");
     directory("usr/lib/modules/6.8.0-87-generic");
     directory("usr/lib/modules/6.8.0-88-generic");
@@ -168,7 +172,12 @@ describe("an SSH host's files, read over its session", () => {
     expect(disksNotInView).toEqual([]);
     expect(localNotInView).toEqual(["/mnt/data"]);
     // Its kernel is the host's: the kernel waiting is newer than the host's own, not this machine's.
-    expect(packages).toEqual({ ...localPackages, kernelWaiting: "6.8.0-88-generic" });
+    // The reboot marker's time is the one fact each reads at its own precision: compared apart, each as it can be.
+    const { rebootMarkerAt, ...sshPackages } = packages!;
+    const { rebootMarkerAt: localMarkerAt, ...localPackagesRest } = localPackages!;
+    expect(sshPackages).toEqual({ ...localPackagesRest, kernelWaiting: "6.8.0-88-generic" });
+    expect(localMarkerAt).toBe(Math.trunc(MARKER_AT_SECONDS * 1000));
+    expect(rebootMarkerAt).toBe(Math.floor(MARKER_AT_SECONDS) * 1000);
     expect({ cpuCount, kernel, architecture }).toEqual({
       cpuCount: 2,
       kernel: "6.8.0-87-generic",
@@ -192,6 +201,50 @@ describe("an SSH host's files, read over its session", () => {
       drives: [{ device: "sda", readAt: SMART_READ_AT_SECONDS * 1000 }],
       packages: { manager: "apt", timeZone: "Europe/Lisbon", rebootPackages: ["linux-image-6.8.0-88-generic"] },
       ntpActive: true,
+    });
+  });
+
+  // FIX-225: the same marker read both ways agrees to the second, which is all a reboot's detection needs of it.
+  describe("the reboot marker's time, read through a mount and over the session", () => {
+    const marker = () => join(root, "run/reboot-required");
+    const bothWays = async () => {
+      const options = { filesystems: [], packages: "check" as const };
+      const local = await readHostHealth({
+        ...options,
+        hostRoot: root,
+        procRoot: join(root, "proc"),
+        sysRoot: join(root, "sys"),
+      });
+      const overSsh = await readHostHealth({ ...options, hostRoot: "/", files });
+      return [local.packages?.rebootMarkerAt ?? null, overSsh.packages?.rebootMarkerAt ?? null];
+    };
+
+    it.each([
+      ["on a whole second", 1_790_000_100],
+      ["with a fraction of a second", 1_790_000_100.948],
+    ])("is the same second either way for a marker written %s", async (_when, seconds) => {
+      utimesSync(marker(), seconds, seconds);
+
+      const [local, overSsh] = await bothWays();
+
+      expect(overSsh).toBe(Math.floor(seconds) * 1000);
+      expect(Math.floor(local! / 1000) * 1000).toBe(overSsh);
+    });
+
+    it("moves either way when the marker is written again later", async () => {
+      const [, before] = await bothWays();
+      utimesSync(marker(), MARKER_AT_SECONDS + 3600, MARKER_AT_SECONDS + 3600);
+
+      const [local, overSsh] = await bothWays();
+
+      expect(overSsh).toBe(before! + 3_600_000);
+      expect(local).toBeGreaterThan(before! + 3_599_000);
+    });
+
+    it("is absent either way when there is no marker", async () => {
+      rmSync(marker());
+
+      expect(await bothWays()).toEqual([null, null]);
     });
   });
 

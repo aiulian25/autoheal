@@ -121,3 +121,70 @@ describe("shutdown lifecycle", () => {
     expect(lifecycle.busy).toBe(true);
   });
 });
+
+// FIX-248: one pause step that throws never leaves the others undone or a call undrained.
+describe("a pause step that throws", () => {
+  const steps = (lifecycle: RestoreCoordinator, throwing: "first" | "last", ran: string[]) => {
+    const names = throwing === "first" ? ["broken", "second", "third"] : ["first", "second", "broken"];
+    for (const name of names) {
+      lifecycle.onPause(() => {
+        ran.push(name);
+        if (name === "broken") throw new Error("the step failed");
+      });
+    }
+  };
+
+  it.each(["first", "last"] as const)(
+    "on shutdown, coming %s: every other step runs, the call drains, then the failure is told",
+    async (throwing) => {
+      const lifecycle = new RestoreCoordinator();
+      const ran: string[] = [];
+      steps(lifecycle, throwing, ran);
+      const gate = barrier();
+      let drained = false;
+      const service = lifecycle.wrap({
+        async work() {
+          await gate.promise;
+          drained = true;
+        },
+      });
+      const working = service.work();
+
+      const shutdown = lifecycle.shutdown();
+      const outcome = shutdown.then(
+        () => "resolved",
+        (error: Error) => error.message,
+      );
+      await Promise.resolve();
+      expect(ran).toHaveLength(3);
+      expect(drained).toBe(false);
+      gate.release();
+      await working;
+
+      expect(await outcome).toBe("the step failed");
+      expect(drained).toBe(true);
+      expect(() => lifecycle.assertCurrent()).toThrow("restore_maintenance");
+      // A second shutdown, as a second signal asks, pauses nothing again and ends.
+      await expect(lifecycle.shutdown()).resolves.toBeUndefined();
+      expect(ran).toHaveLength(3);
+    },
+  );
+
+  it.each(["first", "last"] as const)(
+    "on restore, coming %s: every step runs, the restore is refused before its work, and all resumes",
+    async (throwing) => {
+      const lifecycle = new RestoreCoordinator();
+      const ran: string[] = [];
+      steps(lifecycle, throwing, ran);
+      let resumed = 0;
+      lifecycle.onResume(() => void (resumed += 1));
+      let worked = false;
+
+      await expect(lifecycle.exclusive(async () => void (worked = true))).rejects.toThrow("the step failed");
+
+      expect(ran).toHaveLength(3);
+      expect([worked, resumed, lifecycle.busy]).toEqual([false, 1, false]);
+      expect(() => lifecycle.assertCurrent()).not.toThrow();
+    },
+  );
+});

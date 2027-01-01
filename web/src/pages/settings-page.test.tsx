@@ -54,6 +54,26 @@ describe("the settings page", () => {
     expect(repaired).toBe(true);
   });
 
+  it("says so when the last clean-up could not finish every kind, beside what it did remove", async () => {
+    const fetch = serve();
+    const answer = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url, init) =>
+      url === API_ROUTES.dataHousekeeping
+        ? json({ ...DATA, lastSweep: { ...DATA.lastSweep!, unfinished: ["runnerResults"] } })
+        : answer(url, init),
+    );
+    renderSettings("#backups");
+    const words = TEXT.settingsPage.data;
+    const line = [
+      bytes(DATA.bytes),
+      `${words.cleaned} ${timeAgo(DATA.lastSweep!.at)}`,
+      words.removed(wholeNumber(120)),
+      words.unfinished(1),
+    ].join(TEXT.separator);
+
+    expect(await screen.findByText(line)).toBeTruthy();
+  });
+
   it("shows administrators what the database holds and how long each kind is kept, and viewers nothing", async () => {
     serve();
     renderSettings("#backups");

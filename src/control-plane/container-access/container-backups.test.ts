@@ -93,6 +93,22 @@ describe("container backups", () => {
     expect(details.key.recipient).toMatch(/^age1/);
   });
 
+  // FIX-239: the person's word that its data alone will do goes to the runner with the job, and only when given.
+  it("hands the runner the choice to save the data without its Compose files only where it was made", async () => {
+    await start();
+    const [plain] = await delivered();
+    expect(backupJobSchema.parse((plain as unknown as { backup: unknown }).backup).withoutComposeFiles).toBeUndefined();
+    await runner("POST", apiPath(RUNNER_ROUTES.jobResult, { jobId: plain!.id }), {
+      succeeded: true,
+      outcome: "done",
+      output: null,
+    });
+
+    await admin.post(route(API_ROUTES.hostBackupStart), { target: TARGET, withoutComposeFiles: true });
+    const [chosen] = await delivered();
+    expect(backupJobSchema.parse((chosen as unknown as { backup: unknown }).backup).withoutComposeFiles).toBe(true);
+  });
+
   it("opens that key only for that job, while it runs, on that host", async () => {
     const job = (await start()).json<JobView>();
     const [item] = await delivered();

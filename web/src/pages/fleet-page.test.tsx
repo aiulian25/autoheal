@@ -349,6 +349,7 @@ describe("the fleet page", () => {
 
   it("says a host's runner is held back instead of silent, what holds it, and lets an admin clear it right there", async () => {
     const tagChange = {
+      id: "0f9e5a3c-6d6b-4f53-9a4f-6a7b8c9d0e1f",
       operation: "job:j1:change_tag",
       target: "gitea",
       step: 7,

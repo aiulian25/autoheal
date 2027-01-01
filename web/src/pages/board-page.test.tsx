@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BOARD_COLUMN_LIMIT } from "../../../src/shared/constants.js";
 import {
   API_ROUTES,
   UNKNOWN_HOME_ASSISTANT_SYSTEM,
@@ -241,6 +242,100 @@ describe("the board", () => {
     fireEvent.click(within(column).getByRole("button", { name: TEXT.board.more(1) }));
     expect(await within(column).findByText("Look at 30")).toBeTruthy();
     expect(within(column).queryByRole("button", { name: TEXT.board.more(1) })).toBeNull();
+  });
+
+  // FIX-219: one more page is one more request, whatever was shown before it.
+  describe("a column with many pages", () => {
+    const FURTHER = 16;
+    const look = (index: number) => ({
+      kind: "task" as const,
+      task: { ...update, id: `n${index}`, number: 100 + index, title: `Look at ${index}`, assignee: null },
+    });
+    const total = BOARD_COLUMN_LIMIT * (FURTHER + 1);
+    const columnPath = apiPath(API_ROUTES.boardColumn, { column: "noticed" });
+    // The board with its first page, and every further page served by its offset; each offset asked for is noted.
+    const paged = (failOnce: number | null = null) => {
+      serve({
+        [API_ROUTES.board]: {
+          ...board,
+          noticed: Array.from({ length: BOARD_COLUMN_LIMIT }, (_, index) => look(index)),
+          totals: { needsYou: 1, autoheal: 1, noticed: total, done: 0 },
+        },
+      });
+      const answering = vi.mocked(fetch).getMockImplementation()!;
+      const asked: number[] = [];
+      let failures = failOnce === null ? 0 : 1;
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        const [path, query] = String(url).split("?");
+        if (path !== columnPath) return answering(url, init);
+        const offset = Number(new URLSearchParams(query).get("offset"));
+        asked.push(offset);
+        if (offset === failOnce && failures > 0) {
+          failures -= 1;
+          return new Response("{}", { status: 503 });
+        }
+        const cards = Array.from({ length: BOARD_COLUMN_LIMIT }, (_, index) => look(offset + index));
+        return new Response(JSON.stringify({ cards, total }), { headers: { "content-type": "application/json" } });
+      });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(SESSION_QUERY_KEY, session);
+      const router = createMemoryRouter([{ path: PATHS.board, element: <BoardPage /> }], {
+        initialEntries: [PATHS.board],
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      );
+      return { asked, queryClient };
+    };
+    const column = () => screen.findByRole("region", { name: TEXT.board.columns.noticed.title });
+    const showMore = async (left: number) =>
+      fireEvent.click(await within(await column()).findByRole("button", { name: TEXT.board.more(left) }));
+
+    it("asks for each further page once, sixteen requests for sixteen pages, and shows every card once", async () => {
+      const { asked } = paged();
+      for (let page = 1; page <= FURTHER; page += 1) {
+        await showMore(total - page * BOARD_COLUMN_LIMIT);
+        await within(await column()).findByText(`Look at ${page * BOARD_COLUMN_LIMIT}`);
+      }
+
+      expect(asked).toEqual(Array.from({ length: FURTHER }, (_, index) => (index + 1) * BOARD_COLUMN_LIMIT));
+      expect(within(await column()).getAllByText(/^Look at \d+$/)).toHaveLength(total);
+    });
+
+    it("asks again for a page that could not be read, and for no other", async () => {
+      const second = 2 * BOARD_COLUMN_LIMIT;
+      const { asked } = paged(second);
+      await showMore(total - BOARD_COLUMN_LIMIT);
+      await within(await column()).findByText(`Look at ${BOARD_COLUMN_LIMIT}`);
+      await showMore(total - second);
+      await waitFor(() => expect(asked).toEqual([BOARD_COLUMN_LIMIT, second]));
+      expect(within(await column()).queryByText(`Look at ${second}`)).toBeNull();
+
+      await showMore(total - second);
+
+      expect(await within(await column()).findByText(`Look at ${second}`)).toBeTruthy();
+      expect(asked).toEqual([BOARD_COLUMN_LIMIT, second, second]);
+    });
+
+    it("reads the pages it shows again, once each, when the board is read again", async () => {
+      const { asked, queryClient } = paged();
+      await showMore(total - BOARD_COLUMN_LIMIT);
+      await within(await column()).findByText(`Look at ${BOARD_COLUMN_LIMIT}`);
+      await showMore(total - 2 * BOARD_COLUMN_LIMIT);
+      await within(await column()).findByText(`Look at ${2 * BOARD_COLUMN_LIMIT}`);
+
+      await queryClient.invalidateQueries({ queryKey: ["board"] });
+
+      await waitFor(() => expect(asked).toHaveLength(4));
+      expect(asked.toSorted((one, other) => one - other)).toEqual([
+        BOARD_COLUMN_LIMIT,
+        BOARD_COLUMN_LIMIT,
+        2 * BOARD_COLUMN_LIMIT,
+        2 * BOARD_COLUMN_LIMIT,
+      ]);
+    });
   });
 
   it("shows the hosts, Home Assistant and Ollama in one strip above the columns", async () => {

@@ -48,6 +48,7 @@ function show(
     retained?: boolean;
     releasable?: boolean;
     payloadBytes?: number | null;
+    status?: ApplicationBackupsView["artifacts"][number]["status"];
   } = {},
 ) {
   const value: ApplicationBackupsView = {
@@ -80,7 +81,7 @@ function show(
         id: artifact,
         planId: plan,
         hostId: host,
-        status: "ready",
+        status: boot.status ?? "ready",
         createdAt: Date.now(),
         payloadBytes: boot.payloadBytes === undefined ? 200 : boot.payloadBytes,
         verifiedAt: Date.now(),
@@ -209,6 +210,26 @@ describe("a backup retained for recovery", () => {
     fireEvent.click(await screen.findByRole("button", { name: TEXT.applicationBackups.plans.release }));
 
     expect(openBand().textContent).toContain(afterQuestion(TEXT.applicationBackups.plans.releaseAsk(false)));
+  });
+
+  // FIX-179: a capture asked for and never taken, pinned when the database was put back, is no finished backup.
+  it("offers a release, and nothing else, for one kept for recovery that never became a backup", async () => {
+    const fetch = show(reviewed, [], { retained: true, releasable: true, payloadBytes: null, status: "pending" });
+
+    expect(await screen.findByText(new RegExp(TEXT.applicationBackups.plans.notUsable))).toBeTruthy();
+    expect(screen.queryByRole("button", { name: TEXT.applicationBackups.plans.drill })).toBeNull();
+    expect(screen.queryByRole("button", { name: TEXT.applicationBackups.plans.reviewRestore })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: TEXT.applicationBackups.plans.release }));
+    fireEvent.click(screen.getByRole("button", { name: TEXT.applicationBackups.plans.releaseConfirm }));
+    await waitFor(() => expect(released(fetch)).toBe(1));
+  });
+
+  it("does not list one that failed and is not kept for recovery", async () => {
+    show(reviewed, [], { status: "failed" });
+
+    await screen.findByRole("button", { name: TEXT.applicationBackups.plans.capture });
+    expect(screen.queryByText(new RegExp(TEXT.applicationBackups.plans.notUsable))).toBeNull();
+    expect(screen.queryByRole("button", { name: TEXT.applicationBackups.plans.drill })).toBeNull();
   });
 
   it("offers no release while a run still needs it", async () => {

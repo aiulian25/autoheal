@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeDockerEngine, containerIdOf, exitedContainer } from "../../test/fakes/fake-docker-engine.js";
+import { REPORT_LIMITS, RUNNER_MESSAGES } from "../shared/constants.js";
 import { ContainerInventory } from "./container-inventory.js";
 import { DockerClient } from "./docker-client.js";
 import { answerHostProfile } from "./host-profile.js";
@@ -423,5 +424,58 @@ describe("ContainerInventory", () => {
     engine.add(runningContainer("paperless", "healthy"));
     now += 10_000;
     expect(await inventory.sampleUsage()).toEqual([]);
+  });
+});
+
+// FIX-235: a report holds so many containers, and which of a longer list would go was the order Docker listed them in.
+describe("a host with about as many containers as a report holds", () => {
+  const MOST = REPORT_LIMITS.containers;
+  const listed = (count: number) =>
+    Array.from({ length: count }, (_, index) => runningContainer(`app-${String(index + 1).padStart(4, "0")}`));
+  const inventoryOf = (containers: ReturnType<typeof listed>) =>
+    new ContainerInventory(
+      {
+        containerSummaries: async () =>
+          containers.map((details) => ({
+            Id: containerIdOf(details.Name),
+            Names: [details.Name],
+            State: "running",
+            Status: "Up 2 seconds",
+            Labels: details.Config.Labels,
+          })),
+        inspect: async (asked: string) =>
+          containers.find(({ Name }) => Name === `/${asked}` || containerIdOf(Name) === asked) ?? null,
+        statsOnce: async () => null,
+        inspectImage: async () => null,
+      } as never,
+      () => 0,
+    );
+  const namesOf = async (containers: ReturnType<typeof listed>, whole = false) =>
+    (await inventoryOf(containers).snapshot(whole)).map(({ name }) => name);
+
+  it.each([MOST - 1, MOST])("reports all %i of them, the same whichever way Docker lists them", async (count) => {
+    const containers = listed(count);
+    const forwards = await namesOf(containers);
+    expect(forwards).toHaveLength(count);
+    expect(await namesOf(containers.toReversed())).toEqual(forwards);
+  });
+
+  it("reports none of one more than a report holds, saying how many there are, whichever way they are listed", async () => {
+    const containers = listed(MOST + 1);
+    const refusal = RUNNER_MESSAGES.tooManyContainers(MOST + 1, MOST);
+    await expect(namesOf(containers)).rejects.toThrow(refusal);
+    await expect(namesOf(containers.toReversed())).rejects.toThrow(refusal);
+  });
+
+  it("still gives them all to a look made on the host itself, which nothing limits", async () => {
+    expect(await namesOf(listed(MOST + 1), true)).toHaveLength(MOST + 1);
+  });
+
+  it("does not count Autoheal's own helpers towards what a report holds", async () => {
+    const helper = {
+      ...runningContainer("autoheal-terminal-1"),
+      Config: { Image: "autoheal", Labels: { "com.autoheal.terminal": "1" } },
+    };
+    expect(await namesOf([...listed(MOST), helper as never])).toHaveLength(MOST);
   });
 });

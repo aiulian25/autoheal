@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import { API_ERRORS, type ApprovalView } from "../../shared/api.js";
 import {
   ACTION_RESTART,
@@ -143,6 +143,26 @@ export class ApprovalsService {
   }
 
   /**
+   * Asked by the host just before it acts: whether this approved action is still to be carried out. A yes is kept, in
+   * the same transaction, as the action having started: from then on it cannot expire or be decided again until its
+   * result is in, so a person never dismisses something that is running. No, for one that expired, was cancelled or
+   * is not this host's: its host then does nothing. Asked again of one already started, the answer is the same yes.
+   */
+  startWork(host: HostRow, workItemId: string): boolean {
+    return this.databaseHandle.atomically(() => {
+      this.expireStaleWork();
+      const database = this.databaseHandle.database;
+      const item = database.select().from(workItems).where(eq(workItems.id, workItemId)).get();
+      if (item === undefined || item.hostId !== host.id) return false;
+      if (item.status !== WORK_ITEM_STATUS.delivered) return false;
+      if (item.startedAt !== null) return true;
+      database.update(workItems).set({ startedAt: this.clock() }).where(eq(workItems.id, workItemId)).run();
+      this.incidents.addEvent(item.incidentId, TRACE.workStarted, { workItemId });
+      return true;
+    });
+  }
+
+  /**
    * What the host did with an approved action. A result for one that expired first is kept with that action and in
    * the trace, and decides the incident only while nothing came after: the approval it carried out is still the
    * latest decision, and the incident still waits for a person as the expiry left it. A dismissal, a newer approval or
@@ -166,7 +186,12 @@ export class ApprovalsService {
         .where(eq(workItems.id, workItemId))
         .run();
       this.incidents.addEvent(item.incidentId, TRACE.workCompleted, { workItemId, ...result });
-      if (awaitingLateResult && !this.stillTheDecision(item.incidentId, item.approvalId)) return;
+      if (awaitingLateResult && !this.stillTheDecision(item.incidentId, item.approvalId)) {
+        // Only a host that never asked before acting gets here having acted: said plainly, as what a person decided
+        // since stands and would otherwise read as if nothing had been done.
+        if (result.executed) this.incidents.addEvent(item.incidentId, TRACE.workRanUnconfirmed, { workItemId });
+        return;
+      }
       this.incidents.update(item.incidentId, {
         status: result.verdict === VERDICT_ESCALATED ? INCIDENT_STATUS.awaitingApproval : INCIDENT_STATUS.resolved,
         verdict: result.verdict,
@@ -221,6 +246,23 @@ export class ApprovalsService {
     return target;
   }
 
+  /**
+   * A revoked host's approved work it never began ends with it, each incident back with a person: should the host be let
+   * back, none of it is handed over then.
+   */
+  endForRevokedHost(hostId: string) {
+    const ended = this.databaseHandle.database
+      .update(workItems)
+      .set({ status: WORK_ITEM_STATUS.expired })
+      .where(and(eq(workItems.hostId, hostId), inArray(workItems.status, OPEN_WORK), isNull(workItems.startedAt)))
+      .returning()
+      .all();
+    for (const item of ended) {
+      this.incidents.addEvent(item.incidentId, TRACE.hostRevoked, { workItemId: item.id });
+      this.incidents.update(item.incidentId, { status: INCIDENT_STATUS.awaitingApproval });
+    }
+  }
+
   /** Expired approvals hand the incident back to a person: the moment they approved has passed. */
   private expireStaleWork() {
     const now = this.clock();
@@ -228,7 +270,8 @@ export class ApprovalsService {
     const stale = database
       .select()
       .from(workItems)
-      .where(and(inArray(workItems.status, OPEN_WORK), lte(workItems.expiresAt, now)))
+      // One its host was told to go ahead with is being carried out: its result ends it, not the clock.
+      .where(and(inArray(workItems.status, OPEN_WORK), lte(workItems.expiresAt, now), isNull(workItems.startedAt)))
       .all();
     for (const item of stale) {
       database.update(workItems).set({ status: WORK_ITEM_STATUS.expired }).where(eq(workItems.id, item.id)).run();

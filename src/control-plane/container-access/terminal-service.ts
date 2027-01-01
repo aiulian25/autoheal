@@ -245,6 +245,19 @@ export class TerminalService {
     });
   }
 
+  /**
+   * Input answered to a question whose runner was gone by then, given back to its shell for the next question: ahead
+   * of what was typed since, as it was typed, and a size only where none came since. A close stays asked for. A shell
+   * that ended, or is gone, takes nothing back.
+   */
+  giveBack(host: HostRow, terminalId: string, input: TerminalInput) {
+    const terminal = this.terminals.get(terminalId);
+    if (terminal === undefined || terminal.hostId !== host.id || terminal.end !== null) return;
+    terminal.typed = [...input.data, ...terminal.typed];
+    terminal.size ??= input.size;
+    this.wake(terminal);
+  }
+
   printed(host: HostRow, terminalId: string, data: string) {
     const terminal = this.ofHost(host, terminalId);
     if (terminal.end !== null) {

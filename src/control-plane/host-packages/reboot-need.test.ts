@@ -10,7 +10,7 @@ import {
 } from "../../shared/constants.js";
 import type { HostHealth, PackageFacts } from "../../shared/protocol.js";
 import type { PackagePlan } from "./package-rules.js";
-import { bootedAt, rebootNeedOf } from "./reboot-need.js";
+import { bootedAt, rebootNeedOf, markerReview } from "./reboot-need.js";
 
 const NOW = Date.UTC(2026, 11, 17, 12);
 const UP_SECONDS = 600;
@@ -136,4 +136,14 @@ describe("whether a host needs a reboot", () => {
     // A host known from before readings were dated.
     expect(bootedAt(host({}, { healthAt: null }))).toBe(BOOTED_AT);
   });
+});
+
+it("preserves kernel review through missing timestamps and clock skew without suppressing later requests", () => {
+  const matching = { ...PACKAGES, rebootPackages: ["linux-image-6.8.0-85-generic", "linux-base"] };
+  const review = host({ ...NEEDY, packages: { ...matching, rebootMarkerAt: NOW + 30000 } }, { clockOffsetSeconds: 60 });
+  expect(markerReview(review)).toContain("11:59 UTC");
+  expect(markerReview(host({ ...NEEDY, packages: matching }))).toContain("time unverified");
+  expect(markerReview(host({ ...NEEDY, packages: { ...matching, kernelWaiting: "6.8.0-90-generic" } }))).toBeNull();
+  expect(markerReview(host({ ...NEEDY, packages: NAMED }))).toBeNull();
+  expect(markerReview(host({ packages: matching }))).toBeNull();
 });

@@ -470,6 +470,79 @@ describe("the retention sweep", () => {
     expect(idsIn(sqlite, "runner_results")).toEqual(["fresh"]);
   });
 
+  // FIX-224: what a batch deleted is gone whether or not the next one works, and is said.
+  describe("when a later step cannot be finished", () => {
+    const recordedIn = (sqlite: Database.Database) =>
+      (
+        sqlite
+          .prepare("SELECT details_json AS details FROM audit_events WHERE action = ? ORDER BY rowid")
+          .all(AUDIT_ACTIONS.retentionSwept) as { details: string }[]
+      ).map(({ details }) => JSON.parse(details) as { removed: Record<string, number>; unfinished?: string[] });
+    // Refuses a delete of old results once only this many are left, as a failing disk might partway through.
+    const refuseWhenLeft = (sqlite: Database.Database, left: number) =>
+      sqlite.exec(`CREATE TRIGGER stop_results BEFORE DELETE ON runner_results
+        WHEN (SELECT count(*) FROM runner_results) <= ${left}
+        BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+
+    it("counts the batch that went, names the kind as unfinished, and counts only the rest when tried again", () => {
+      const { sqlite, seed, sweep } = fixture();
+      for (let index = 0; index <= RETENTION_SWEEP_BATCH_ROWS; index += 1) seed.receipt(`receipt-${index}`, 200);
+      refuseWhenLeft(sqlite, 1);
+
+      expect(sweep.sweep()).toMatchObject({ runnerResults: RETENTION_SWEEP_BATCH_ROWS });
+      expect(idsIn(sqlite, "runner_results")).toHaveLength(1);
+      expect(recordedIn(sqlite)).toMatchObject([
+        { removed: { runnerResults: RETENTION_SWEEP_BATCH_ROWS }, unfinished: ["runnerResults"] },
+      ]);
+      expect(sweep.view().lastSweep).toMatchObject({
+        removed: RETENTION_SWEEP_BATCH_ROWS,
+        unfinished: ["runnerResults"],
+      });
+
+      sqlite.exec("DROP TRIGGER stop_results");
+      expect(sweep.sweep()).toMatchObject({ runnerResults: 1 });
+      const [, second] = recordedIn(sqlite);
+      expect(second).toMatchObject({ removed: { runnerResults: 1 } });
+      expect(second!.unfinished).toBeUndefined();
+      expect(sweep.view().lastSweep!.unfinished).toBeUndefined();
+    });
+
+    it("counts nothing for a kind whose first batch fails, and still cleans up the kinds after it", () => {
+      const { sqlite, seed, sweep } = fixture();
+      seed.receipt("old-receipt", 200);
+      seed.job("old-job", JOB_STATUS.succeeded, 200);
+      refuseWhenLeft(sqlite, 1);
+
+      expect(sweep.sweep()).toMatchObject({ runnerResults: 0, jobs: 1 });
+      expect(recordedIn(sqlite)).toMatchObject([
+        { removed: { runnerResults: 0, jobs: 1 }, unfinished: ["runnerResults"] },
+      ]);
+    });
+
+    it("says what every kind removed though ending the sessions then fails, and says that step was not finished", () => {
+      const { sqlite, seed, sweep } = fixture();
+      for (let index = 0; index <= RETENTION_SWEEP_BATCH_ROWS; index += 1) seed.receipt(`receipt-${index}`, 200);
+      sqlite
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) VALUES ('ended', 'admin', 'csrf', 0, ?, ?)",
+        )
+        .run(NOW - 1, NOW - 1);
+      sqlite.exec(`CREATE TRIGGER keep_sessions BEFORE DELETE ON sessions
+        BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+
+      const removed = sweep.sweep();
+
+      expect(removed).toMatchObject({ runnerResults: RETENTION_SWEEP_BATCH_ROWS + 1, endedSessions: 0 });
+      expect(recordedIn(sqlite)).toMatchObject([
+        { removed: { runnerResults: RETENTION_SWEEP_BATCH_ROWS + 1 }, unfinished: ["endedSessions"] },
+      ]);
+      expect(sweep.view().lastSweep).toMatchObject({ removed: RETENTION_SWEEP_BATCH_ROWS + 1 });
+
+      sqlite.exec("DROP TRIGGER keep_sessions");
+      expect(sweep.sweep()).toMatchObject({ runnerResults: 0, endedSessions: 1 });
+    });
+  });
+
   it("says in the audit log what it removed, and stays quiet once nothing is due", () => {
     const { sqlite, seed, sweep } = fixture();
     seed.receipt("old-receipt", 181);

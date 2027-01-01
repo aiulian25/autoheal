@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { startTestControlPlane } from "../../test/support/control-plane.js";
 import { BACKUP_ORIGIN } from "../shared/constants.js";
+import { drainThenClose } from "./application.js";
 it("keeps SQLite open through a real asynchronous encrypted backup and closes it last", async () => {
   const plane = await startTestControlPlane();
   const handle = plane.services.databaseHandle;
@@ -82,6 +83,55 @@ describe("shutting down while an online restore holds the database", () => {
     }
   });
 
+  // FIX-244: a restore that ends while a shutdown waits for it starts no connector again.
+  it.each([
+    ["finishes", null],
+    ["fails after its swap", new Error("the swap failed")],
+  ])("starts neither runner manager again when a restore it waits for %s", async (_how, failure) => {
+    const plane = await startTestControlPlane();
+    const handle = plane.services.databaseHandle;
+    const started: string[] = [];
+    const { embeddedRunners, localHostRunner } = plane.services;
+    embeddedRunners.resume = () => void started.push("embedded");
+    localHostRunner.resume = () => void started.push("local");
+    try {
+      const { letGo, outcome } = held(plane, failure);
+      await new Promise((resolve) => setImmediate(resolve));
+      // Two signals, as a person pressing Ctrl+C twice sends.
+      const ending = [handle.restore.endRestores(), handle.restore.endRestores()];
+      letGo();
+      await outcome;
+      await Promise.all(ending);
+
+      expect(started).toEqual([]);
+      expect(handle.restore.shuttingDown).toBe(true);
+      await handle.restore.shutdown();
+      expect(started).toEqual([]);
+      handle.close();
+    } finally {
+      await plane.app.close();
+      await plane.runnerApp.close();
+    }
+  });
+
+  it("starts both runner managers again after a restore when no shutdown has begun", async () => {
+    const plane = await startTestControlPlane();
+    const handle = plane.services.databaseHandle;
+    const started: string[] = [];
+    plane.services.embeddedRunners.resume = () => void started.push("embedded");
+    plane.services.localHostRunner.resume = () => void started.push("local");
+    try {
+      const { letGo, outcome } = held(plane, null);
+      letGo();
+      expect(await outcome).toBe("restored");
+      expect(started).toEqual(["embedded", "local"]);
+      expect(handle.restore.shuttingDown).toBe(false);
+    } finally {
+      await plane.app.close();
+      await plane.runnerApp.close();
+    }
+  });
+
   it("lets no restore begin once shutting down has started", async () => {
     const plane = await startTestControlPlane();
     const handle = plane.services.databaseHandle;
@@ -113,5 +163,27 @@ describe("shutting down while an online restore holds the database", () => {
       await plane.app.close();
       await plane.runnerApp.close();
     }
+  });
+});
+
+// FIX-248: a pause step that fails still lets the listeners and the database close, and is told after.
+describe("the last of a shutdown when a pause step fails", () => {
+  it("drains, closes every listener and the database, then tells the failure", async () => {
+    const plane = await startTestControlPlane();
+    const handle = plane.services.databaseHandle;
+    const ran: string[] = [];
+    handle.restore.onPause(() => {
+      ran.push("broken");
+      throw new Error("the step failed");
+    });
+    handle.restore.onPause(() => void ran.push("after it"));
+    await plane.app.listen({ host: "127.0.0.1", port: 0 });
+    await plane.runnerApp.listen({ host: "127.0.0.1", port: 0 });
+
+    await expect(drainThenClose(handle, [plane.app, plane.runnerApp])).rejects.toThrow("the step failed");
+
+    expect(ran.slice(-2)).toEqual(["broken", "after it"]);
+    expect([plane.app.server.listening, plane.runnerApp.server.listening]).toEqual([false, false]);
+    expect(handle.isOpen).toBe(false);
   });
 });

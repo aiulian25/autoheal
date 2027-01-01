@@ -82,6 +82,8 @@ function jobsWith(
     // An image Docker only takes the names off, so it stays on the host; and a host whose images cannot be read again.
     onlyUntags?: (id: string) => boolean;
     imagesUnreadable?: boolean;
+    // Names that point to a newer image by the time a removal reaches them, as after a pull: name to the newer id.
+    moved?: Readonly<Record<string, string>>;
     containerAccess?: boolean;
     editRefusal?: string;
     stacks?: ContainerJobsDependencies["stacks"];
@@ -134,7 +136,7 @@ function jobsWith(
       images: async () => {
         if (overrides.imagesUnreadable && gone.size > 0) throw new DockerError("Docker answered HTTP 500", 500);
         const went = (image: ImageSummary) => {
-          const names = (image.RepoTags ?? []).filter((name) => name !== "<none>:<none>");
+          const names = (image.RepoTags ?? []).filter((name) => name !== "<none>:<none>" && !overrides.moved?.[name]);
           return (names.length > 0 ? names : [image.Id]).every((reference) => gone.has(reference));
         };
         return IMAGES.filter((image) => !went(image) || overrides.onlyUntags?.(image.Id) === true);
@@ -162,6 +164,15 @@ function jobsWith(
       removeVolume: async (name) => {
         if (name === "stuck") throw new Error("Docker answered HTTP 409: volume is in use");
         calls.push(`remove volume ${name}`);
+      },
+      // What a name points to now: a moved one to its newer image, else the listed image still holding it.
+      inspectImage: async (reference) => {
+        const newer = overrides.moved?.[reference];
+        if (newer !== undefined) return { Id: newer, Os: "linux", Architecture: "amd64" };
+        const holder = IMAGES.find((image) => image.Id === reference || image.RepoTags?.includes(reference));
+        return holder === undefined || gone.has(reference)
+          ? null
+          : { Id: holder.Id, Os: "linux", Architecture: "amd64" };
       },
       removeImage: async (reference) => {
         const refusal = overrides.refuses?.(reference) ?? null;
@@ -528,6 +539,7 @@ describe("ContainerJobs", () => {
           removedBytes: 0,
           absent: 0,
           refused: 12,
+          moved: [],
           failed: 0,
           unconfirmed: 0,
           docker: { untagged: 0, deleted: 0 },
@@ -538,6 +550,43 @@ describe("ContainerJobs", () => {
       expect(many).toHaveLength(14);
       expect(many[3]).toHaveLength(200);
       expect(many.at(-1)).toBe("and 2 more");
+    });
+  });
+
+  // FIX-256: Docker removes what a name points to when asked; a name that moved since the review is not the reviewed one.
+  describe("an image whose name moved to a newer one after the review", () => {
+    const ticked = imageJob;
+
+    it("leaves a moved name on the newer image, removes the reviewed one by its other name, and says so", async () => {
+      const { jobs, calls } = jobsWith({ moved: { "tika:2": "sha256:newer-tika" } });
+
+      const result = await jobs.run(ticked(["sha256:old-tika", "sha256:dangling"]));
+
+      expect(calls).toEqual(["remove apache/tika:2", "remove sha256:dangling", "reported"]);
+      expect(result.succeeded).toBe(true);
+      expect(result.outcome).toContain("Removed 2 images");
+      expect(result.outcome).toContain("Left the name tika:2: now on a newer image, which stays.");
+    });
+
+    it("removes the reviewed image by its id when every name it had moved, never by a name", async () => {
+      const { jobs, calls } = jobsWith({
+        moved: { "tika:2": "sha256:newer-tika", "apache/tika:2": "sha256:newer-tika" },
+      });
+
+      const result = await jobs.run(ticked(["sha256:old-tika"]));
+
+      expect(calls).toEqual(["remove sha256:old-tika", "reported"]);
+      expect(result.succeeded).toBe(true);
+      expect(result.outcome).toContain("Left the names tika:2, apache/tika:2: now on a newer image, which stays.");
+    });
+
+    it("still removes an image by each of its names, and one without a name by its id, when nothing moved", async () => {
+      const { jobs, calls } = jobsWith();
+
+      const result = await jobs.run(ticked(["sha256:old-tika", "sha256:dangling"]));
+
+      expect(calls).toEqual(["remove tika:2", "remove apache/tika:2", "remove sha256:dangling", "reported"]);
+      expect(result.outcome).not.toContain("Left the name");
     });
   });
 
@@ -1094,6 +1143,72 @@ describe("ContainerJobs", () => {
     },
   );
 
+  // FIX-078: the same refusal from the other side, so the order the two are started in does not matter.
+  describe("a container whose update kept its old one aside", () => {
+    const runningOnly = (dependencies: ReturnType<typeof jobsWith>["dependencies"], running: Set<string>) => {
+      const inspect = dependencies.docker.inspect;
+      dependencies.docker.inspect = async (name) => {
+        const found = await inspect(name);
+        return found === null ? null : { ...found, State: { ...found.State, Running: running.has(name) } };
+      };
+      const start = dependencies.docker.start;
+      dependencies.docker.start = async (name) => {
+        await start(name);
+        running.add(name);
+      };
+    };
+    const setRunning = (calls: readonly string[]) => calls.filter((call) => /^(start|restart|unpause) /.test(call));
+
+    it.each(["start", "restart", "unpause"] as const)("does not %s while the one kept aside runs", async (action) => {
+      const { jobs, calls, dependencies } = jobsWith();
+      runningOnly(dependencies, new Set(["paperless-autoheal-old"]));
+
+      const result = await jobs.run(job({ containerName: "paperless", action }));
+
+      expect(result.succeeded).toBe(false);
+      expect(result.outcome).toBe(JOB_OUTCOMES.refusedBesideKeptAside("paperless", "paperless-autoheal-old"));
+      expect(setRunning(calls)).toEqual([]);
+    });
+
+    it.each([
+      ["the one kept aside first", "paperless-autoheal-old", "paperless"],
+      ["the updated one first", "paperless", "paperless-autoheal-old"],
+    ])("leaves one of the two running, started %s", async (_order, first, second) => {
+      const { jobs, calls, dependencies } = jobsWith();
+      const running = new Set<string>();
+      runningOnly(dependencies, running);
+
+      expect((await jobs.run(job({ containerName: first, action: "start" }))).succeeded).toBe(true);
+      expect((await jobs.run(job({ containerName: second, action: "start" }))).succeeded).toBe(false);
+
+      expect(setRunning(calls)).toEqual([`start ${first}`]);
+      expect([...running]).toEqual([first]);
+    });
+
+    it("leaves one of the two running when both are asked at the same moment", async () => {
+      const { jobs, calls, dependencies } = jobsWith();
+      const running = new Set<string>();
+      runningOnly(dependencies, running);
+
+      const results = await Promise.all([
+        jobs.run(job({ containerName: "paperless-autoheal-old", action: "start" })),
+        jobs.run(job({ containerName: "paperless", action: "start" })),
+      ]);
+
+      expect(results.filter(({ succeeded }) => succeeded)).toHaveLength(1);
+      expect(setRunning(calls)).toHaveLength(1);
+      expect(running.size).toBe(1);
+    });
+
+    it("starts while the one kept aside is stopped, and one that has none kept aside", async () => {
+      const { jobs, calls, dependencies } = jobsWith();
+      runningOnly(dependencies, new Set());
+
+      expect((await jobs.run(job({ containerName: "paperless", action: "start" }))).succeeded).toBe(true);
+      expect(setRunning(calls)).toEqual(["start paperless"]);
+    });
+  });
+
   it("only says what it would do in dry-run, and nothing for a container that is gone", async () => {
     expect((await jobsWith({ dryRun: true }).jobs.run(job({ action: "update" }))).outcome).toBe(
       "DRY RUN: would update paperless.",
@@ -1287,6 +1402,15 @@ describe("ContainerJobs", () => {
       expect((await jobs.run(job({ action: "edit" }))).outcome).toBe(
         `edited paperless: TZ ${STACK_OUTCOMES.fileNotChanged("its ports are on one line")}`,
       );
+    });
+
+    it("changes nothing on the container when its files could not be put right", async () => {
+      const outcome = STACK_OUTCOMES.settingsHeld("paperless", STACK_OUTCOMES.unfinishedSave(""));
+      const stacks = stacksAnswering({ written: true, result: { succeeded: false, outcome } });
+      const { jobs, calls } = jobsWith({ settings: SETTINGS, stacks });
+
+      expect(await jobs.run(job({ action: "edit" }))).toMatchObject({ succeeded: false, outcome });
+      expect(calls.filter((call) => call.startsWith("edit"))).toEqual([]);
     });
 
     it("says nothing of a file a container does not have", async () => {

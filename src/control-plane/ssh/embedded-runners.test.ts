@@ -522,10 +522,11 @@ describe("a package run an SSH host's runner can no longer follow", () => {
     const blocked = await until(host, (view) => view.ssh?.reason?.includes("needs clearing") === true);
     expect(blocked.ssh?.reason).toContain(RUNNER_MESSAGES.clearOnHostPage);
     // Every page that shows the host can say what holds it back, without reaching into the host for it.
-    expect(blocked.ssh?.interrupted).toEqual([{ operation: "host:job-5", target: "", step: 1, at: 1 }]);
+    expect(blocked.ssh?.interrupted).toEqual([{ id, operation: "host:job-5", target: "", step: 1, at: 1 }]);
 
     const interrupted = apiPath(API_ROUTES.sshHostInterrupted, { hostId });
-    const cleared = await admin.delete(interrupted);
+    const shown = { shown: [{ id, operation: "host:job-5", target: "", step: 1 }] };
+    const cleared = await admin.delete(interrupted, shown);
     expect(cleared.statusCode, cleared.body).toBe(200);
     expect(cleared.json()).toEqual(["host:job-5 (step 1, 1970-01-01 00:00)"]);
     expect(engine.volumes.has(name)).toBe(false);
@@ -537,7 +538,46 @@ describe("a package run an SSH host's runner can no longer follow", () => {
     expect(audit).toContain("host:job-5");
 
     // Once it runs, nothing is cleared under it.
-    expect((await admin.delete(interrupted)).json()).toEqual({ error: "ssh_host_runner_running" });
+    expect((await admin.delete(interrupted, shown)).json()).toEqual({ error: "ssh_host_runner_running" });
+  });
+
+  // FIX-238: what a person clears is on record, though clearing stops part-way.
+  it("puts what it cleared in the audit log though its leftovers could not all be removed, and clears nothing shown otherwise", async () => {
+    const { admin, engine, server, controlPlane, hostId } = setup;
+    server.sudoPassword = "alex's own";
+    controlPlane.services.embeddedRunners.begin();
+    await until(host, (view) => view.containerCount === 2);
+    const id = randomUUID();
+    const base = { version: 1, id, operation: "job:job-9:edit", target: "wiki" };
+    for (const [step, phase] of [
+      [0, "admitted"],
+      [1, "stop"],
+    ] as const) {
+      const name = `autoheal-shutdown-${id}-${step}`;
+      const labels = {
+        [JOURNAL_LABEL]: "1",
+        [JOURNAL_RECORD]: JSON.stringify({ ...base, step, phase, reference: "wiki-id", at: 1 }),
+      };
+      engine.volumes.set(name, { Name: name, Labels: labels });
+    }
+    await admin.put(apiPath(API_ROUTES.sshHostRoot, { hostId }), { password: "alex's own" });
+    await until(host, (view) => (view.ssh?.interrupted.length ?? 0) === 1);
+    const interrupted = apiPath(API_ROUTES.sshHostInterrupted, { hostId });
+
+    // Shown at a step it is no longer at: nothing goes.
+    const stale = { shown: [{ id, operation: "job:job-9:edit", target: "wiki", step: 0 }] };
+    expect((await admin.delete(interrupted, stale)).json()).toEqual({ error: "ssh_host_interrupted_changed" });
+    expect(engine.volumes.has(`autoheal-shutdown-${id}-1`)).toBe(true);
+
+    engine.volumesInUse.add(`autoheal-shutdown-${id}-0`);
+    const shown = { shown: [{ id, operation: "job:job-9:edit", target: "wiki", step: 1 }] };
+    expect((await admin.delete(interrupted, shown)).statusCode).not.toBe(200);
+
+    const audit = JSON.stringify((await admin.get(API_ROUTES.audit)).json());
+    expect(audit).toContain("host.ssh_interrupted_cleared");
+    expect(audit).toContain("edit on wiki (step 1");
+    const started = await until(host, (view) => view.ssh?.reason === null && view.lastHeartbeatAt !== null);
+    expect(started.ssh?.interrupted).toEqual([]);
   });
 });
 

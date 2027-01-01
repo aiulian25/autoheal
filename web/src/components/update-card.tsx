@@ -85,9 +85,19 @@ export function UpdateNote({ children }: { children: ReactNode }) {
 }
 
 /** What a card keeps a click away, as one more line under its rows. */
-export function UpdateFold({ icon, title, children }: { icon: IconName; title: string; children: ReactNode }) {
+export function UpdateFold({
+  icon,
+  title,
+  open = false,
+  children,
+}: {
+  icon: IconName;
+  title: string;
+  open?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <details className="update-fold">
+    <details className="update-fold" open={open}>
       <summary>
         <Icon name={icon} />
         <span>{title}</span>

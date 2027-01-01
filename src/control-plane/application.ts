@@ -22,6 +22,7 @@ import {
   TLS_MESSAGES,
   TLS_RENEW_CHECK_MILLISECONDS,
   RUNNER_PORT,
+  SELF_UPDATE,
   BACKUP_SCHEDULE_CHECK_MILLISECONDS,
   COMMAND_MESSAGES,
   DETECTOR_FIRST_RUN_MILLISECONDS,
@@ -47,6 +48,7 @@ import { describeError } from "../shared/errors.js";
 import { log } from "../shared/log.js";
 import { untilShutdown } from "../shared/shutdown.js";
 import { buildRunnerServer } from "./runner-api/runner-server.js";
+import { closeWithin } from "./http/fastify.js";
 import { AuditLog } from "./audit/audit-log.js";
 import { backupIfDue } from "./backups/backup-scheduler.js";
 import { ensureFirstAdmin } from "./auth/bootstrap.js";
@@ -121,6 +123,20 @@ function renewalMessage(config: ControlPlaneConfig, keyChanged: boolean): string
  * renewal replaces, are read again. Both listeners serve what changed without a restart, and a new key is handed on.
  * What is served afterwards; after a failure, the one from before, so that all of it is tried again the next day.
  */
+/**
+ * The last of a shutdown: every call drained, then the listeners closed together, each bounded, and the database
+ * once, well before the deadline. A pause step that failed is told after that, never instead of it.
+ */
+export async function drainThenClose(handle: DatabaseHandle, listeners: readonly FastifyInstance[]) {
+  const drained = await handle.restore.shutdown().then(
+    () => null,
+    (error: unknown) => ({ error }),
+  );
+  await Promise.all(listeners.map((listener) => closeWithin(listener)));
+  handle.close();
+  if (drained !== null) throw drained.error;
+}
+
 export function renewWhenDue(
   config: ControlPlaneConfig,
   servers: readonly FastifyInstance[],
@@ -186,8 +202,17 @@ async function recoverFromRestart(
 ) {
   // Before anything else looks at this data: an update that went back took the record of what its hosts were asked
   // with it, so none of that may be handed out again.
-  const rollback = settleSelfUpdateRollback(databaseHandle, new SelfUpdateOutcomeFile(dataDirectory), auditLog, now);
-  if (rollback !== null) {
+  const rollback = await settleSelfUpdateRollback(
+    databaseHandle,
+    new SelfUpdateOutcomeFile(dataDirectory),
+    auditLog,
+    now,
+  );
+  if (rollback !== null && "heldFor" in rollback) {
+    services.dispatchHold.hold(rollback.heldFor);
+    log(COMMAND_MESSAGES.dispatchHeld(rollback.heldFor));
+  }
+  if (rollback !== null && "cancelledIncidents" in rollback) {
     log(COMMAND_MESSAGES.selfUpdateRollbackSettled(rollback.cancelledIncidents));
   }
   const cancelled = services.incidentsService.cancelInterrupted();
@@ -385,6 +410,13 @@ export async function runControlPlane(): Promise<number> {
     services.keyChanged(pin);
     joinLocalRunner();
   };
+  // Looked at again while nothing is handed out for want of a readable record of the last update.
+  const holdTimer = setInterval(() => {
+    if (!services.dispatchHold.held) return;
+    const looked = services.dispatchHold.recheck(databaseHandle, new SelfUpdateOutcomeFile(config.dataDirectory));
+    if (looked.released) log(COMMAND_MESSAGES.dispatchReleased);
+    if (looked.restart) log(COMMAND_MESSAGES.dispatchHeldForRestart);
+  }, SELF_UPDATE.dispatchHoldCheckMilliseconds);
   const renewTimer = setInterval(
     () =>
       scheduled(() => {
@@ -415,15 +447,12 @@ export async function runControlPlane(): Promise<number> {
     clearInterval(retentionTimer);
     clearInterval(boardTimer);
     clearInterval(renewTimer);
+    clearInterval(holdTimer);
     // Their last reports still reach the runner API, which closes below.
     await services.embeddedRunners.stop();
     await services.localHostRunner.stop();
     // This also closes streams/interactive relays, cancels model work and blocks both APIs.
     // The same coordinator already owns every service method and admitted request.
-    await databaseHandle.restore.shutdown();
-    await userInterface.close();
-    await runnerServer.close();
-    await healthServer.close();
-    databaseHandle.close();
+    await drainThenClose(databaseHandle, [userInterface, runnerServer, healthServer]);
   });
 }

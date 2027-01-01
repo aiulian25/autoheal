@@ -20,7 +20,7 @@ import {
 import { api } from "../api-client.js";
 import { CopyButton, ErrorNotice, PlainText } from "../components/common.js";
 import { masked } from "../components/compose-panel.js";
-import { isWaiting } from "../components/container-actions.js";
+import { JobProblem, isWaiting } from "../components/container-actions.js";
 import { Progress } from "../components/install-progress.js";
 import { useInstallJob } from "../components/take-away.js";
 import { TEXT } from "../constants.js";
@@ -238,7 +238,8 @@ function Running({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
-  const job = useInstallJob(started)!;
+  const followed = useInstallJob(started);
+  const job = followed.job!;
   const waiting = isWaiting(job);
   useEffect(() => {
     if (waiting) return;
@@ -250,6 +251,7 @@ function Running({
       <h2>{text.installingTitle(name, host.label)}</h2>
       <div className="connect-host-body install-body">
         <Progress job={job} />
+        <JobProblem job={null} lost={followed.lost} />
         <p className="small muted">{text.canClose}</p>
       </div>
       <div className="connect-host-foot">

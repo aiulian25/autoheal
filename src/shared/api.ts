@@ -10,6 +10,10 @@ import { NOTIFICATION_DELIVERY_ROUTES, type NotificationEventView } from "./noti
 import { DIAGNOSTIC_ROUTES } from "./diagnostics.js";
 import type { SshHostSettings } from "./ssh-hosts.js";
 import {
+  type PackageCoverage,
+  type PackageCheckEvery,
+  type PackageNoticeMode,
+  type PackageCheckCause,
   CONTAINER_STATE_RESTARTING,
   CONTAINER_STATE_RUNNING,
   HOST_HEALTH_STALE_AFTER_MILLISECONDS,
@@ -224,6 +228,8 @@ export const API_ROUTES = {
   hostChanges: "/api/inventory/hosts/:hostId/changes",
   // The host's packages: what its files say, its last check, who takes care of what, its package jobs.
   hostPackages: "/api/inventory/hosts/:hostId/packages",
+  // Every host's packages in counts, from its last check, read in one go for lists and pages that count them.
+  hostPackageSummaries: "/api/inventory/package-summaries",
   jobs: "/api/jobs",
   job: "/api/jobs/:jobId",
   tasks: "/api/tasks",
@@ -333,6 +339,8 @@ export const API_ROUTES = {
   hostInstallCheck: "/api/inventory/hosts/:hostId/install/check",
   hostInstallUndo: "/api/inventory/hosts/:hostId/install/undo",
   backups: "/api/backups",
+  // What this install keeps sealed that its backup passphrase no longer opens.
+  unreadableSecrets: "/api/backups/unreadable-secrets",
   backupDownload: "/api/backups/:fileName/download",
   backupRestore: "/api/backups/:fileName/restore",
   restoreUpload: "/api/restores/upload",
@@ -443,6 +451,7 @@ export const API_ERRORS = {
   sshRootPasswordRefused: "ssh_root_password_refused",
   sshHostNotConnected: "ssh_host_not_connected",
   sshHostRunnerRunning: "ssh_host_runner_running",
+  sshHostInterruptedChanged: "ssh_host_interrupted_changed",
   hostRevoked: "host_revoked",
   // Only a revoked runner on the dashboard's own machine can be added again from the dashboard.
   notLocalRunner: "not_local_runner",
@@ -559,6 +568,7 @@ export const API_ERRORS = {
   // Only the host's own .env can allow package jobs; the dashboard says so instead of sending them.
   hostPackagesNotAllowed: "host_packages_not_allowed",
   hostPackagesUnsupported: "host_packages_unsupported",
+  packageUnsafe: "package_unsafe",
   hostPackagesBusy: "host_packages_busy",
   // An upgrade may name only what the host's last check offered.
   packagesNotOffered: "packages_not_offered",
@@ -723,6 +733,8 @@ export interface ContainerUpdateView {
 
 /** An operation a runner's journal holds as interrupted part-way: what it was, on what, how far it got, and when. */
 export interface InterruptedOperationView {
+  // The record's own id: what a person clears is named by it, and by the step it was shown at.
+  id: string;
   operation: string;
   target: string;
   step: number;
@@ -740,6 +752,7 @@ export interface SshConnectionView {
 
 /** A reboot or a shutdown, as the dashboard follows it. */
 export interface HostPowerView {
+  recovery?: string;
   action: PowerAction;
   jobId: string;
   phase: PowerPhase;
@@ -1137,6 +1150,27 @@ export function staleHealthAt({ healthAt, lastHeartbeatAt }: Pick<HostView, "hea
   return lastHeartbeatAt - readAt > HOST_HEALTH_STALE_AFTER_MILLISECONDS ? readAt : null;
 }
 
+/**
+ * Each package once, whichever list it is in: those the package manager offers, and those it lists but does not offer
+ * yet. Security is a mark on a package, never added to the others. Every count of a host's packages goes by this.
+ */
+export function countPackages(
+  offered: readonly Pick<AssessedPackageView, "name" | "security">[],
+  notOffered: readonly Pick<AssessedPackageView, "name" | "security">[],
+) {
+  const security = new Map<string, boolean>();
+  for (const item of [...offered, ...notOffered]) {
+    security.set(item.name, (security.get(item.name) ?? false) || item.security);
+  }
+  return {
+    available: security.size,
+    security: [...security.values()].filter(Boolean).length,
+    offered: offered.length,
+    notOffered: notOffered.length,
+  };
+}
+export type PackageCounts = ReturnType<typeof countPackages>;
+
 /** The host says now that it needs a reboot: what its warning, its reminder and its button on every page go by. */
 export const needsRebootNow = (view: HostPackagesView | undefined) =>
   view !== undefined && view.rebootRequired && !view.rebootUnconfirmed;
@@ -1417,6 +1451,8 @@ export interface EnrolledHostView {
   joinCodeExpiresAt: number;
   // For a runner already installed: in its folder, it puts this code in its .env and starts it again.
   rejoinCommand: string;
+  // The same for a runner on a NAS: under sudo, with whichever Compose the NAS has, found before its .env is touched.
+  nasRejoinCommand: string;
   // Null unless the host is a NAS that cannot download the image: what makes the file to copy to it first.
   imageCopyCommand: string | null;
   // What to paste on the new host: its compose file, its .env with the join code, and the start.
@@ -1605,7 +1641,9 @@ export interface DataView {
   bytes: number;
   kinds: DataKindView[];
   // The latest sweep since the control plane started, and how many records it removed; null before its first.
-  lastSweep: { at: number; removed: number } | null;
+  // `unfinished` names what it could not clean up to the end: the count is of what did go, and the rest is tried
+  // again at the next. Absent where every kind was cleaned up.
+  lastSweep: { at: number; removed: number; unfinished?: string[] } | null;
 }
 
 export interface SettingsView {
@@ -1677,6 +1715,34 @@ export interface IntegrationTestView {
   delivery?: NotificationDeliveryView;
   problem: string | null;
 }
+
+/**
+ * What a refusal over a host's packages carries: what dpkg lists as half-installed, the kernel the next boot starts and
+ * those of its packages among them, whether the state is only unverified, and whether a person may reboot anyway.
+ */
+export type HalfInstalledView = {
+  affectedPackages: string[];
+  bootKernel: string | null;
+  ofBootKernel: string[];
+  unverified: boolean;
+  rebootAnyway?: boolean;
+};
+
+/** The kinds of value kept sealed under the backup passphrase. */
+export const STORED_SECRET_KIND = {
+  authenticator: "authenticator",
+  integration: "integration",
+  sshKey: "ssh_key",
+  sshHost: "ssh_host",
+  registry: "registry",
+  jarvisWebhook: "jarvis_webhook",
+  jarvisQuestion: "jarvis_question",
+  jobPayload: "job_payload",
+  applicationBackupKey: "application_backup_key",
+} as const;
+export type StoredSecretKind = (typeof STORED_SECRET_KIND)[keyof typeof STORED_SECRET_KIND];
+// Only the kinds with any: none at all is an empty list.
+export type UnreadableSecretsView = { kind: StoredSecretKind; count: number }[];
 
 export interface BackupView {
   fileName: string;
@@ -1796,6 +1862,9 @@ export interface TagChangeView {
 }
 
 export interface JobView {
+  deliveredAt?: number | null;
+  // Why Autoheal asked a package check; null for a person's and for every other job, absent from older servers.
+  checkCause?: PackageCheckCause | null;
   id: string;
   hostId: string;
   hostLabel: string;
@@ -2021,6 +2090,27 @@ export interface HostUpdateSettingsView {
   // "03:00", in each host's own time zone.
   windowStart: string;
   windowEnd: string;
+  // How often an online host's package lists are refreshed besides its night: apart from the window above, which
+  // is when packages are installed. Absent from settings saved before it: the night alone, as then.
+  checkEvery?: PackageCheckEvery;
+  // What a person is told of new updates besides the tasks. Absent from settings saved before it: the tasks alone.
+  notices?: PackageNoticeMode;
+}
+
+/**
+ * A host's packages in counts, from the evidence its own page shows: one for each host checked at least once, none for
+ * a host never checked, which is not known to have nothing.
+ */
+export interface HostPackageSummaryView {
+  hostId: string;
+  // Goes up with every change to the evidence; a summary with a lower one is older.
+  revision: number;
+  checkedAt: number;
+  coverage: PackageCoverage | null;
+  counts: PackageCounts;
+  // Those that wait for a person's word.
+  forPerson: number;
+  rebootNeeded: boolean;
 }
 
 /** Everything about a host's own packages, for its page and its tasks. */
@@ -2033,6 +2123,7 @@ export interface HostPackagesView {
   rebootRequired: boolean;
   // Whether that still holds is for its next usable reading to say: it is quiet, could not be read lately, or goes down
   // for the reboot asked of it. Nothing offers a reboot meanwhile.
+  rebootReview?: string | null;
   rebootUnconfirmed: boolean;
   // Null when endoflife.date does not know the host's release.
   lifecycle: LifecycleView | null;
@@ -2040,6 +2131,8 @@ export interface HostPackagesView {
   checkedAt: number | null;
   refreshed: boolean | null;
   refreshProblem: string | null;
+  auditUnknown?: boolean | undefined;
+  affectedPackages?: string[] | undefined;
   needsRepair: boolean;
   packages: AssessedPackageView[];
   keptBack: AssessedPackageView[];
@@ -2052,4 +2145,20 @@ export interface HostPackagesView {
   running: JobView | null;
   recent: JobView[];
   window: HostUpdateSettingsView;
+  // Absent from a control plane from before these were kept.
+  // Changes each time the evidence or what awaits a check does.
+  revision?: number;
+  // The last check that answered, whatever it brought, and why it brought no complete lists.
+  attemptedAt?: number | null;
+  attemptProblem?: string | null;
+  // Whether the lists kept are complete; null where that is not known (kept before it was recorded).
+  coverage?: PackageCoverage | null;
+  // What a finished change installed, out of the lists until a check confirms it.
+  verifying?: string[];
+  // What the host holds by apt-mark hold, as its last check read it.
+  holds?: string[];
+  // When its package sources were last refreshed by a check (a check of the lists alone does not count), and when the
+  // next routine check is due; null where none is (nightly only, or never checked).
+  sourcesRefreshedAt?: number | null;
+  nextCheckAt?: number | null;
 }

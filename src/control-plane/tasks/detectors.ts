@@ -58,7 +58,7 @@ import { utcMinute } from "../../shared/time-zones.js";
 import type { SignInGuesses } from "../auth/login-throttle.js";
 import { lifecycleOf } from "../host-packages/lifecycle.js";
 import type { PackagePlan } from "../host-packages/package-rules.js";
-import { rebootNeedOf } from "../host-packages/reboot-need.js";
+import { markerReview, rebootNeedOf } from "../host-packages/reboot-need.js";
 import type { NetworkFinding } from "../network/network-watch.js";
 import type { ProbeFinding } from "../probes/probe-service.js";
 import type { RebootPlanFinding } from "../power/reboot-plans-service.js";
@@ -72,6 +72,8 @@ export interface DetectorInputs {
   history: (hostId: string) => HostMetricsView[];
   // Null when Home Assistant is not configured.
   homeAssistant: HomeAssistantView | null;
+  // The devices Home Assistant has, turned on; null or absent where that is not known, as in a test of something else.
+  homeDevices?: ReadonlySet<string> | null;
   ollama: OllamaStatusView;
   ollamaExtras: { id: string; name: string; status: OllamaStatusView; hostIds: string[] }[];
   // Optional, as a test of something else has no router.
@@ -384,8 +386,36 @@ function hosts(inputs: DetectorInputs): Detection {
       problems.push(...fullDisk(inputs, online, disk, key));
     }
     const plan = inputs.packagePlan(online);
+    const recoveryKey = keyOf("boot-services", online.id);
+    judged.add(recoveryKey);
+    if (online.power?.recovery)
+      problems.push(
+        finding(inputs, {
+          key: recoveryKey,
+          title: online.label + " service recovery pending",
+          description: online.power.recovery,
+          priority: TASK_PRIORITY.high,
+          ...host(online.id),
+        }),
+      );
+    const repairKey = keyOf("dpkg", online.id);
+    if (plan && plan.repair !== null) {
+      judged.add(repairKey);
+      if (plan.repair)
+        problems.push(
+          finding(inputs, {
+            key: repairKey,
+            title: online.label + " needs package repair",
+            description: plan.repair,
+            priority: TASK_PRIORITY.high,
+            labels: [TASK_LABEL.packages],
+            ...host(online.id),
+          }),
+        );
+    }
     const reboot = rebootNeedOf(online, plan);
-    if (reboot.confirmed) {
+    const review = markerReview(online);
+    if (reboot.confirmed || review) {
       const key = rebootTaskKey(online.id);
       judged.add(key);
       if (reboot.asked) {
@@ -396,9 +426,10 @@ function hosts(inputs: DetectorInputs): Detection {
             key,
             title: TASK_TEXT.reboot(online.label),
             description:
-              packages.length === 0 && kernelWaiting === null
+              review ??
+              (packages.length === 0 && kernelWaiting === null
                 ? TASK_TEXT.rebootDetails
-                : TASK_TEXT.rebootFor(packages, kernelWaiting),
+                : TASK_TEXT.rebootFor(packages, kernelWaiting)),
             priority: TASK_PRIORITY.low,
             labels: [TASK_LABEL.packages],
             ...host(online.id),
@@ -778,7 +809,13 @@ function safety(inputs: DetectorInputs, view: HomeAssistantView): Detection {
         graceMilliseconds: entry.problems.includes(SAFETY_PROBLEMS.alarm) ? 0 : DETECTOR_GRACE_MILLISECONDS.safety,
       }),
     );
-  return { problems, judges: (key) => startsWithAny(key, [DETECTOR_KEYS.safety]) };
+  // A task about a device that is not in the list was not answered by it: the device may only have no reading now.
+  // It is cleared by a reading that shows nothing wrong, or by the device being gone from Home Assistant.
+  const read = new Set(view.safety.map((entry) => keyOf(DETECTOR_KEYS.safety, entry.id)));
+  const registered = inputs.homeDevices ?? null;
+  const stillThere = new Set([...(registered ?? [])].map((id) => keyOf(DETECTOR_KEYS.safety, id)));
+  const answered = (key: string) => registered === null || read.has(key) || !stillThere.has(key);
+  return { problems, judges: (key) => startsWithAny(key, [DETECTOR_KEYS.safety]) && answered(key) };
 }
 
 // A device that is unavailable as a whole says so; otherwise each of its entities' problems.

@@ -20,7 +20,7 @@ import { AuditLog } from "../audit/audit-log.js";
 import { DatabaseHandle } from "../database/connection.js";
 import { DeliveryService } from "./delivery-service.js";
 import { notificationDeliveries, notificationEvents } from "./delivery-schema.js";
-import type { NotificationChannels } from "./notifier.js";
+import { Notifier, type NotificationChannels } from "./notifier.js";
 const NOW = Date.UTC(2026, 9, 27, 22, 30);
 const channelsOf = (): NotificationChannels => ({
   gotify: { url: "https://gotify.test", token: "private-gotify-token" },
@@ -169,6 +169,138 @@ describe("durable notification delivery", () => {
     expect(sent).toHaveLength(DELIVERY_ATTEMPT_LIMIT);
     expect(service.list().events[0]?.deliveries[0]?.status).toBe("failed");
   });
+  // FIX-137: an opening that waits out quiet hours is not news once what it told of is over.
+  describe("a warning that opens and clears while its opening still waits", () => {
+    const QUIET_ENDS = Date.UTC(2026, 9, 28, 7);
+    const quiet = () =>
+      ruleOf({
+        quietStartMinute: 22 * 60,
+        quietEndMinute: 7 * 60,
+        escalateAfterMinutes: 30,
+        escalationChannels: ["ntfy"],
+      });
+    const taskOf = (priority: DeliveryMessage["priority"], updatedAt = NOW) => ({
+      id: "11111111-1111-4111-8111-111111111111",
+      number: 7,
+      title: "Disk nearly full",
+      description: "The data disk is at 91%.",
+      priority,
+      updatedAt,
+    });
+    const notifierOn = () =>
+      new Notifier(
+        () => channels,
+        "https://autoheal.test",
+        fetch,
+        () => now,
+        service,
+      );
+    const titlesSent = () => sent.map(({ message: each }) => each.title);
+    const morning = async () => {
+      now = QUIET_ENDS + 60_000;
+      await service.tick();
+      now += 60 * 60_000;
+      await service.tick();
+    };
+
+    it("is never told, escalated or said to be over when it was a lesser one, through a restart, and is told when it opens again", async () => {
+      service.saveRules(actor, { rules: [quiet()] });
+      let notifier = notifierOn();
+      sender(null);
+      await notifier.taskOpened(taskOf("medium"), false);
+      now += 30 * 60_000;
+      await notifier.taskResolved(taskOf("medium"));
+
+      handle.close();
+      handle = new DatabaseHandle(join(directory, "state.sqlite"));
+      service = makeService();
+      notifier = notifierOn();
+      sender(null);
+      await morning();
+
+      expect(titlesSent()).toEqual([]);
+      const [event] = service.list().events;
+      expect(event!.deliveries.map(({ status }) => status)).toEqual(["cancelled"]);
+
+      // Open again in the day: told as any other.
+      await notifier.taskOpened(taskOf("medium", now), true);
+      await service.tick();
+      expect(titlesSent()).toHaveLength(1);
+      expect(titlesSent()[0]).toContain("Disk nearly full");
+    });
+
+    // FIX-264 (the owner's choice): a task that keeps coming back is told once a day, louder ones always.
+    it("tells a task coming back once a day, its first opening and a rise in priority always", async () => {
+      const notifier = notifierOn();
+      sender(null);
+      const kinds = () =>
+        handle.database
+          .select({ kind: notificationEvents.kind, priority: notificationEvents.priority })
+          .from(notificationEvents)
+          .all()
+          .map(({ kind, priority }) => `${kind}:${priority}`);
+      const comesBack = async (priority: DeliveryMessage["priority"], minutes: number) => {
+        now += minutes * 60_000;
+        await notifier.taskOpened(taskOf(priority, now), true);
+      };
+
+      await notifier.taskOpened(taskOf("medium", now), false);
+      for (let time = 0; time < 20; time += 1) await comesBack("medium", 30);
+      expect(kinds()).toEqual(["task_opened:medium", "task_reopened:medium"]);
+
+      await comesBack("high", 10);
+      await comesBack("high", 10);
+      await comesBack("medium", 10);
+      expect(kinds()).toEqual(["task_opened:medium", "task_reopened:medium", "task_reopened:high"]);
+
+      // A day after the last one it was told of, it is told again; then quiet for that day.
+      await comesBack("high", 24 * 60);
+      await comesBack("high", 60);
+      expect(kinds()).toHaveLength(4);
+      expect(kinds().at(-1)).toBe("task_reopened:high");
+    });
+
+    it("has its opening called off though the queue has no room to say it is over", async () => {
+      service.saveRules(actor, { rules: [quiet()] });
+      const notifier = notifierOn();
+      sender(null);
+      await notifier.taskOpened(taskOf("high"), false);
+      for (let index = 1; index < DELIVERY_EVENT_LIMIT; index++)
+        service.enqueue(context(`filler-${index}`), message("low"));
+
+      expect(handle.database.select().from(notificationEvents).all().length).toBe(DELIVERY_EVENT_LIMIT);
+      // Said or refused for want of room, the ending calls the opening off either way.
+      await notifier.taskResolved(taskOf("high", NOW + 1)).catch(() => undefined);
+
+      const waiting = handle.database
+        .select()
+        .from(notificationDeliveries)
+        .all()
+        .filter(({ status }) => status === "queued" || status === "sending");
+      const openings = service
+        .list()
+        .events.filter((event) => event.resourceId === taskOf("high").id && event.kind === "task_opened");
+      expect(openings.flatMap((event) => event.deliveries).filter(({ status }) => status !== "cancelled")).toEqual([]);
+      await morning();
+      expect(titlesSent().filter((title) => title === "#7 Disk nearly full")).toEqual([]);
+      expect(waiting.length).toBeGreaterThan(0);
+    });
+
+    it("still says a serious one is over, and tells nothing of its opening", async () => {
+      service.saveRules(actor, { rules: [quiet()] });
+      const notifier = notifierOn();
+      sender(null);
+      await notifier.taskOpened(taskOf("high"), false);
+      now += 30 * 60_000;
+      await notifier.taskResolved(taskOf("high", now));
+
+      await morning();
+
+      expect(titlesSent()).toHaveLength(1);
+      expect(titlesSent()[0]).toContain("resolved: Disk nearly full");
+    });
+  });
+
   it("enforces UTC quiet hours, urgent override, one escalation and acknowledgement cancellation", async () => {
     sender(null);
     const quiet = ruleOf({

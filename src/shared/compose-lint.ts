@@ -9,8 +9,12 @@ const VARIABLE = /(?<!\$)\$(?:\{([A-Za-z_]\w*)(:?[-+?][^}]*)?\}|([A-Za-z_]\w*))/
 const COMPOSE_OWN_VARIABLE = /^(COMPOSE_|DOCKER_)/;
 const MAP_OR_LIST_PAIR = /^(\s*)(- )?(["']?)([A-Za-z_]\w*)\3\s*(:\s|=)\s*(.+?)\s*$/;
 const PASS_THROUGH = /^\s*-\s+["']?([A-Za-z_]\w*)["']?\s*$/;
-// A key whose value is block text on the lines under it, deeper in: `command: |`.
-const OPENS_BLOCK_TEXT = /:\s*[|>][+-]?\s*(#.*)?$/;
+// A key, or a list item, whose value is block text on the lines under it, deeper in: `command: |`, `- >-`. Asked of a
+// line with its comment taken away: a comment that happens to end in `: |` opens nothing.
+const OPENS_BLOCK_TEXT = /(?::|^\s*-)\s*[|>][+-]?\s*$/;
+// What decides whether a variable must have a value: the first character after the name, past a colon. A question
+// mark further in, as in a default that is an address with a query, is part of that default.
+const REQUIRED_OPERATOR = /^:?\?/;
 // Where a quote opens a quoted value, by what comes before it: nothing, a list's dash, or a key's colon, a bracket or
 // a comma. Anywhere else, as in `don't`, it is a character of the value.
 const OPENS_QUOTED = /^\s*$|^\s*-\s+$|[:[{,]\s*$/;
@@ -56,12 +60,15 @@ interface Used {
   optional: boolean;
 }
 
+type Quote = "'" | '"' | null;
+
 /**
  * A line as YAML reads it, without its comment: a `#` at the start or after a space, outside a quoted value. Inside
- * quotes it is the value's own, and Compose reads a variable there as anywhere else.
+ * quotes it is the value's own, and Compose reads a variable there as anywhere else. `open` is a quote the lines
+ * before left open, as a quoted value may run over several; `quote` is what this one leaves open in its turn.
  */
-function withoutComment(line: string): string {
-  let quote: string | null = null;
+function readLine(line: string, open: Quote = null): { text: string; quote: Quote } {
+  let quote: Quote = open;
   for (let at = 0; at < line.length; at += 1) {
     const character = line[at]!;
     if (quote === "'") {
@@ -79,10 +86,14 @@ function withoutComment(line: string): string {
       quote = character;
       continue;
     }
-    if (character === "#" && (at === 0 || /\s/.test(line[at - 1]!))) return line.slice(0, at);
+    if (character === "#" && (at === 0 || /\s/.test(line[at - 1]!))) return { text: line.slice(0, at), quote: null };
   }
-  return line;
+  return { text: line, quote };
 }
+
+const withoutComment = (line: string) => readLine(line).text;
+/** Whether a line opens block text, by what it says once its comment is taken away. */
+const opensBlockText = (line: string) => OPENS_BLOCK_TEXT.test(withoutComment(line).trimEnd());
 
 /**
  * The variables Compose substitutes, each where it is used. A comment substitutes nothing. Block text has no
@@ -91,20 +102,24 @@ function withoutComment(line: string): string {
 function variablesIn(lines: readonly string[]): Used[] {
   const used: Used[] = [];
   let blockTextUnder: number | null = null;
+  // A quoted value left open by the lines before: what follows is still that value, its `#` included.
+  let quote: Quote = null;
   for (const [index, line] of lines.entries()) {
     if (line.trim() === "") continue;
     const indent = indentOf(line);
-    const inBlockText = blockTextUnder !== null && indent > blockTextUnder;
-    if (!inBlockText) blockTextUnder = null;
-    const read = inBlockText ? line : withoutComment(line);
-    for (const match of read.matchAll(VARIABLE)) {
+    const inBlockText: boolean = quote === null && blockTextUnder !== null && indent > blockTextUnder;
+    if (!inBlockText && quote === null) blockTextUnder = null;
+    const wasQuoted = quote !== null;
+    const read: { text: string; quote: Quote } = inBlockText ? { text: line, quote: null } : readLine(line, quote);
+    quote = read.quote;
+    for (const match of read.text.matchAll(VARIABLE)) {
       used.push({
         name: match[1] ?? match[3]!,
         line: index + 1,
-        optional: match[2] !== undefined && !match[2].includes("?"),
+        optional: match[2] !== undefined && !REQUIRED_OPERATOR.test(match[2]),
       });
     }
-    if (!inBlockText && OPENS_BLOCK_TEXT.test(line)) blockTextUnder = indent;
+    if (!inBlockText && !wasQuoted && quote === null && opensBlockText(line)) blockTextUnder = indent;
   }
   return used;
 }
@@ -274,7 +289,7 @@ export function misplacedLine(file: string): OwnIssue | null {
     }
     if (top === undefined || top.indent < indent) levels.push({ indent, key: keyOf(trimmed) });
     else top.key = keyOf(trimmed);
-    if (OPENS_BLOCK_TEXT.test(line)) scalarAt = indent;
+    if (opensBlockText(line)) scalarAt = indent;
     previous = { line, index };
   }
   return null;

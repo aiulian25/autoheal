@@ -7,6 +7,7 @@ import {
   type ContainerUsageView,
   type ContainerView,
   type HostMetricsView,
+  type HostPackagesView,
   type HostView,
   type JobView,
 } from "../../src/shared/api.js";
@@ -23,7 +24,14 @@ import {
 } from "./constants.js";
 import { liveHeard, liveIsHealthy, liveLost } from "./live-health.js";
 import { withContainerUsage, withHistoryPoint, withHostMetrics } from "./live-patches.js";
-import { QUERY_KEYS, containerQueryMatchesHosts, hostMetricsQuery, hostPackagesQuery, hostsQuery } from "./queries.js";
+import {
+  QUERY_KEYS,
+  containerQueryMatchesHosts,
+  hostMetricsQuery,
+  hostPackageSummariesQuery,
+  hostPackagesQuery,
+  hostsQuery,
+} from "./queries.js";
 
 interface HostEvent {
   hostId: string;
@@ -42,6 +50,10 @@ interface ProgressEvent extends HostEvent {
   progress: UpdateProgress;
 }
 
+interface PackagesEvent extends HostEvent {
+  revision: number;
+}
+
 interface MetricsEvent extends HostEvent {
   host: HostMetricsView | null;
   // Null when the host has too many containers to carry: their lists are read instead.
@@ -53,11 +65,13 @@ type ReadAgain = (filters: QueryFilters) => void;
 
 const isHostsList = (queryKey: QueryKey) => queryKey.length === 1 && queryKey[0] === QUERY_KEYS.hosts;
 
-// What a host's report changes: its containers' lists, the hosts list and the overview's counts, its package list.
+// What a host's report changes: its containers' lists, the hosts list and the overview's counts, its package list and
+// the counts of every host's packages, which go by what it reports too (a reboot it needs, its kernel).
 const changedByReports = (queryKey: QueryKey, hostIds: ReadonlySet<string>) =>
   containerQueryMatchesHosts(queryKey, hostIds) ||
   isHostsList(queryKey) ||
   queryKey[0] === QUERY_KEYS.overview ||
+  queryKey[0] === QUERY_KEYS.hostPackageSummaries ||
   (queryKey[0] === QUERY_KEYS.hostPackages && hostIds.has(String(queryKey[1])));
 
 // The lists readings go into. A query's own refresh starts over whenever its data changes, and readings come every few
@@ -205,6 +219,17 @@ export function useLiveUpdates(): number | null {
           readAgain({ queryKey: ["host-images", hostId] });
           readAgain({ queryKey: ["update-run", hostId] });
           readAgain({ queryKey: ["board"] });
+        }),
+      );
+      // A host's package evidence changed once kept: its counts, and its own view unless the one held is that or newer.
+      current.addEventListener(
+        LIVE_EVENT.packages,
+        heard((message) => {
+          const { hostId, revision } = read<PackagesEvent>(message);
+          readAgain({ queryKey: hostPackageSummariesQuery.queryKey, exact: true });
+          const held = queryClient.getQueryData<HostPackagesView>(hostPackagesQuery(hostId).queryKey);
+          if ((held?.revision ?? -1) >= revision) return;
+          readAgain({ queryKey: hostPackagesQuery(hostId).queryKey });
         }),
       );
       // A task or an incident changed: the board, and every list of either, read again.

@@ -1,6 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { API_ROUTES, apiPath, type HostPowerView, type HostView, type JobView } from "../../../src/shared/api.js";
+import {
+  API_ERRORS,
+  API_ROUTES,
+  apiPath,
+  type HalfInstalledView,
+  type HostPowerView,
+  type HostView,
+  type JobView,
+} from "../../../src/shared/api.js";
 import {
   HOST_KIND,
   JOB_ACTION,
@@ -11,7 +19,7 @@ import {
   type PowerAction,
   type PowerPhase,
 } from "../../../src/shared/constants.js";
-import { api } from "../api-client.js";
+import { ApiError, api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
 import { BAND_TONE, ConfirmBand } from "../components/confirm-band.js";
 import { Icon } from "../components/icons.js";
@@ -104,6 +112,7 @@ function titleOf(power: HostPowerView, label: string): string {
 }
 
 function seenOf(power: HostPowerView, host: HostView, now: number): string {
+  if (power.recovery) return power.recovery;
   const seen = POWER_TEXT.seen;
   switch (power.phase) {
     case POWER_PHASE.asked:
@@ -169,21 +178,52 @@ export function PowerStrip({ host }: { host: HostView }) {
   );
 }
 
+// A reboot refused over the host's packages that a person may still ask for, with what it risks; null otherwise.
+function rebootAnywayOf(error: unknown): HalfInstalledView | null {
+  const refused = error instanceof ApiError && error.code === API_ERRORS.packageUnsafe;
+  if (!refused || error.body.rebootAnyway !== true) return null;
+  return error.body as unknown as HalfInstalledView;
+}
+
+// What a reboot despite the host's packages risks, in the order a person needs it.
+function anywayMeans(refusal: HalfInstalledView): string {
+  const text = POWER_TEXT.anyway;
+  const state = refusal.unverified ? text.unverified : text.halfInstalled(refusal.affectedPackages);
+  const kernel =
+    refusal.bootKernel !== null && refusal.ofBootKernel.length > 0
+      ? text.kernel(refusal.ofBootKernel, refusal.bootKernel)
+      : "";
+  return [state, kernel, text.terminal].filter((sentence) => sentence !== "").join(" ");
+}
+
 /** Reboot and Shut down, each confirmed in place: any admin, any host whose systemd can be asked. */
 export function PowerButtons({ host }: { host: HostView }) {
   const queryClient = useQueryClient();
   const local = useQuery(localHostQuery);
   const [asking, setAsking] = useState<PowerAction | null>(null);
+  const asked = () => {
+    setAsking(null);
+    void queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey });
+  };
   const ask = useMutation({
     mutationFn: (action: PowerAction) =>
       api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId: host.id }), { action }),
+    onSuccess: asked,
+  });
+  const anyway = useMutation({
+    mutationFn: () =>
+      api<JobView>("POST", apiPath(API_ROUTES.hostActions, { hostId: host.id }), {
+        action: JOB_ACTION.reboot,
+        despiteHalfInstalled: true,
+      }),
     onSuccess: () => {
-      setAsking(null);
-      void queryClient.invalidateQueries({ queryKey: hostsQuery.queryKey });
+      ask.reset();
+      asked();
     },
   });
+  const refusal = rebootAnywayOf(ask.error);
   if (!canPower(host)) return null;
-  const busy = powerUnderWay(host.power) || ask.isPending;
+  const busy = powerUnderWay(host.power) || ask.isPending || anyway.isPending;
   const dashboardHere = host.kind === HOST_KIND.local || local.data?.hostId === host.id;
   const rebooting = asking === JOB_ACTION.reboot;
   // What it means for what runs there, and for the dashboard itself where it runs on that machine.
@@ -205,7 +245,7 @@ export function PowerButtons({ host }: { host: HostView }) {
           </button>
         </>
       )}
-      {asking !== null && (
+      {asking !== null && refusal === null && (
         <div className="power-confirm">
           <ConfirmBand
             key={asking}
@@ -222,7 +262,24 @@ export function PowerButtons({ host }: { host: HostView }) {
           />
         </div>
       )}
-      <ErrorNotice error={ask.error} />
+      {refusal !== null && (
+        <div className="power-confirm">
+          <ConfirmBand
+            title={POWER_TEXT.anyway.title(host.label)}
+            tone={BAND_TONE.danger}
+            icon="rotateCw"
+            warning={anywayMeans(refusal)}
+            confirmLabel={POWER_TEXT.anyway.go}
+            busy={anyway.isPending}
+            onCancel={() => {
+              ask.reset();
+              setAsking(null);
+            }}
+            onConfirm={() => anyway.mutate()}
+          />
+        </div>
+      )}
+      <ErrorNotice error={refusal === null ? ask.error : anyway.error} />
     </div>
   );
 }

@@ -15,6 +15,7 @@ import {
   SSH_HOST_FIELDS,
   SSH_SESSION,
 } from "../../../src/shared/constants.js";
+import { nasApplyCommand } from "../../../src/shared/runner-install.js";
 import { api } from "../api-client.js";
 import { ErrorNotice } from "../components/common.js";
 import { Icon } from "../components/icons.js";
@@ -346,7 +347,7 @@ function RunnerForm({
                 {joined.dryRunBefore}
                 <code>{joined.dryRunSetting}</code>
                 {joined.dryRunMiddle}
-                <code>{isNas ? joined.nasAfter(nasFolder) : joined.dryRunCommand}</code>
+                <code>{isNas ? nasApplyCommand(nasFolder) : joined.dryRunCommand}</code>
                 {joined.dryRunAfter}
               </p>
             )}

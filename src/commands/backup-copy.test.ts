@@ -22,12 +22,14 @@ import { Readable, Writable } from "node:stream";
 import { generateX25519Identity, identityToRecipient } from "age-encryption";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  BACKUP_TEXT,
   BACKUP_UNREADABLE,
   BACKUP_WHY,
   CONTAINER_BACKUP,
   backupAnswerSchema,
   backupFolderName,
   backupManifestSchema,
+  manifestText,
   type BackupManifest,
 } from "../shared/container-backups.js";
 import {
@@ -503,6 +505,76 @@ describe("the helper's copying", () => {
       const { manifest, key } = await read(roots, { folder: `app/${idOf(1)}` });
       expect(manifest.id).toBe(idOf(1));
       expect(key).toBe(KEY);
+    });
+
+    // FIX-240: a backup whose record would not read back is never made, and nothing older goes for it.
+    describe("a manifest at the size a reader takes", () => {
+      const NAME = 256;
+      // One database's dump, listing as many database names as it takes for the manifest to come to `bytes` exactly.
+      const sizedTo = (id: string, bytes: number): BackupManifest => {
+        const withNames = (databases: string[]) =>
+          backupManifestSchema.parse({
+            ...manifestOf(id),
+            members: [{ ...manifestOf(id).members[0]!, method: "dump", dump: { file: "dump-0.sql.age", databases } }],
+          });
+        const length = (databases: string[]) => Buffer.byteLength(manifestText(withNames(databases)));
+        const names: string[] = [];
+        while (length([...names, "d".repeat(NAME)]) <= bytes) names.push("d".repeat(NAME));
+        for (;;) {
+          const left = bytes - length([...names, ""]);
+          if (left >= 0 && left <= NAME) return withNames([...names, "d".repeat(left)]);
+          names.pop();
+        }
+      };
+      const MOST = CONTAINER_BACKUP.manifestBytes;
+
+      it("is made, listed and restored at the limit exactly, on both copies", async () => {
+        const manifest = sizedTo(idOf(1), MOST);
+        expect(Buffer.byteLength(manifestText(manifest))).toBe(MOST);
+        await mkdir(join(roots.backups, "app", `${CONTAINER_BACKUP.unfinishedPrefix}${idOf(1)}`), { recursive: true });
+
+        const { copyError } = await finish(roots, {
+          parent: "app",
+          unfinished: `app/${CONTAINER_BACKUP.unfinishedPrefix}${idOf(1)}`,
+          manifest,
+          key: KEY,
+          name: "app",
+          copy: true,
+        });
+
+        expect(copyError).toBeNull();
+        expect((await list(roots, { folders: ["app"] })).manifests).toHaveLength(1);
+        expect((await read(roots, { folder: `app/${idOf(1)}` })).manifest.id).toBe(idOf(1));
+        const copied = await readFile(join(roots.copy, "app", idOf(1), CONTAINER_BACKUP.manifestFile), "utf8");
+        expect(Buffer.byteLength(copied)).toBe(MOST);
+      });
+
+      it("is refused a byte over, before anything is published on either copy or anything older let go", async () => {
+        for (let day = 2; day <= 6; day += 1) await finished(idOf(day), { copy: true });
+        const before = (await readdir(join(roots.backups, "app"))).toSorted();
+        const copiesBefore = (await readdir(join(roots.copy, "app"))).toSorted();
+        const unfinished = `app/${CONTAINER_BACKUP.unfinishedPrefix}${idOf(7)}`;
+        await mkdir(join(roots.backups, unfinished), { recursive: true });
+        const manifest = sizedTo(idOf(7), MOST + 1);
+        expect(Buffer.byteLength(manifestText(manifest))).toBe(MOST + 1);
+
+        await expect(
+          finish(roots, { parent: "app", unfinished, manifest, key: KEY, name: "app", copy: true }),
+        ).rejects.toThrow(BACKUP_TEXT.manifestUnreadable(BACKUP_UNREADABLE.tooBig));
+
+        expect((await readdir(join(roots.backups, "app"))).filter((name) => !name.startsWith("."))).toEqual(before);
+        expect((await readdir(join(roots.copy, "app"))).toSorted()).toEqual(copiesBefore);
+        expect((await list(roots, { folders: ["app"] })).manifests).toHaveLength(5);
+      });
+
+      it("refuses to restore from a manifest a byte past what a list takes", async () => {
+        await finished(idOf(1));
+        const path = join(roots.backups, "app", idOf(1), CONTAINER_BACKUP.manifestFile);
+        await writeFile(path, manifestText(sizedTo(idOf(1), MOST + 1)));
+        await expect(read(roots, { folder: `app/${idOf(1)}` })).rejects.toThrow(
+          BACKUP_TEXT.manifestUnreadable(BACKUP_UNREADABLE.tooBig),
+        );
+      });
     });
 
     it("keeps the newest five, but not at the cost of the one being restored", async () => {

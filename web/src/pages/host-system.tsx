@@ -10,6 +10,7 @@ import {
 import {
   HOST_KIND,
   HOST_SECTIONS,
+  HOST_STATE,
   MILLISECONDS_PER_SECOND,
   SSH_STATE,
   clockDifference,
@@ -19,7 +20,9 @@ import type { DriveHealth } from "../../../src/shared/protocol.js";
 import { TimeAgo } from "../components/common.js";
 import { CLOCK_IN_SYNC_SECONDS, CLOCK_WARNING_SECONDS, TEXT } from "../constants.js";
 import { bytes, celsius, dateTimeIn, duration, loadAverage, timeAgo } from "../format.js";
+import { packageStatus } from "../package-status.js";
 import { hostPackagesQuery } from "../queries.js";
+import { zeroWords } from "./host-packages.js";
 
 export interface Fact {
   label: string;
@@ -176,21 +179,27 @@ export function LoadAverages({ averages }: { averages: readonly number[] }) {
   );
 }
 
-/** From the host's last check, else from Ubuntu's own count; waiting ones lead to the updates further down. */
-function PackageUpdates({ hostId, notifierCount }: { hostId: string; notifierCount: number | null }) {
-  const packages = useQuery(hostPackagesQuery(hostId));
+/**
+ * From the host's last check, else from Ubuntu's own count; waiting ones lead to the updates further down. A zero is
+ * never called up to date: it is what that check found, said as the package card says it.
+ */
+function PackageUpdates({ host, notifierCount }: { host: HostView; notifierCount: number | null }) {
+  const packages = useQuery(hostPackagesQuery(host.id));
   if (packages.isPending) {
     return <>{TEXT.none}</>;
   }
   const checked = packages.data;
-  const fromCheck = checked !== undefined && checked.checkedAt !== null;
-  const count = fromCheck ? checked.packages.length : notifierCount;
-  const security = fromCheck ? checked.packages.filter((item) => item.security).length : 0;
+  const status =
+    checked === undefined || checked.checkedAt === null
+      ? null
+      : packageStatus(checked, host.state === HOST_STATE.online);
+  const count = status?.counts.available ?? notifierCount;
+  const security = status?.counts.security ?? 0;
   if (count === null) {
     return <>{TEXT.none}</>;
   }
   if (count === 0) {
-    return <>{TEXT.hostSystem.upToDate}</>;
+    return <>{status === null ? TEXT.hostSystem.noneByNotifier : zeroWords(status)}</>;
   }
   return <a href={`#${HOST_SECTIONS.updates}`}>{TEXT.hostSystem.updatesOf(count, security)}</a>;
 }
@@ -257,7 +266,7 @@ function factsOf(host: HostView, health: HostHealthView): [Fact[], Fact[]] {
     { label: TEXT.hostSystem.swap, value: swapOf(memory) },
     {
       label: TEXT.hostSystem.updates,
-      value: <PackageUpdates hostId={host.id} notifierCount={health.pendingUpdates} />,
+      value: <PackageUpdates host={host} notifierCount={health.pendingUpdates} />,
     },
   ];
   return [left, right];

@@ -119,12 +119,13 @@ const keptAliveByDocker = (policy: string) =>
 /**
  * Down, restarting or unhealthy counts as broken, with one exception: a container that exited
  * cleanly and that Docker was never asked to keep running is a job that finished (a backup, a
- * migration, `compose run`), and restarting it would run the job again.
+ * migration, `compose run`), and restarting it would run the job again. Its exit code alone says so:
+ * the last health check Docker keeps after the exit is no reason to run it again.
  */
 export function isBroken(state: ContainerState, restartPolicy: string = RESTART_POLICY_NONE): boolean {
   const isUnhealthy = state.Health?.Status === HEALTH_UNHEALTHY;
   const isDown = !state.Running;
-  const exitedCleanly = isDown && !state.Restarting && state.ExitCode === EXIT_CODE_SUCCESS && !isUnhealthy;
+  const exitedCleanly = isDown && !state.Restarting && state.ExitCode === EXIT_CODE_SUCCESS;
   if (exitedCleanly && !keptAliveByDocker(restartPolicy)) {
     return false;
   }

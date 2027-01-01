@@ -2,22 +2,33 @@ import { ApplicationBackupPlans } from "../components/application-backup-plan.js
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import {
+  API_ERRORS,
   API_ROUTES,
   apiPath,
   type BackupView,
   type RestorePreviewView,
   type RestoreResultView,
+  type UnreadableSecretsView,
 } from "../../../src/shared/api.js";
-import { BACKUP_EXTENSION, INTEGRITY_OK, wordsOf } from "../../../src/shared/constants.js";
-import { api, upload } from "../api-client.js";
+import {
+  BACKUP_EXTENSION,
+  BACKUP_ORIGIN,
+  BACKUP_RETENTION_COUNT,
+  INTEGRITY_OK,
+  wordsOf,
+} from "../../../src/shared/constants.js";
+import { ApiError, api, upload } from "../api-client.js";
 import { Badge, ErrorNotice, Loading, TimeAgo } from "../components/common.js";
 import { SettingsSubpage } from "../components/section-tabs.js";
 import { SESSION_QUERY_KEY, SETTINGS_SECTIONS, TEXT } from "../constants.js";
 import { bytes } from "../format.js";
-import { backupsQuery } from "../queries.js";
+import { backupsQuery, unreadableSecretsQuery } from "../queries.js";
 
 // Every step of a restore, a review asked for, confirmed or cancelled: one at a time.
 const RESTORE_STEP = ["restore-step"] as const;
+
+// The dashboard's word that it holds no such review: there is nothing left to cancel.
+const isGone = (error: unknown) => error instanceof ApiError && error.code === API_ERRORS.restoreNotFound;
 
 function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDone: () => void }) {
   const queryClient = useQueryClient();
@@ -33,12 +44,23 @@ function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDo
     // Every session ends with a restore, including this one: back to sign-in.
     onSuccess: () => queryClient.invalidateQueries({ queryKey: SESSION_QUERY_KEY }),
   });
-  // Gone only once the dashboard let it go: a cancel that fails stays, saying why, to try again.
+  // Gone once the dashboard let it go, or says it no longer has it: a review that ran out is let go there by itself.
+  // Any other failure stays, saying why, to try again.
   const cancel = useMutation({
     mutationKey: RESTORE_STEP,
-    mutationFn: () => api("DELETE", apiPath(API_ROUTES.restore, { restoreId: preview.restoreId })),
+    mutationFn: () =>
+      api("DELETE", apiPath(API_ROUTES.restore, { restoreId: preview.restoreId })).catch((error: unknown) => {
+        if (!isGone(error)) throw error;
+      }),
     onSuccess: onDone,
   });
+  // One whose time ran out can be confirmed by nobody: it leaves the page at once, and the dashboard is told on the
+  // way, whatever it answers.
+  const leave = () => {
+    if (!expired) return cancel.mutate();
+    void api("DELETE", apiPath(API_ROUTES.restore, { restoreId: preview.restoreId })).catch(() => undefined);
+    onDone();
+  };
   const acting = confirm.isPending || cancel.isPending;
   const warnings = [
     preview.ownerChanges && TEXT.backups.owner(preview.owner),
@@ -77,7 +99,7 @@ function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDo
         <button type="button" className="primary" onClick={() => confirm.mutate()} disabled={acting || expired}>
           {TEXT.backups.confirm}
         </button>
-        <button type="button" onClick={() => cancel.mutate()} disabled={acting}>
+        <button type="button" onClick={leave} disabled={acting}>
           {TEXT.backups.cancel}
         </button>
       </div>
@@ -85,10 +107,34 @@ function RestorePreview({ preview, onDone }: { preview: RestorePreviewView; onDo
   );
 }
 
+// Said only while there is any: what the passphrase no longer opens, kind by kind, and what each needs.
+function UnreadableSecrets({ unreadable }: { unreadable: UnreadableSecretsView }) {
+  if (unreadable.length === 0) return null;
+  return (
+    <div className="notice warning" role="alert">
+      <strong>{TEXT.backups.unreadableTitle}</strong>
+      <p>{TEXT.backups.unreadableExplanation}</p>
+      <ul>
+        {unreadable.map(({ kind, count }) => (
+          <li key={kind}>{TEXT.backups.unreadableKind(kind, count)}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// The person's own backup that making one now would remove: their oldest, once they have as many as are kept.
+function replacedByNext(backups: readonly BackupView[]): BackupView | null {
+  const own = backups.filter(({ origin, available }) => origin === BACKUP_ORIGIN.manual && available);
+  return own.length >= BACKUP_RETENTION_COUNT ? (own.at(-1) ?? null) : null;
+}
+
 export function BackupsPage() {
   const queryClient = useQueryClient();
   const fileInput = useRef<HTMLInputElement>(null);
   const backups = useQuery(backupsQuery);
+  const unreadable = useQuery(unreadableSecretsQuery);
+  const replaced = replacedByNext(backups.data ?? []);
   const create = useMutation({
     mutationFn: () => api<BackupView>("POST", API_ROUTES.backups),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: backupsQuery.queryKey }),
@@ -131,6 +177,8 @@ export function BackupsPage() {
         </button>
       }
     >
+      <UnreadableSecrets unreadable={unreadable.data ?? []} />
+      {replaced !== null && <p className="muted small">{TEXT.backups.replaces(replaced.fileName)}</p>}
       {preview !== undefined && <RestorePreview preview={preview} onDone={clearPreview} />}
       {backups.data === undefined && <Loading />}
       {backups.data !== undefined && backups.data.length > 0 && (

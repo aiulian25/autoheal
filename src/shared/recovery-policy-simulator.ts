@@ -4,6 +4,7 @@ import {
   HANDLE_COOLDOWN_SECONDS,
   HEARTBEAT_INTERVAL_MILLISECONDS,
   MAX_RESTARTS_PER_WINDOW,
+  REPORT_LIMITS,
   RESTART_WINDOW_SECONDS,
   RESTART_CHOICES,
   type RestartChoice,
@@ -121,7 +122,8 @@ export const recoveryScenarioSchema = z
     startedAt: at,
     restartDefault: z.enum(RESTART_CHOICES),
     containers: z.record(name, z.enum(RESTART_CHOICES)).default({}),
-    protectedContainers: z.array(name).max(512).default([]),
+    // As many as a host may report: what it protects and what it counts are never cut short to fit a rehearsal.
+    protectedContainers: z.array(name).max(REPORT_LIMITS.containers).default([]),
     dryRun: z.boolean(),
     maintenance: z.array(maintenanceWindowSchema).max(128).default([]),
     groups: z
@@ -140,7 +142,7 @@ export const recoveryScenarioSchema = z
           })
           .strict(),
       )
-      .max(512)
+      .max(REPORT_LIMITS.containers)
       .default([]),
     events: z.array(rehearsalEventSchema).min(1).max(500),
   })

@@ -229,6 +229,164 @@ describe("a stack's Compose file", () => {
     });
   });
 
+  // FIX-191: what was typed during a save is begun from the file that save wrote only where the host shows that file.
+  describe("typing while a save is on its way", () => {
+    const LATER = COMPOSE.replace("wiki:2", "wiki:5");
+    const ELSEWHERE = COMPOSE.replace("wiki:2", "wiki:4");
+    const path = `${FOLDER}/docker-compose.yml`;
+    const composeAs = (composeText: string, hash: string): StackAnswer => {
+      const now = files(true);
+      const [compose, ...rest] = now.files!.files;
+      return { ...now, files: { ...now.files!, files: [{ ...compose!, text: composeText, hash }, ...rest] } };
+    };
+    // Saves the first draft, types the second while that save waits, then lets the save answer.
+    const typeDuringSave = async (readAgainFails = false) => {
+      const answering = vi.mocked(fetch).getMockImplementation()!;
+      const saving: { finish?: () => void; done?: boolean } = {};
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        const body = init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { kind?: string });
+        if (body.kind === "save" && saving.finish === undefined) {
+          await new Promise<void>((resolve) => {
+            saving.finish = () => resolve();
+          });
+          saving.done = true;
+          return answering(url, init);
+        }
+        if (body.kind === "read" && saving.done === true && readAgainFails) {
+          return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+        }
+        return answering(url, init);
+      });
+      show();
+      await edit(NEW_TAG);
+      await waitFor(() => expect(button("Save").disabled).toBe(false));
+      fireEvent.click(button("Save"));
+      await waitFor(() => expect(saving.finish).toBeDefined());
+      await edit(LATER);
+      saving.finish!();
+      await waitFor(() => expect(asks.filter(({ kind }) => kind === "save")).toHaveLength(1));
+    };
+    const secondSave = async () => {
+      await waitFor(() => expect(button("Save").disabled).toBe(false));
+      fireEvent.click(button("Save"));
+      await waitFor(() => expect(asks.filter(({ kind }) => kind === "save")).toHaveLength(2));
+      return asks.filter(({ kind }) => kind === "save")[1];
+    };
+
+    it("does not take another's save for its own: the later draft keeps what it was begun from, and says so", async () => {
+      // By the time the files are read again, someone else has saved over what this save wrote.
+      saveAnswer = composeAs(ELSEWHERE, "h9");
+
+      await typeDuringSave();
+
+      expect(await screen.findByText(TEXT.stacks.compose.overtaken)).toBeTruthy();
+      expect(((await editor()) as HTMLTextAreaElement).value).toBe(LATER);
+      expect(await secondSave()).toEqual({ kind: "save", files: [{ path, text: LATER, hash: "h1" }] });
+    });
+
+    it("begins the later draft from the file this save wrote, where the host shows that very file", async () => {
+      saveAnswer = composeAs(NEW_TAG, "h7");
+
+      await typeDuringSave();
+
+      expect(await secondSave()).toEqual({ kind: "save", files: [{ path, text: LATER, hash: "h7" }] });
+      expect(screen.queryByText(TEXT.stacks.compose.overtaken)).toBeNull();
+    });
+
+    it("keeps the later draft on what it was begun from when the files cannot be read again", async () => {
+      saveAnswer = composeAs(NEW_TAG, "h7");
+
+      await typeDuringSave(true);
+
+      expect(((await editor()) as HTMLTextAreaElement).value).toBe(LATER);
+      expect(await secondSave()).toEqual({ kind: "save", files: [{ path, text: LATER, hash: "h1" }] });
+    });
+  });
+
+  it("does not adopt a settings file made on the host under a draft begun when there was none", async () => {
+    const envPath = `${FOLDER}/.env`;
+    const withEnv = (envText: string | null, hash: string | null): StackAnswer => {
+      const now = files();
+      const [compose] = now.files!.files;
+      const env = { path: envPath, kind: "env" as const, text: envText, hash, hasPrevious: false };
+      return { ...now, files: { ...now.files!, files: [compose!, env] } };
+    };
+    read = withEnv(null, null);
+    const client = show();
+    await editor();
+    fireEvent.click(button("Add one"));
+    const envEditor = () => screen.getByRole("textbox", { name: ".env" });
+    fireEvent.change(envEditor(), { target: { value: "TZ=Europe/Lisbon\n" } });
+
+    // Someone makes the file on the host meanwhile, and a refresh brings it.
+    client.setQueryData(["stack-files", "h1", "wiki"], withEnv("TZ=UTC\n", "h5"));
+    expect(await screen.findByText(TEXT.stacks.compose.overtaken)).toBeTruthy();
+    fireEvent.change(envEditor(), { target: { value: "TZ=Europe/Lisbon\nLANG=pt\n" } });
+
+    expect(screen.getByText(TEXT.stacks.compose.overtaken)).toBeTruthy();
+    await waitFor(() => expect(button("Save").disabled).toBe(false));
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(asks.some(({ kind }) => kind === "save")).toBe(true));
+    expect(asks.find(({ kind }) => kind === "save")).toEqual({
+      kind: "save",
+      files: [{ path: envPath, text: "TZ=Europe/Lisbon\nLANG=pt\n", hash: null }],
+    });
+  });
+
+  // FIX-192: text typed away and back is the same text, and still has to be checked and agreed to afresh.
+  it("asks for nothing on a check and a yes from before an edit, once the text is back and its new check fails", async () => {
+    show();
+    await editor();
+    await waitFor(() => expect(button("Recreate").disabled).toBe(false));
+    fireEvent.click(button("Recreate"));
+    expect(asked("Recreate wiki?")).toBeTruthy();
+
+    // Typed away, then back to what it was; the check of it this time cannot be had.
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    let refused = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const body = init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { kind?: string });
+      if (body.kind !== "check") return answering(url, init);
+      refused += 1;
+      return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+    });
+    await edit(NEW_TAG);
+    await edit(COMPOSE);
+    await waitFor(() => expect(refused).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, LATE_ANSWER_WOULD_SHOW_MILLISECONDS));
+
+    expect(screen.queryByRole("group", { name: "Recreate wiki?" })).toBeNull();
+    expect(button("Recreate").disabled).toBe(true);
+    expect(((await editor()) as HTMLTextAreaElement).value).toBe(COMPOSE);
+    expect(jobs).toEqual([]);
+  });
+
+  it("takes no check asked before an edit, though it answers after the text is back as it was", async () => {
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    const held: (() => void)[] = [];
+    let checks = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const body = init?.body === undefined ? {} : (JSON.parse(String(init.body)) as { kind?: string });
+      if (body.kind !== "check") return answering(url, init);
+      checks += 1;
+      // The first waits; every later one cannot be had.
+      if (checks > 1) return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+      await new Promise<void>((resolve) => held.push(resolve));
+      return answering(url, init);
+    });
+    show();
+    await editor();
+    await waitFor(() => expect(held).toHaveLength(1));
+
+    await edit(NEW_TAG);
+    await edit(COMPOSE);
+    await waitFor(() => expect(checks).toBeGreaterThan(1));
+    held[0]!();
+    await new Promise((resolve) => setTimeout(resolve, LATE_ANSWER_WOULD_SHOW_MILLISECONDS));
+
+    expect(button("Recreate").disabled).toBe(true);
+  });
+
   it("offers Discard once a file is edited, and puts the file back", async () => {
     show();
     await editor();
@@ -361,6 +519,25 @@ describe("a stack's Compose file", () => {
     sayYes("Recreate wiki?", "Recreate");
     await waitFor(() => expect(jobs).toHaveLength(1));
     expect(asks.some(({ kind }) => kind === "save")).toBe(false);
+  });
+
+  // FIX-218: a job that was accepted and can no longer be read is not shown as simply still going.
+  it("says a recreate's outcome is not known when its status cannot be read, and asks for it once", async () => {
+    const answering = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      url === apiPath(API_ROUTES.job, { jobId: "j1" })
+        ? new Response(JSON.stringify({ error: "not_found" }), { status: 404 })
+        : answering(url, init),
+    );
+    show();
+    await editor();
+    await waitFor(() => expect(button("Recreate").disabled).toBe(false));
+    fireEvent.click(button("Recreate"));
+    sayYes("Recreate wiki?", "Recreate");
+
+    expect(await screen.findByText(/Autoheal could not look at this action again/)).toBeTruthy();
+    expect(jobs).toHaveLength(1);
+    expect(button("Recreate").disabled).toBe(true);
   });
 
   it("will not save what Compose cannot read, and says why", async () => {
@@ -569,6 +746,7 @@ describe("a stack's row", () => {
         kept: [],
         outside: ["/mnt/storage"],
         volumes: [],
+        dataNotRemovable: null,
       },
     };
     show(head([container({})]));
@@ -597,6 +775,7 @@ describe("a stack's row", () => {
         ],
         outside: [],
         volumes: [],
+        dataNotRemovable: null,
       },
     };
     show(head([container({})]));
@@ -616,6 +795,7 @@ describe("a stack's row", () => {
         kept: [{ path: `${FOLDER}/media`, why: "shared", usedBy: ["jellyfin"] }],
         outside: [],
         volumes: ["wiki_data"],
+        dataNotRemovable: null,
       },
     };
     show(head([container({})]));
@@ -626,6 +806,32 @@ describe("a stack's row", () => {
     const reviewed = { data: [`${FOLDER}/db`], volumes: ["wiki_data"] };
     await waitFor(() =>
       expect(jobs).toEqual([{ action: "stack_remove", stack: { project: "wiki", removeData: true, reviewed } }]),
+    );
+  });
+
+  it("does not offer to remove data that cannot all be shown, says why, and still removes the stack alone", async () => {
+    const why = "wiki has more data than can be shown for review";
+    read = {
+      error: null,
+      removal: {
+        containers: ["Wiki"],
+        networks: [],
+        sharedNetworks: [],
+        data: [{ path: `${FOLDER}/db`, sizeBytes: null }],
+        kept: [],
+        outside: [],
+        volumes: ["wiki_data"],
+        dataNotRemovable: why,
+      },
+    };
+    show(head([container({})]));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove stack wiki" }));
+    expect(await screen.findByText(why)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Remove its data too" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(button("Remove the stack, keep its data"));
+    await waitFor(() =>
+      expect(jobs).toEqual([{ action: "stack_remove", stack: { project: "wiki", removeData: false } }]),
     );
   });
 });

@@ -146,6 +146,10 @@ export const REBOOT_PLAN_TEXT = {
   } as Record<string, string>,
   couldNotAsk: (host: string, problem: string) => `The reboot could not be asked of ${host}: ${problem}.`,
   notBack: (host: string, minutes: number) => `${host} was not back and ready within ${minutes} minutes.`,
+  // What the reboot itself says, when its plan stopped before its host had collected it.
+  withdrawn: (reason: string) => `Not handed to the host: its reboot plan stopped first. ${reason}`,
+  planCancelled: "The plan was cancelled.",
+  planPaused: "The plan is paused.",
   restored: "The database was restored, so this plan was paused rather than carried on from an earlier state.",
   taskTitle: (name: string) => `Reboot plan ${name} is paused`,
   taskDetails: (reason: string | null) =>

@@ -36,6 +36,10 @@ export interface SelfUpdateTiming {
 
 export const SELF_UPDATE_TIMING: SelfUpdateTiming = SELF_UPDATE;
 
+// What holds the control plane's name, as a watch finds it: this update's container, well or not, or another's.
+const HOLDER = { healthy: "healthy", unhealthy: "unhealthy", another: "another" } as const;
+type Holder = (typeof HOLDER)[keyof typeof HOLDER];
+
 // Healthy by its own check where it has one; running, where it has none.
 const isHealthy = (details: ContainerDetails | null) =>
   details !== null &&
@@ -96,37 +100,70 @@ export async function selfUpdate(
   const from = (resumed !== null ? carried?.from : old?.Image) ?? "";
   let phase: SelfUpdatePhase = resumed?.phase ?? SELF_UPDATE_PHASE.preparing;
   let snapshot: DatabaseSnapshot | null = resumed?.snapshot ?? null;
+  let replacement: string | null = resumed?.replacement ?? null;
   // Sticky: an earlier helper of this same update may already have promised to put the database back. A new update
   // starts without it, or the version it brings would settle work as if its own database had gone back.
   let dataRestored = resumed !== null && carried?.dataRestored === true;
+  // The attempt the control plane named as it asked for this update, kept on every step: the one a database that went
+  // back is settled for, and only once. A record from before attempts were kept has none, and none is made up here.
+  const sameUpdate = resumed !== null || carried?.to === request.image;
+  const attempt = sameUpdate ? (carried?.attempt ?? null) : null;
+  // Whether this helper asked the container it made to start: from then on that one may have written to the database,
+  // whatever Docker answered.
+  let startAsked = false;
+  const outcomeOf = (status: SelfUpdateOutcome["status"], message: string, final: boolean) => ({
+    status,
+    from,
+    to: request.image,
+    reference: request.reference,
+    startedAt,
+    finishedAt: final ? now() : null,
+    message,
+  });
   const step = (status: SelfUpdateOutcome["status"], message: string, final: boolean) => {
-    const outcome = {
-      status,
-      from,
-      to: request.image,
-      reference: request.reference,
-      startedAt,
-      finishedAt: final ? now() : null,
-      message,
-    };
-    const recovery = final ? null : { version: SELF_UPDATE.recoveryVersion, phase, original, name, snapshot };
-    record({ ...outcome, recovery, dataRestored });
+    const outcome = outcomeOf(status, message, final);
+    const recovery = final
+      ? null
+      : { version: SELF_UPDATE.recoveryVersion, phase, original, name, snapshot, replacement };
+    record({ ...outcome, recovery, dataRestored, attempt });
     return outcome;
   };
-  const healthyBefore = async (deadline: number) => {
+  // How it ended, written down where it can be: an ending that cannot be is still told to whoever started this, with
+  // why it is not on record, instead of being lost with the helper.
+  const ending = (status: SelfUpdateOutcome["status"], message: string, final: boolean) => {
+    try {
+      return step(status, message, final);
+    } catch (unsaved) {
+      return outcomeOf(status, `${message} ${SELF_UPDATE_TEXT.progressNotSaved(describeError(unsaved))}`, final);
+    }
+  };
+  // This update's own: the container it made, where its record says which that is, and on the image it asked for.
+  // A record from before the container was kept is told by the image alone.
+  const isThisUpdates = (holder: ContainerDetails) =>
+    holder.Image === request.image && (replacement === null || holder.Id === replacement);
+  const isTheOriginal = (details: ContainerDetails | null) => details !== null && old !== null && details.Id === old.Id;
+  const holderNow = async (): Promise<Holder> => {
+    const holder = await docker.inspect(name);
+    if (holder !== null && !isThisUpdates(holder)) return HOLDER.another;
+    return isHealthy(holder) ? HOLDER.healthy : HOLDER.unhealthy;
+  };
+  const healthyBefore = async (deadline: number): Promise<Holder> => {
     while (now() < deadline) {
-      if (isHealthy(await docker.inspect(name))) return true;
+      const holder = await holderNow();
+      if (holder !== HOLDER.unhealthy) return holder;
       await wait(timing.pollMilliseconds);
     }
-    return false;
+    return HOLDER.unhealthy;
   };
-  const staysHealthy = async (deadline: number) => {
+  const staysHealthy = async (deadline: number): Promise<Holder> => {
     while (now() < deadline) {
-      if (!isHealthy(await docker.inspect(name))) return false;
+      const holder = await holderNow();
+      if (holder !== HOLDER.healthy) return holder;
       await wait(timing.pollMilliseconds);
     }
-    return true;
+    return HOLDER.healthy;
   };
+  const anotherHolds = () => blocked(new Error(SELF_UPDATE_TEXT.notThisUpdates(name)));
   // Asked to stop, and seen to have: nothing is done to its data on the word of the stop alone.
   const stopped = async (container: string) => {
     await docker.stop(container, SELF_UPDATE.stopTimeoutSeconds);
@@ -142,25 +179,62 @@ export async function selfUpdate(
     }
   };
   const blocked = (error: unknown) =>
-    step(SELF_UPDATE_STATUS.blocked, SELF_UPDATE_TEXT.blocked(describeError(error)), false);
+    ending(SELF_UPDATE_STATUS.blocked, SELF_UPDATE_TEXT.blocked(describeError(error)), false);
   const finish = (status: SelfUpdateOutcome["status"], message: string) => {
     phase = SELF_UPDATE_PHASE.finished;
-    return step(status, message, true);
+    return ending(status, message, true);
+  };
+  /**
+   * Going back when that it is going back could not be written down. Putting the database back needs that record, so
+   * none is put back here. What needs no record is done: where this helper knows nothing it made was ever asked to
+   * start, and the database is as the copy has it, the original is its own again, under its name and running. It is
+   * the original by identity, and only what this update made is removed. Anything else is left exactly as it is.
+   */
+  const backWithoutRecord = async (message: string, unsaved: unknown) => {
+    const why = SELF_UPDATE_TEXT.progressNotSaved(describeError(unsaved));
+    const leftAsItIs = (reason: string) =>
+      outcomeOf(SELF_UPDATE_STATUS.blocked, SELF_UPDATE_TEXT.blocked(`${message} ${why} ${reason}`), false);
+    try {
+      const untouched = resumed === null && !startAsked && (snapshot === null || !database.needsRestore(snapshot));
+      if (!untouched) return leftAsItIs(SELF_UPDATE_TEXT.mayHaveWritten);
+      const holder = await docker.inspect(name);
+      const isOriginal = isTheOriginal(holder);
+      if (holder !== null && !isOriginal && !isThisUpdates(holder)) {
+        return leftAsItIs(SELF_UPDATE_TEXT.notThisUpdates(name));
+      }
+      const parked = isOriginal ? null : await docker.inspect(previous);
+      if (!isOriginal && !isTheOriginal(parked)) return leftAsItIs(SELF_UPDATE_TEXT.notTheOriginal(previous));
+      if (holder !== null && !isOriginal) await docker.remove(holder.Id ?? name, false);
+      if (!isOriginal) await docker.rename(parked?.Id ?? previous, name);
+      await started(old?.Id ?? name);
+      return finish(SELF_UPDATE_STATUS.failed, `${message} ${why}`);
+    } catch (error) {
+      return leftAsItIs(describeError(error));
+    }
   };
   const rollBack = async (status: SelfUpdateOutcome["status"], message: string) => {
     phase = SELF_UPDATE_PHASE.rollingBack;
-    step(SELF_UPDATE_STATUS.updating, message, false);
+    try {
+      step(SELF_UPDATE_STATUS.updating, message, false);
+    } catch (unsaved) {
+      return backWithoutRecord(message, unsaved);
+    }
     try {
       // What holds its name may be the new one, or the old one if an earlier helper got that far.
       const holder = await docker.inspect(name);
-      const isOriginal = holder?.Id === old?.Id;
+      const isOriginal = isTheOriginal(holder);
+      // Neither this update's nor the one it set aside: someone else's container is not stopped or removed for it.
+      if (holder !== null && !isOriginal && !isThisUpdates(holder)) return anotherHolds();
+      const parked = isOriginal ? null : await docker.inspect(previous);
       // Going back needs the old container. With it gone, what runs is left running and its database as it is: taking
       // them down would leave nothing that could start.
-      if (!isOriginal && (await docker.inspect(previous)) === null) {
+      if (!isOriginal && parked === null) {
         return finish(SELF_UPDATE_STATUS.failed, SELF_UPDATE_TEXT.nothingToGoBackTo);
       }
-      if (holder !== null && (!isOriginal || holder.State.Running === true)) await stopped(name);
-      if (holder !== null && !isOriginal) await docker.remove(name, false);
+      if (!isOriginal && !isTheOriginal(parked)) return blocked(new Error(SELF_UPDATE_TEXT.notTheOriginal(previous)));
+      // By identity from here on: what was checked is what is stopped, removed, renamed and started.
+      if (holder !== null && (!isOriginal || holder.State.Running === true)) await stopped(holder.Id ?? name);
+      if (holder !== null && !isOriginal) await docker.remove(holder.Id ?? name, false);
       if (snapshot === null) throw new Error("no copy of the database was kept");
       // Promised before the file moves, so a helper that dies mid-restore still leaves the fence behind: the control
       // plane that comes up on the older data settles what the replaced one dispatched instead of handing it out again.
@@ -169,8 +243,8 @@ export async function selfUpdate(
         step(SELF_UPDATE_STATUS.updating, message, false);
       }
       const restored = database.restoreIfNeeded(snapshot);
-      if (!isOriginal) await docker.rename(previous, name);
-      await started(name);
+      if (!isOriginal) await docker.rename(parked?.Id ?? previous, name);
+      await started(old?.Id ?? name);
       return finish(status, restored ? `${message} ${SELF_UPDATE_TEXT.dataRestored}` : message);
     } catch (error) {
       return blocked(error);
@@ -180,10 +254,15 @@ export async function selfUpdate(
   const watch = async () => {
     phase = SELF_UPDATE_PHASE.watching;
     step(SELF_UPDATE_STATUS.watching, SELF_UPDATE_TEXT.watching, false);
-    if (!(await staysHealthy(now() + timing.watchMilliseconds))) {
-      return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.didNotHold);
+    const held = await staysHealthy(now() + timing.watchMilliseconds);
+    if (held === HOLDER.another) return anotherHolds();
+    if (held === HOLDER.unhealthy) return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.didNotHold);
+    // Only the container this update set aside goes: one of another identity under that name is someone else's.
+    const parked = await docker.inspect(previous);
+    if (parked !== null && !isTheOriginal(parked)) {
+      return blocked(new Error(SELF_UPDATE_TEXT.notTheOriginal(previous)));
     }
-    await docker.remove(previous, false);
+    if (parked !== null) await docker.remove(parked.Id ?? previous, false);
     if (snapshot !== null) database.discard(snapshot);
     return finish(SELF_UPDATE_STATUS.succeeded, SELF_UPDATE_TEXT.succeeded);
   };
@@ -207,7 +286,9 @@ export async function selfUpdate(
       return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.interrupted);
     }
     if (containerNameOf(old) === previous) {
-      if (isHealthy(await docker.inspect(name))) return watch();
+      const holder = await holderNow();
+      if (holder === HOLDER.another) return anotherHolds();
+      if (holder === HOLDER.healthy) return watch();
       return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.interrupted);
     }
   }
@@ -248,16 +329,19 @@ export async function selfUpdate(
     // back, and one Docker carried out whose answer was lost must not read as one that never happened. Which it was
     // is told apart below by what holds the name, so neither leaves the dashboard stopped with nothing replacing it.
     await docker.rename(name, previous);
-    await docker.create(name, specification.create);
+    replacement = await docker.create(name, specification.create);
+    // Which container this update made is on record before it starts: a later helper tells it from any other.
+    step(SELF_UPDATE_STATUS.updating, SELF_UPDATE_TEXT.started, false);
     for (const [network, endpoint] of specification.extraNetworks) {
       await docker.connect(network, name, endpoint);
     }
+    startAsked = true;
     await docker.start(name);
   } catch (error) {
     return rollBack(SELF_UPDATE_STATUS.failed, SELF_UPDATE_TEXT.helperFailed(describeError(error)));
   }
-  if (!(await healthyBefore(now() + timing.healthyWithinMilliseconds))) {
-    return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.notHealthy);
-  }
+  const cameUp = await healthyBefore(now() + timing.healthyWithinMilliseconds);
+  if (cameUp === HOLDER.another) return anotherHolds();
+  if (cameUp === HOLDER.unhealthy) return rollBack(SELF_UPDATE_STATUS.rolledBack, SELF_UPDATE_TEXT.notHealthy);
   return watch();
 }

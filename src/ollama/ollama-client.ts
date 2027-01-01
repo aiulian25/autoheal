@@ -74,6 +74,10 @@ interface StreamedPart {
 export interface ModelAnswer {
   content: string;
   thinking: string;
+  // The model this very question was sent to. Settings are read at each call and may change while an answer is
+  // awaited: what is recorded of an answer is this, never what is set by the time it arrives. Absent from a
+  // stand-in that does not say.
+  model?: string;
 }
 
 const textsOf = (parts: readonly StreamedPart[], field: keyof NonNullable<StreamedPart["message"]>) =>
@@ -184,20 +188,25 @@ export class OllamaClient {
     if (!response.ok) {
       throw new Error(OLLAMA_MESSAGES.badStatus(response.status));
     }
-    return answerIn(await within(response, tokens * OLLAMA_RESPONSE_LIMITS.answerBytesPerToken), tokens);
+    const answer = answerIn(await within(response, tokens * OLLAMA_RESPONSE_LIMITS.answerBytesPerToken), tokens);
+    return { ...answer, model: settings.model };
   }
 
-  /** The digest behind the model tag, so a re-pulled model shows up as a different model. */
-  async modelDigest(): Promise<string | null> {
+  /**
+   * The digest behind the model tag, so a re-pulled model shows up as a different model. `of`: the model an answer
+   * came from, where that may no longer be the one set.
+   */
+  async modelDigest(of?: string): Promise<string | null> {
     const now = this.clock();
-    const { url, model } = this.settings();
+    const { url } = this.settings();
+    const model = of ?? this.settings().model;
     // Another address or model since: what was kept is someone else's.
     const key = `${url} ${model}`;
     const cached = this.cachedDigest;
     if (cached !== null && cached.key === key && now - cached.fetchedAt < MODEL_DIGEST_CACHE_MILLISECONDS) {
       return cached.value;
     }
-    const value = await this.fetchDigest().catch(() => null);
+    const value = await this.fetchDigest(model).catch(() => null);
     this.cachedDigest = { key, value, fetchedAt: now };
     return value;
   }
@@ -240,7 +249,7 @@ export class OllamaClient {
     return statusOf(response);
   }
 
-  private async fetchDigest(): Promise<string | null> {
-    return listedModel(await this.models(), this.settings().model)?.digest ?? null;
+  private async fetchDigest(model: string): Promise<string | null> {
+    return listedModel(await this.models(), model)?.digest ?? null;
   }
 }

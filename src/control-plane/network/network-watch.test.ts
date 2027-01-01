@@ -270,6 +270,113 @@ describe("the network watch", () => {
     expect(store.device(THIRD)).toBeDefined();
   });
 
+  // FIX-135: a poll waits more than once, and the router can be changed during any of those waits.
+  describe("with the router changed while a poll waits on something after its first reading", () => {
+    const THIRD = "00:00:5e:00:53:04";
+    const held = () => {
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { waiting, release };
+    };
+    const samples = () =>
+      (handle.sqlite.prepare("SELECT count(*) AS n FROM internet_samples").get() as { n: number }).n;
+    // A poll begun, the router changed once the wait named is reached, then that wait let go.
+    const changedDuring = async (reached: () => boolean, release: () => void) => {
+      const reading = tick();
+      await vi.waitFor(() => expect(reached()).toBe(true));
+      watch.sourceChanged();
+      release();
+      await reading;
+    };
+
+    it.each([true, false])("writes nothing after its own look outside, the router answering: %s", async (answers) => {
+      await tick();
+      const before = samples();
+      const look = held();
+      outside = vi.fn(async () => {
+        await look.waiting;
+        return true;
+      });
+      // The line down, so the look outside is made again now; or the router not answering at all.
+      internet = { ...internet, lines: [{ wan: "WAN", up: false, latency: null }] };
+      reachable = answers;
+      clients = [client(NAS), client(THIRD)];
+
+      await changedDuring(() => outside.mock.calls.length > 0, look.release);
+
+      expect(store.device(THIRD)).toBeUndefined();
+      expect(samples()).toBe(before);
+      expect(watch.overview().connected).toBe(false);
+    });
+
+    it("keeps no rules read of it, and asks nothing more of it, after a speed test it was asked to start", async () => {
+      contract = { downMbps: 100, upMbps: 10 };
+      exposure = { portForwards: [], firewallRules: [], upnp: false } as unknown as ExposureSnapshot;
+      const asked = held();
+      startSpeedTest = vi.fn(async () => {
+        await asked.waiting;
+        return false;
+      });
+      let exposureReads = 0;
+      const reads = { ...adapter, exposure: async () => ((exposureReads += 1), exposure) };
+      watch = watchReading(() => reads);
+
+      await changedDuring(() => startSpeedTest.mock.calls.length > 0, asked.release);
+
+      expect(exposureReads).toBe(0);
+      expect(store.latestExposure()).toBeNull();
+    });
+
+    it("keeps no rules read of it when they come back after the change", async () => {
+      exposure = { portForwards: [], firewallRules: [], upnp: false } as unknown as ExposureSnapshot;
+      const reading = held();
+      let asked = false;
+      const reads = {
+        ...adapter,
+        exposure: async () => {
+          asked = true;
+          await reading.waiting;
+          return exposure;
+        },
+      };
+      watch = watchReading(() => reads);
+
+      await changedDuring(() => asked, reading.release);
+
+      expect(store.latestExposure()).toBeNull();
+      // The one watched now is read as ever.
+      await tick();
+      expect(watch.overview().connected).toBe(true);
+    });
+
+    it("neither keeps nor tells a week written up while the model was asked, and does both where nothing changed", async () => {
+      await tick();
+      await tick((7 * DAY) / MINUTE);
+      const notify = vi.fn(async (_title: string, _body: string) => undefined);
+      const answer = held();
+      const ask = vi.fn(async () => {
+        await answer.waiting;
+        return { content: JSON.stringify({ summary: "A quiet week.", points: [] }), server: null };
+      });
+      const review = new NetworkReview({ store, watch, ask, notify, clock: () => now });
+
+      const writing = review.weekly();
+      await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+      watch.sourceChanged();
+      answer.release();
+      await writing;
+
+      expect(review.reports()).toEqual([]);
+      expect(notify).not.toHaveBeenCalled();
+
+      await review.weekly();
+      expect(review.reports()).toHaveLength(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("tells of an outage only once it has lasted", async () => {
     await tick();
     internet = { ...internet, lines: [{ wan: "WAN", up: false, latency: null }] };

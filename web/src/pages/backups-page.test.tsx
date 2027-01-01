@@ -8,6 +8,8 @@ import {
   type BackupView,
   type RestorePreviewView,
   type SessionView,
+  STORED_SECRET_KIND,
+  type UnreadableSecretsView,
 } from "../../../src/shared/api.js";
 import { ERROR_TEXT, SESSION_QUERY_KEY, TEXT, UNREADABLE_ANSWER_TEXT } from "../constants.js";
 import { BackupsPage } from "./backups-page.js";
@@ -218,6 +220,67 @@ describe("one restore review at a time", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: TEXT.backups.confirm })).toBeNull());
   });
 
+  // FIX-165: a review nobody can confirm any more, or that the dashboard no longer has, can still be left.
+  describe("leaving a review", () => {
+    const methodsAsked = (fetch: ReturnType<typeof showWith>, method: string) =>
+      fetch.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === method);
+    // Another card on the page says its own piece about this stand-in server: only what leaving adds is counted.
+    const alerts = () => screen.queryAllByRole("alert").length;
+    const reviewAgain = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: TEXT.backups.restore }));
+      return screen.findByRole("button", { name: TEXT.backups.confirm });
+    };
+
+    it("lets one whose time ran out go at once, though the dashboard says it has none, and a new one can be asked for", async () => {
+      const preview = { ...previewOf({ owner: "admin", ownerChanges: false }), expiresAt: Date.now() - 1 };
+      const fetch = showWith((path, method) => {
+        if (path === STORED) return Promise.resolve(json(preview));
+        return method === "DELETE" ? Promise.resolve(json({ error: "restore_not_found" }, 404)) : null;
+      });
+      await reviewAgain();
+      await screen.findByText(TEXT.backups.reviewExpired);
+      const before = alerts();
+
+      fireEvent.click(screen.getByRole("button", { name: TEXT.backups.cancel }));
+
+      await waitFor(() => expect(screen.queryByRole("button", { name: TEXT.backups.confirm })).toBeNull());
+      expect(alerts()).toBe(before);
+      // Asked for again without reloading the page, and nothing was ever restored.
+      expect(await reviewAgain()).toBeTruthy();
+      expect(methodsAsked(fetch, "POST").filter(([path]) => String(path).endsWith("/confirm"))).toEqual([]);
+    });
+
+    it("lets one still in its time go when the dashboard says it no longer has it", async () => {
+      const preview = previewOf({ owner: "admin", ownerChanges: false });
+      showWith((path, method) => {
+        if (path === STORED) return Promise.resolve(json(preview));
+        return method === "DELETE" ? Promise.resolve(json({ error: "restore_not_found" }, 404)) : null;
+      });
+      await reviewAgain();
+      const before = alerts();
+
+      fireEvent.click(screen.getByRole("button", { name: TEXT.backups.cancel }));
+
+      await waitFor(() => expect(screen.queryByRole("button", { name: TEXT.backups.confirm })).toBeNull());
+      expect(alerts()).toBe(before);
+    });
+
+    it("keeps one still in its time when the dashboard is busy, to try again", async () => {
+      const preview = previewOf({ owner: "admin", ownerChanges: false });
+      showWith((path, method) => {
+        if (path === STORED) return Promise.resolve(json(preview));
+        return method === "DELETE" ? Promise.resolve(json({ error: "restore_busy" }, 409)) : null;
+      });
+      await reviewAgain();
+
+      const before = alerts();
+      fireEvent.click(screen.getByRole("button", { name: TEXT.backups.cancel }));
+
+      await waitFor(() => expect(alerts()).toBe(before + 1));
+      expect(screen.getByRole("button", { name: TEXT.backups.confirm })).toBeTruthy();
+    });
+  });
+
   it("takes no confirmation of a review whose time has run out", async () => {
     const preview = { ...previewOf({ owner: "admin", ownerChanges: false }), expiresAt: Date.now() - 1 };
     showWith((path) => (path === STORED ? Promise.resolve(json(preview)) : null));
@@ -226,4 +289,76 @@ describe("one restore review at a time", () => {
     expect(await screen.findByText(TEXT.backups.reviewExpired)).toBeTruthy();
     expect(screen.getByRole<HTMLButtonElement>("button", { name: TEXT.backups.confirm }).disabled).toBe(true);
   });
+});
+
+// FIX-247: what the passphrase no longer opens is said where backups are kept, kind by kind, and only while it is so.
+it("says, kind by kind, what the backup passphrase no longer opens, and nothing when all opens", async () => {
+  let unreadable: UnreadableSecretsView = [
+    { kind: STORED_SECRET_KIND.registry, count: 2 },
+    { kind: STORED_SECRET_KIND.applicationBackupKey, count: 1 },
+  ];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string) => {
+      if (path === API_ROUTES.session) return json(session);
+      if (path === API_ROUTES.backups) return json([backup]);
+      if (path === API_ROUTES.unreadableSecrets) return json(unreadable);
+      return json([]);
+    }),
+  );
+  const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queries.setQueryData(SESSION_QUERY_KEY, session);
+  const router = createMemoryRouter([{ path: "/", element: <BackupsPage /> }]);
+  render(
+    <QueryClientProvider client={queries}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+
+  const notice = (await screen.findByText(TEXT.backups.unreadableTitle)).closest(".notice")!;
+  expect(notice.textContent).toContain(TEXT.backups.unreadableKind(STORED_SECRET_KIND.registry, 2));
+  expect(notice.textContent).toContain(TEXT.backups.unreadableKind(STORED_SECRET_KIND.applicationBackupKey, 1));
+
+  unreadable = [];
+  await queries.invalidateQueries();
+  await waitFor(() => expect(screen.queryByText(TEXT.backups.unreadableTitle)).toBeNull());
+});
+
+// FIX-260: before a person's own backup pushes out their oldest, the page names it; nightly ones never count to it.
+it("names the person's oldest backup that making one now removes, only once they have as many as are kept", async () => {
+  const own = (index: number): BackupView => ({
+    ...backup,
+    fileName: `autoheal-202612${String(index + 10).padStart(2, "0")}-120000-0000000${index % 10}.sqlite.age`,
+    createdAt: 1_000 + index,
+  });
+  let listed: BackupView[] = [
+    ...Array.from({ length: 14 }, (_, index) => ({
+      ...own(index),
+      fileName: own(index).fileName.replace("-120000-", "-030000-"),
+      origin: "scheduled" as const,
+    })),
+    ...Array.from({ length: 13 }, (_, index) => own(index)),
+  ].reverse();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string) => {
+      if (path === API_ROUTES.session) return json(session);
+      if (path === API_ROUTES.backups) return json(listed);
+      return json([]);
+    }),
+  );
+  const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queries.setQueryData(SESSION_QUERY_KEY, session);
+  const router = createMemoryRouter([{ path: "/", element: <BackupsPage /> }]);
+  render(
+    <QueryClientProvider client={queries}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  await screen.findByText(own(0).fileName, { exact: false });
+  expect(screen.queryByText(/Making one now removes/)).toBeNull();
+
+  listed = [own(13), ...listed];
+  await queries.invalidateQueries();
+  expect(await screen.findByText(TEXT.backups.replaces(own(0).fileName))).toBeTruthy();
 });

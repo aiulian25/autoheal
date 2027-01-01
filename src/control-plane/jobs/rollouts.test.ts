@@ -470,6 +470,35 @@ describe("staged immutable rollouts", () => {
     // Nothing is handed out again for a held plan.
     expect(await work()).toEqual([]);
     await complete(canary!.id);
+    // Ended, but what its host listed last is from before it did: that listing says nothing of the canary now.
+    expect(stillToReplace()).toEqual(["canary"]);
+    plane.clock.now += 500;
+    await report(true);
+    expect(stillToReplace()).toEqual([]);
+  });
+
+  // FIX-087: a job's own answer is not a look at the container it changed.
+  it("keeps a failed canary counted as going down until its host has listed its containers since", async () => {
+    const plan = (await create()).json<RolloutView>();
+    const [canary] = await work();
+    const stillToReplace = () =>
+      plane.services.rollouts.containersStillToReplace().map(({ containerName }) => containerName);
+    await admin.post(apiPath(ROLLOUT_ROUTES.rolloutHold, { rolloutId: plan.id }), {});
+    await report(true);
+    plane.clock.now += 500;
+
+    await complete(canary!.id, false);
+    // Asked by another rollout about its own step, this one's canary is still in doubt.
+    expect(plane.services.rollouts.containersStillToReplace("another")).toMatchObject([{ containerName: "canary" }]);
+    expect(stillToReplace()).toEqual(["canary"]);
+
+    // A report whose listing failed carries the rows of before: no newer word.
+    plane.clock.now += 500;
+    await report(false, "healthy", false);
+    expect(stillToReplace()).toEqual(["canary"]);
+
+    plane.clock.now += 500;
+    await report(false);
     expect(stillToReplace()).toEqual([]);
   });
 

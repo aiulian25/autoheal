@@ -20,6 +20,7 @@ import {
   containersQuery,
   hostContainersQuery,
   hostMetricsQuery,
+  hostPackageSummariesQuery,
   hostPackagesQuery,
   hostsQuery,
   localHostQuery,
@@ -139,6 +140,48 @@ describe("the dashboard's live stream", () => {
     act(() => source.send("job", { hostId: "a", jobId: "check" }));
     expect(stale(alder)).toBe(true);
     hook.unmount();
+  });
+
+  // HPU-005: a host's package evidence, once kept, refreshes that host and the shared counts, never another's list.
+  it("reads B's package list and every host's counts once B's evidence changes, A's not, nor B's when held already", async () => {
+    const alder = hostPackagesQuery("a").queryKey;
+    const birch = hostPackagesQuery("b").queryKey;
+    queryClient.setQueryData(alder, { revision: 3 });
+    queryClient.setQueryData(birch, { revision: 3 });
+    queryClient.setQueryData(hostPackageSummariesQuery.queryKey, []);
+    const hook = listen();
+    const source = FakeEventSource.opened[0]!;
+    act(() => source.send("packages", { hostId: "b", revision: 4 }));
+    expect(stale(birch)).toBe(true);
+    expect(stale(alder)).toBe(false);
+    expect(stale(hostPackageSummariesQuery.queryKey)).toBe(true);
+
+    // What a dashboard already holds, or holds newer, is not read again.
+    queryClient.setQueryData(birch, { revision: 5 });
+    act(() => source.send("packages", { hostId: "b", revision: 4 }));
+    expect(stale(birch)).toBe(false);
+    hook.unmount();
+  });
+
+  it("never puts a read that left before a newer one came back over it", async () => {
+    let answer: object = { revision: 7, checkedAt: 2 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(answer), { headers: { "content-type": "application/json" } })),
+    );
+    const { result } = renderHook(() => useQuery(hostPackagesQuery("a")), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toMatchObject({ revision: 7 }));
+    answer = { revision: 6, checkedAt: 1 };
+    const late = await act(() => result.current.refetch());
+    expect(late.data).toMatchObject({ revision: 7, checkedAt: 2 });
+    expect(queryClient.getQueryData(hostPackagesQuery("a").queryKey)).toMatchObject({ revision: 7 });
+    answer = { revision: 8, checkedAt: 3 };
+    await act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.data).toMatchObject({ revision: 8, checkedAt: 3 }));
   });
 
   it("coalesces many-host event bursts into only the relevant requests and refreshes shared fleet data", async () => {

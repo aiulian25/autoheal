@@ -63,6 +63,11 @@ export const rejoinCommand = (joinCode: string) =>
   `sed -i 's|^${ENV_JOIN_CODE}=.*|${ENV_JOIN_CODE}=${joinCode}|' .env && docker compose up -d`;
 
 const NAS_SCRIPT_END = "AUTOHEAL_INSTALL";
+const NAS_NEW_SUFFIX = ".autoheal-new";
+const NAS_OLD_SUFFIX = ".autoheal-old";
+// What Docker says where the machine's kernel cannot limit a container's CPU: the one refusal a start without the
+// limit answers.
+const NAS_CPU_LIMIT_REFUSAL = "nanocpus|cpu cfs";
 // Where a NAS keeps its tools, which sudo's own path often leaves out.
 const NAS_PATH_LINE = 'PATH="$PATH:/usr/local/bin:/usr/syno/bin:/opt/bin"; export PATH';
 const COMPOSE_CHOICE = [
@@ -70,6 +75,27 @@ const COMPOSE_CHOICE = [
   "elif command -v docker-compose >/dev/null 2>&1; then compose=docker-compose",
   `else echo "${RUNNER_NAS_TEXT.noCompose}" >&2; exit 1; fi`,
 ];
+
+// A step for a runner already on a NAS, under sudo as Docker needs there. The Compose it has is found before anything
+// is changed, so a machine with neither stops with its settings as they were, and the one found is the only one tried:
+// when it fails, that is what the person is told.
+const nasStep = (lines: readonly string[]) =>
+  [`sudo sh <<'${NAS_SCRIPT_END}'`, NAS_PATH_LINE, ...COMPOSE_CHOICE, ...lines, NAS_SCRIPT_END].join("\n");
+const IN_RUNNER_FOLDER = `[ -f ${COMPOSE_FILE} ] && [ -f .env ] || { echo "${RUNNER_NAS_TEXT.notItsFolder}" >&2; exit 1; }`;
+
+/** The same new join code for a runner on a NAS, pasted in its folder. */
+export const nasRejoinCommand = (joinCode: string) =>
+  nasStep([
+    IN_RUNNER_FOLDER,
+    `sed -i 's|^${ENV_JOIN_CODE}=.*|${ENV_JOIN_CODE}=${joinCode}|' .env && $compose up -d </dev/null`,
+  ]);
+
+/** A NAS runner brought by hand to the image its Compose file names, pasted in its folder. */
+export const NAS_UPDATE_COMMAND = nasStep([IN_RUNNER_FOLDER, "$compose pull </dev/null && $compose up -d </dev/null"]);
+
+/** Starts a NAS runner again with what its .env now says. One line, as it is shown in the middle of a sentence. */
+export const nasApplyCommand = (folder: string) =>
+  `sudo sh -c '${[NAS_PATH_LINE, `cd ${folder} || exit 1`, COMPOSE_CHOICE.join("; "), "$compose up -d"].join("; ")}'`;
 
 /** An image named with no registry or account is one this installation built itself: nothing can download it. */
 export const imageCanBePulled = (image: string) => image.includes("/");
@@ -95,21 +121,41 @@ const imageLines = (image: string, folder: string) =>
  * has no GPU to look for. Some of their kernels cannot limit a container's CPU, so it starts without that limit then.
  * The shell reads this script from its input, so nothing it runs may be left reading from there too.
  */
-export const nasInstallCommand = (image: string, joinCode: string, folder: string) =>
-  [
+export const nasInstallCommand = (image: string, joinCode: string, folder: string) => {
+  // Both files are written beside the ones in use and take their places only once both are whole: a write that fails
+  // leaves the pair that was there, and nothing is started from half of a new one.
+  const newCompose = `${COMPOSE_FILE}${NAS_NEW_SUFFIX}`;
+  const newEnv = `.env${NAS_NEW_SUFFIX}`;
+  const oldCompose = `${COMPOSE_FILE}${NAS_OLD_SUFFIX}`;
+  const giveUp = `{ rm -f ${newCompose} ${newEnv}; echo "${RUNNER_NAS_TEXT.notWritten(folder)}" >&2; exit 1; }`;
+  return [
     `sudo sh <<'${NAS_SCRIPT_END}'`,
     NAS_PATH_LINE,
     `mkdir -p ${folder} && cd ${folder} || exit 1`,
     ...COMPOSE_CHOICE,
     ...imageLines(image, folder),
-    `cat > ${COMPOSE_FILE} <<'${HEREDOC_END}'`,
+    `cat > ${newCompose} <<'${HEREDOC_END}' || ${giveUp}`,
     RUNNER_COMPOSE(image, false).trimEnd(),
     HEREDOC_END,
     "umask 077",
-    `cat > .env <<${HEREDOC_END}`,
+    `cat > ${newEnv} <<${HEREDOC_END} || ${giveUp}`,
     `${ENV_JOIN_CODE}=${joinCode}`,
     `${DOCKER_GID_SETTING}=${DOCKER_GID_COMMAND}`,
     HEREDOC_END,
-    `$compose up -d </dev/null || { sed -i '/^ *cpus:/d' ${COMPOSE_FILE}; $compose up -d </dev/null; }`,
+    // The Compose file in use is kept aside until the .env has followed it in, and put back if it cannot.
+    `rm -f ${oldCompose}; [ ! -e ${COMPOSE_FILE} ] || cp -p ${COMPOSE_FILE} ${oldCompose} || ${giveUp}`,
+    `mv -f ${newCompose} ${COMPOSE_FILE} || { rm -f ${oldCompose}; ${giveUp.slice(2)}`,
+    `mv -f ${newEnv} .env || { if [ -e ${oldCompose} ]; then mv -f ${oldCompose} ${COMPOSE_FILE}; else rm -f ${COMPOSE_FILE}; fi; ${giveUp.slice(2)}`,
+    `rm -f ${oldCompose}`,
+    // Started once. Only a kernel that cannot limit a container's CPU gets a second start, without that limit; any
+    // other failure is told as it is.
+    "started=$($compose up -d 2>&1 </dev/null); status=$?",
+    '[ -z "$started" ] || echo "$started" >&2',
+    `if [ "$status" -ne 0 ] && echo "$started" | grep -qiE '${NAS_CPU_LIMIT_REFUSAL}'; then`,
+    `  sed -i '/^ *cpus:/d' ${COMPOSE_FILE} && $compose up -d </dev/null`,
+    "  status=$?",
+    "fi",
+    'exit "$status"',
     NAS_SCRIPT_END,
   ].join("\n");
+};

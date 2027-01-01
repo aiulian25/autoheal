@@ -64,6 +64,9 @@ it("makes a new join code for a runner that joined, but not for this machine's r
   const { fetch } = show();
   fireEvent.click(await screen.findByRole("button", { name: TEXT.hosts.joinCode.make }));
   expect(await screen.findByText(MADE_JOIN_CODE.rejoinCommand)).toBeTruthy();
+  // FIX-230: the one for a NAS is shown whole, beside it, with what it is for.
+  expect(screen.getByText(MADE_JOIN_CODE.nasRejoinCommand)).toBeTruthy();
+  expect(screen.getByText(TEXT.hosts.joinCode.nas)).toBeTruthy();
   const until = timeOfDay(MADE_JOIN_CODE.joinCodeExpiresAt);
   expect(screen.getByText(TEXT.hosts.joinCode.paste(host.label, until))).toBeTruthy();
   const asked = fetch.mock.calls.filter(

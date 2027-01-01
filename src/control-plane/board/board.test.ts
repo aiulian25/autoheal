@@ -21,6 +21,7 @@ import {
 import {
   AGENT_AUTOHEAL,
   BOARD_COLUMN_LIMIT,
+  INCIDENT_LIST_LIMIT,
   BOARD_DONE_WINDOW_MILLISECONDS,
   HOST_HEALTH_STALE_AFTER_MILLISECONDS,
   HOST_SILENT_AFTER_MILLISECONDS,
@@ -138,6 +139,76 @@ describe("the board", () => {
     expect((await admin.get(`${apiPath(API_ROUTES.boardColumn, { column: "noticed" })}?offset=-1`)).statusCode).toBe(
       400,
     );
+  });
+
+  // FIX-164: a column's total is of everything in it, past what a page of incidents or tasks reads.
+  describe("with more waiting, and more just finished, than one list reads", () => {
+    const pagesOf = async (column: string, total: number) => {
+      const seen: string[] = [];
+      for (let offset = 0; offset < total; offset += BOARD_COLUMN_LIMIT) {
+        const page = (
+          await admin.get(`${apiPath(API_ROUTES.boardColumn, { column })}?offset=${offset}`)
+        ).json<BoardColumnPageView>();
+        expect(page.total).toBe(total);
+        seen.push(...page.cards.map(nameOf));
+      }
+      return seen;
+    };
+
+    it("counts and pages every escalation that waits, one past the hundred an incident list reads", async () => {
+      const waiting = INCIDENT_LIST_LIMIT + 1;
+      for (let number = 1; number <= waiting; number += 1) incident(`app-${number}`, "awaiting_approval");
+
+      expect((await board()).totals?.needsYou).toBe(waiting);
+      const seen = await pagesOf("needsYou", waiting);
+      expect(new Set(seen).size).toBe(waiting);
+      expect(seen).toHaveLength(waiting);
+    });
+
+    it("counts and pages every task closed in the last day, one past the five hundred a task list reads, and none older", async () => {
+      const sqlite = controlPlane.services.databaseHandle.sqlite;
+      const insert = sqlite.prepare(
+        "INSERT INTO tasks (id, number, title, status, priority, source, created_at, updated_at, last_seen_at, closed_at) VALUES (?, ?, ?, 'done', 'low', 'manual', ?, ?, ?, ?)",
+      );
+      const closed = TASK_LIMITS.listItems + 1;
+      // All closed in the same moment, so only their own ids keep them in one order from page to page.
+      const at = controlPlane.clock.now - 60_000;
+      for (let number = 1; number <= closed; number += 1) {
+        insert.run(
+          `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`,
+          10_000 + number,
+          `Done ${number}`,
+          at,
+          at,
+          at,
+          at,
+        );
+      }
+      const longAgo = controlPlane.clock.now - 3 * 24 * 60 * 60_000;
+      insert.run("00000000-0000-4000-8000-999999999999", 99_999, "Done long ago", longAgo, longAgo, longAgo, longAgo);
+
+      expect((await board()).totals?.done).toBe(closed);
+      const seen = await pagesOf("done", closed);
+      expect(new Set(seen).size).toBe(closed);
+      expect(seen).not.toContain("Done long ago");
+    });
+
+    it("shows a waiting escalation once, not again as the task that links it, among the hundred and one", async () => {
+      const waiting = INCIDENT_LIST_LIMIT + 1;
+      const made = Array.from({ length: waiting }, (_, index) => incident(`app-${index + 1}`, "awaiting_approval"));
+      // The oldest of them, which a list of a hundred would not have read, has a task of its own.
+      const sqlite = controlPlane.services.databaseHandle.sqlite;
+      sqlite
+        .prepare(
+          "INSERT INTO tasks (id, number, title, status, priority, source, incident_id, created_at, updated_at, last_seen_at) VALUES ('00000000-0000-4000-8000-000000000777', 777, 'Linked to the oldest', 'todo', 'urgent', 'manual', ?, 1, 1, 1)",
+        )
+        .run(made[0]!.id);
+
+      const view = await board();
+
+      expect(view.totals?.needsYou).toBe(waiting);
+      expect(await pagesOf("needsYou", waiting)).not.toContain("Linked to the oldest");
+    });
   });
 
   it("puts each problem in the column of who has it now", async () => {

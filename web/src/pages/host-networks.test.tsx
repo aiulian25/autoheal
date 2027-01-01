@@ -57,6 +57,8 @@ const job = (overrides: Partial<JobView>) =>
 
 let view: HostNetworksView;
 let posts: { url: string; body: Record<string, unknown> }[];
+// What the next requests sent are answered with, in turn, before the usual accepted job.
+let postAnswers: (() => Response)[];
 // The accepted job as it is found when looked at again by its id: still on its way, unless a test says otherwise.
 const JOB_URL = apiPath(API_ROUTES.job, { jobId: "j1" });
 let followed: () => Response;
@@ -77,6 +79,7 @@ beforeEach(() => {
   };
   view = { networks: NETWORKS, lastJob: null };
   posts = [];
+  postAnswers = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -84,7 +87,7 @@ beforeEach(() => {
       if (url === JOB_URL) return followed();
       if (init?.method === "POST") {
         posts.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
-        return answer(job({}));
+        return postAnswers.shift()?.() ?? answer(job({}));
       }
       if (url === NETWORKS_URL) return answer(view);
       const containers = [
@@ -492,6 +495,25 @@ describe("the offer after removing an app's containers", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove it too" }));
     await waitFor(() => expect(posts).toEqual([removal(["wyrmrss_default"])]));
     expect(screen.queryByText(/They left/)).toBeNull();
+  });
+
+  // FIX-265: a removal refused, or answered by no readable reply, leaves the offer with the reason, to try again.
+  it.each([
+    ["refused", () => new Response(JSON.stringify({ error: "host_revoked" }), { status: 409 })],
+    ["answered with a page", () => new Response("<html>bad gateway</html>", { status: 502 })],
+  ])("stays, saying why, when the removal is %s, and removes on a second try", async (_how, answer) => {
+    view = { networks: [network({})], lastJob: null };
+    postAnswers = [answer];
+    show(<LeftBehindOffer hostId="h1" projects={["wyrmrss"]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove it too" }));
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("They left a network behind: wyrmrss_default.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Keep it" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove it too" }));
+    await waitFor(() => expect(screen.queryByText(/They left/)).toBeNull());
+    expect(posts).toEqual([removal(["wyrmrss_default"]), removal(["wyrmrss_default"])]);
   });
 
   it("goes away when kept", async () => {

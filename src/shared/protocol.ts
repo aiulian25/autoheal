@@ -93,6 +93,9 @@ import {
   type ContainerAction,
   type HostPackageAction,
   type RestartChoice,
+  LISTED_ONLY_LIMIT,
+  PACKAGE_ARCHITECTURE_PATTERN,
+  PACKAGE_CHECK_GAPS,
 } from "./constants.js";
 import type { InstallRequest } from "./install.js";
 import type { Decision } from "./decision.js";
@@ -133,6 +136,8 @@ export const RUNNER_ROUTES = {
   handledIncidents: "/runner/v1/incidents/handled",
   work: "/runner/v1/work",
   workResult: "/runner/v1/work/:workItemId/result",
+  // Asked just before an approved action is carried out: does its approval still stand? A yes commits it.
+  workStart: "/runner/v1/work/:workItemId/start",
   // Shells to open, files to reach and settings to read, waited for: the runner hears of each the moment a
   // person asks.
   containerAccess: "/runner/v1/container-access",
@@ -276,6 +281,7 @@ export const packageFactsSchema = z.object({
   proxmox: z.boolean().optional(),
   // The host installs updates by itself: unattended-upgrades, or dnf-automatic set to apply them.
   unattendedUpgrades: z.boolean(),
+  rebootMarkerAt: z.number().int().nonnegative().nullable().optional(),
   rebootPackages: z.array(packageNameSchema).max(REBOOT_PACKAGES_LIMIT),
   // A newer kernel installed than the one running: it starts at the next boot.
   kernelWaiting: z.string().max(HOST_TEXT_LIMIT).nullable(),
@@ -284,6 +290,11 @@ export const packageFactsSchema = z.object({
   // When the package database last changed, by the host's clock: a change by hand brings a fresh check. Null where it
   // cannot be read; absent from runners from before it.
   databaseChangedAt: z.number().int().min(0).nullable().optional(),
+  // When apt's downloaded lists last changed, by the host's clock, in milliseconds as databaseChangedAt: another
+  // updater's refresh shows here. Null where it cannot be read; absent from runners from before it, and from dnf hosts.
+  listsChangedAt: z.number().int().min(0).nullable().optional(),
+  // This runner can check the lists the host already has without refreshing them. Absent from runners from before.
+  rescans: z.boolean().optional(),
 });
 
 export type PackageFacts = z.infer<typeof packageFactsSchema>;
@@ -821,6 +832,14 @@ export interface HostJob extends JobBase {
   action: HostPackageAction;
   // The packages an upgrade upgrades; empty for every other host job.
   packages: string[];
+  // The latest moment it may still be started, for an upgrade scheduled into the host's window: past it, the runner
+  // starts nothing. Absent for what a person asked for, and from a control plane from before it was sent.
+  startBy?: number;
+  // A check of the lists the host already has, without refreshing them; sent only to a runner that says it can.
+  rescan?: true;
+  // A reboot a person asked for once told the host's packages are half-installed: the host checks only that dpkg is not
+  // busy. Absent from every other job.
+  despiteHalfInstalled?: true;
 }
 
 /** A new network, with the containers a person chose put on it. */
@@ -1198,6 +1217,8 @@ export const packageUpdateSchema = z.object({
   // What it is, in a line: apt's for the installed package, dnf's for the candidate. Absent from runners
   // from before it.
   summary: z.string().max(PACKAGE_SUMMARY_CHARACTERS).optional(),
+  // apt's for the candidate (amd64, all, i386); absent from dnf and from runners from before it.
+  architecture: z.string().regex(PACKAGE_ARCHITECTURE_PATTERN).optional(),
 });
 
 export type PackageUpdate = z.infer<typeof packageUpdateSchema>;
@@ -1207,8 +1228,10 @@ export const packageCheckSchema = z.object({
   refreshed: z.boolean(),
   // apt's own words when the lists could not be refreshed; the rest is then from the old lists.
   refreshProblem: z.string().max(ERROR_TEXT_LIMIT).nullable(),
-  // dpkg was left half-done: nothing installs until it is repaired.
+  // dpkg needs repair. Some changes may already have taken effect.
   needsRepair: z.boolean(),
+  auditUnknown: z.boolean().optional(),
+  affectedPackages: z.array(packageNameSchema).max(20).optional(),
   upgradable: z.array(packageUpdateSchema).max(HOST_PACKAGE_LIMIT),
   // Held back by a plain upgrade: they need a package added or removed, or are phased in slowly.
   keptBack: z.array(packageUpdateSchema).max(HOST_PACKAGE_LIMIT),
@@ -1220,6 +1243,18 @@ export const packageCheckSchema = z.object({
     .default([]),
   // dnf's own word on whether a reboot is needed; null where the host's files say it (apt).
   rebootRequired: z.boolean().nullable().default(null),
+  // All absent from runners from before them.
+  // What apt lists as having a newer version that neither simulation would install: seen, never offered.
+  listedOnly: z.array(packageUpdateSchema).max(LISTED_ONLY_LIMIT).optional(),
+  // What the host holds by apt-mark hold.
+  holds: z.array(packageNameSchema).max(HOST_PACKAGE_LIMIT).optional(),
+  // What this check could not see: its lists are known to be partial, never a complete answer, whatever they hold.
+  gaps: z.array(z.enum(PACKAGE_CHECK_GAPS)).max(PACKAGE_CHECK_GAPS.length).optional(),
+  // A check of the lists the host already had, which it did not refresh: never a refresh of the sources.
+  rescanned: z.boolean().optional(),
+  // When apt's lists last changed as this check ended, in the host's milliseconds as listsChangedAt: what it saw, so
+  // the same change never asks for another check.
+  listsGeneration: z.number().int().min(0).optional(),
 });
 
 export type PackageCheck = z.infer<typeof packageCheckSchema>;

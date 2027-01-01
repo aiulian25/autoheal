@@ -1,11 +1,13 @@
 import { ResultJournal, type ResultReport } from "./result-journal.js";
 import {
-  JOB_OUTCOMES,
-  RUNNER_MESSAGES,
+  HOST_PACKAGE_OUTCOMES,
+  HTTP_STATUS,
   IMAGE_REMOVING_ACTIONS,
+  JOB_OUTCOMES,
   OUTCOMES,
   OUTCOME_TEXT_LIMIT,
   RUNNER_JOB_CONCURRENCY,
+  RUNNER_MESSAGES,
   VERDICT_ESCALATED,
   VERDICT_SKIPPED,
 } from "../shared/constants.js";
@@ -23,7 +25,7 @@ import {
   type WorkItem,
 } from "../shared/protocol.js";
 import type { ContainerJobs } from "./container-jobs.js";
-import { refusedForGood, type ControlPlaneClient } from "./control-plane-client.js";
+import { ControlPlaneError, refusedForGood, type ControlPlaneClient } from "./control-plane-client.js";
 import type { DockerClient } from "./docker-client.js";
 import type { Executor } from "./executor.js";
 import type { HostPackageJobs } from "./host-package-jobs.js";
@@ -34,7 +36,7 @@ const HOST_TARGET = "host";
 
 export interface ApprovedWorkDependencies {
   maintenanceHeld?: (name: string) => boolean;
-  controlPlane: Pick<ControlPlaneClient, "takeWork" | "reportWorkResult" | "reportJobResult">;
+  controlPlane: Pick<ControlPlaneClient, "takeWork" | "reportWorkResult" | "reportJobResult" | "startWork">;
   docker: Pick<DockerClient, "inspect" | "containerNames">;
   executor: Pick<Executor, "carryOut">;
   jobs: Pick<ContainerJobs, "run">;
@@ -152,7 +154,9 @@ export class ApprovedWork {
     const approvedBy = OUTCOMES.approvedBy(item.approvedBy);
     const looked = await this.lookAgain(item, approvedBy);
     const result: Outcome =
-      "decision" in looked ? await executor.carryOut(looked.decision, item.containerName, true) : looked.outcome;
+      "decision" in looked
+        ? ((await this.withdrawn(item)) ?? (await executor.carryOut(looked.decision, item.containerName, true)))
+        : looked.outcome;
     await this.results.complete({ kind: "work", id: item.id, result });
     await notify({
       notificationId: item.id,
@@ -163,6 +167,21 @@ export class ApprovedWork {
       stateSummary: looked.container === null ? "" : summariseState(looked.container),
       incidentId: item.incidentId,
     });
+  }
+
+  /**
+   * Asked last, with the look at the container done and nothing left between the answer and the action: null while
+   * the approval still stands, which the control plane then keeps as started. Otherwise why nothing is done: it
+   * expired or was decided otherwise while this host got ready, or the control plane could not be asked.
+   */
+  private async withdrawn(item: WorkItem): Promise<Outcome | null> {
+    try {
+      if (await this.dependencies.controlPlane.startWork(item.id)) return null;
+      return { outcome: OUTCOMES.approvalWithdrawn(item.containerName), verdict: VERDICT_SKIPPED, executed: false };
+    } catch (error) {
+      const outcome = OUTCOMES.approvalUnconfirmed(item.containerName, describeError(error));
+      return { outcome: outcome.slice(0, OUTCOME_TEXT_LIMIT), verdict: VERDICT_ESCALATED, executed: false };
+    }
   }
 
   /**
@@ -305,6 +324,8 @@ export class ApprovedWork {
   private reportWhenDone(jobId: string, running: Promise<JobResult>, followingHostRun = false) {
     void running
       .catch((error: unknown) => ({ succeeded: false, outcome: describeError(error), output: null }))
+      // Never longer than the journal keeps: one it refused would hold its reservation with nothing to send.
+      .then((result) => ({ ...result, outcome: result.outcome.slice(0, OUTCOME_TEXT_LIMIT) }))
       .then(async (result) => {
         const saving = this.results.complete({ kind: "job", id: jobId, result }, followingHostRun);
         this.running.add(saving);
@@ -320,7 +341,16 @@ export class ApprovedWork {
 
   private send(report: ResultReport) {
     const { controlPlane } = this.dependencies;
-    if (report.kind === "job") return controlPlane.reportJobResult(report.id, report.result);
+    if (report.kind === "job") {
+      // One kept before results were weighed can be more than the control plane takes, however often it is sent:
+      // what it says is then sent as too large to report, the action itself never run again.
+      return controlPlane.reportJobResult(report.id, report.result).catch((error: unknown) => {
+        const tooLarge = error instanceof ControlPlaneError && error.status === HTTP_STATUS.payloadTooLarge;
+        if (!tooLarge) throw error;
+        const outcome = HOST_PACKAGE_OUTCOMES.tooLargeToReport;
+        return controlPlane.reportJobResult(report.id, { succeeded: false, outcome, output: null });
+      });
+    }
     if (report.kind === "work") return controlPlane.reportWorkResult(report.id, report.result);
     throw new Error("Unexpected report kind");
   }

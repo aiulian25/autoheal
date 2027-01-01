@@ -18,6 +18,7 @@ import { cspViolations, recordCspViolations } from "../support/csp-violations.js
 import { verifyMaintenance, verifyDiagnostics, verifyTopology } from "./features-observability.js";
 import { verifyNotifications, verifySearch, verifyRehearsal } from "./features-operations.js";
 import { verifyApplicationBackups, verifyTrends, verifyCanary } from "./features-recovery.js";
+import { verifyHostUpdateFreshness } from "./features-host-update-freshness.js";
 import {
   CONTROL_PLANE_CONTAINER,
   E2E_APP,
@@ -962,8 +963,9 @@ test.describe("Autoheal, end to end on the real image", () => {
       const security = packageRow(card, "autoheal-security");
       await expect(security).toBeVisible({ timeout: SLOW });
       await expect(security).toContainText("security");
-      // The system information's package updates line leads straight to them.
-      await admin.getByRole("link", { name: "5 available, 1 of them security" }).click();
+      // The system information's package updates line leads straight to them: each package once, the one not
+      // offered yet among them, as the card counts them.
+      await admin.getByRole("link", { name: "6 available, 1 of them security" }).click();
       await expect(admin).toHaveURL(/#updates$/);
       await expect(card).toBeInViewport();
       await security.getByRole("button", { name: "autoheal-security" }).click();
@@ -980,6 +982,10 @@ test.describe("Autoheal, end to end on the real image", () => {
       await card.getByRole("button", { name: "What changed this week" }).click();
       await expect(card).toContainText(/Check packages\s*for Autoheal/);
       await expect(card).toContainText(/Debian 13 gets security fixes until .*2030\./);
+
+      // HPU-007: one count everywhere, a new candidate seen after one check, told once, and nothing asked of the host.
+      await verifyHostUpdateFreshness(featureContext(), { label: "fixture-host", container: FIXTURE_HOST });
+      await openHost("fixture-host");
 
       // Every update starts ticked: only the security fix this time, asked first with how many go in.
       await tickOnly(card, "Select autoheal-security");
@@ -1077,7 +1083,10 @@ test.describe("Autoheal, end to end on the real image", () => {
       // An interrupted dpkg, found by the next check and repaired from the card.
       docker("exec", FIXTURE_HOST, "dpkg", "--unpack", "/srv/old/autoheal-half-done_1.0_all.deb");
       await admin.getByRole("button", { name: "Check packages" }).click();
-      await expect(card).toContainText("dpkg was left half-done", { timeout: SLOW });
+      // What the card says once the check finds it: that dpkg needs repair, which package, and the way to repair it.
+      await expect(card).toContainText("dpkg needs repair", { timeout: SLOW });
+      await expect(card).toContainText("autoheal-half-done");
+      await expect(card.getByRole("button", { name: "Repair dpkg" })).toBeEnabled();
       await card.getByRole("button", { name: "Repair dpkg" }).click();
       await confirmInBand(card, "Repair dpkg on fixture-host?", "Repair dpkg");
       await expect(terminal).toContainText("Now finishing what dpkg left half-done ..");

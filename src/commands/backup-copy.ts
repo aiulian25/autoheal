@@ -12,7 +12,10 @@ import {
   CONTAINER_BACKUP,
   COPY_COMMAND,
   backupManifestSchema,
+  BACKUP_TEXT,
   backupReadme,
+  manifestText,
+  manifestUnreadable,
   type BackupManifest,
 } from "../shared/container-backups.js";
 import { describeError } from "../shared/errors.js";
@@ -333,9 +336,11 @@ async function keepNewest(folder: string, kept: number, spared: readonly (string
 export async function finish(roots: BackupCopyRoots, raw: unknown) {
   const input = finishInput.parse(raw);
   const unfinished = join(roots.backups, input.unfinished);
-  await writeFile(join(unfinished, CONTAINER_BACKUP.manifestFile), JSON.stringify(input.manifest, null, 2), {
-    mode: 0o600,
-  });
+  // Checked as a reader will read it, before anything is published or anything older let go.
+  const text = manifestText(input.manifest);
+  const unreadable = manifestUnreadable(text, input.manifest.id);
+  if (unreadable !== null) throw new Error(BACKUP_TEXT.manifestUnreadable(unreadable));
+  await writeFile(join(unfinished, CONTAINER_BACKUP.manifestFile), text, { mode: 0o600 });
   await writeFile(join(unfinished, CONTAINER_BACKUP.keyFile), Buffer.from(input.key, "base64"), { mode: 0o600 });
   await writeFile(join(unfinished, CONTAINER_BACKUP.readmeFile), backupReadme(input.name), { mode: 0o600 });
   const parent = join(roots.backups, input.parent);
@@ -410,6 +415,10 @@ export async function read(roots: BackupCopyRoots, raw: unknown) {
     readFile(join(folder, CONTAINER_BACKUP.manifestFile), "utf8"),
     readFile(join(folder, CONTAINER_BACKUP.keyFile)),
   ]);
+  // Held to what a list offers: one too large to list is not restored either.
+  if (Buffer.byteLength(manifest) > CONTAINER_BACKUP.manifestBytes) {
+    throw new Error(BACKUP_TEXT.manifestUnreadable(BACKUP_UNREADABLE.tooBig));
+  }
   return { manifest: backupManifestSchema.parse(JSON.parse(manifest)), key: key.toString("base64") };
 }
 

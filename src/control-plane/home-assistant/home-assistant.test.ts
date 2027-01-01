@@ -376,6 +376,63 @@ describe("the Home Assistant inventory", () => {
       },
     );
 
+    // FIX-092: a state that is gone is not a state that says off.
+    const stateGone = (entityId: string) => {
+      const old = home.states.get(entityId) ?? null;
+      home.states.delete(entityId);
+      home.fire("state_changed", { entity_id: entityId, old_state: old, new_state: null });
+    };
+
+    it("is not known to be quiet when that sensor's state is taken away, though another of its alarms says off", async () => {
+      home.setState("binary_sensor.kitchen_co_battery", "off");
+      await eventually(() => co().problems.length === 0);
+
+      stateGone("binary_sensor.kitchen_co");
+
+      await eventually(() => co().alarm === null);
+      expect(co().problems).toEqual(["alarm_not_read"]);
+    });
+
+    it("stays listed, as not read, when every one of its alarm states is taken away, and through a new connection", async () => {
+      home.setState("binary_sensor.kitchen_co_battery", "off");
+      stateGone("binary_sensor.kitchen_co");
+      stateGone("binary_sensor.kitchen_co_heat");
+      await eventually(() => inventory.view().safety[0]?.alarm === null);
+
+      home.dropConnections();
+      await eventually(() => !inventory.isConnected());
+      await inventory.connect();
+
+      expect(inventory.view().safety).toHaveLength(1);
+      expect(co()).toMatchObject({ alarm: null, problems: ["alarm_not_read"] });
+    });
+
+    it("is quiet again once the sensor that went away says off", async () => {
+      home.setState("binary_sensor.kitchen_co_battery", "off");
+      stateGone("binary_sensor.kitchen_co");
+      await eventually(() => co().alarm === null);
+
+      home.setState("binary_sensor.kitchen_co", "off", { device_class: "carbon_monoxide" });
+
+      await eventually(() => co().alarm === false);
+      expect(co().problems).toEqual([]);
+    });
+
+    it("no longer counts a sensor Home Assistant has removed, and reads the device by the alarm it still has", async () => {
+      stateGone("binary_sensor.kitchen_co");
+      await eventually(() => co().alarm === null);
+
+      home.entities.splice(
+        0,
+        home.entities.length,
+        ...home.entities.filter(({ entity_id }) => entity_id !== "binary_sensor.kitchen_co"),
+      );
+      home.fire("entity_registry_updated", { action: "remove", entity_id: "binary_sensor.kitchen_co" });
+
+      await eventually(() => co().alarm === false);
+      expect(co().problems).not.toContain("alarm_not_read");
+    });
+
     it("is quiet again once the sensor says off", async () => {
       home.setState("binary_sensor.kitchen_co_battery", "off");
       home.setState("binary_sensor.kitchen_co", "unavailable");

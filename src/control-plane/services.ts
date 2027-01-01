@@ -1,7 +1,14 @@
+import { DispatchHold } from "./self-update/self-update-settlement.js";
 import { splitTag } from "../shared/image-reference.js";
 import { RUNNING_VERSION } from "../shared/build-version.js";
 import { and, eq } from "drizzle-orm";
-import { APP_VERSION, CONTAINER_STATE_RUNNING, HOST_STATUS_ACTIVE, JOB_ACTION } from "../shared/constants.js";
+import {
+  APP_VERSION,
+  CONTAINER_STATE_RUNNING,
+  HOST_PACKAGE_OUTCOMES,
+  HOST_STATUS_ACTIVE,
+  JOB_ACTION,
+} from "../shared/constants.js";
 import { hosts as hostsTable } from "./database/schema.js";
 import { JarvisService } from "./jarvis/jarvis-service.js";
 import { StackService } from "./container-access/stack-service.js";
@@ -71,7 +78,7 @@ import { ownerOf } from "./auth/single-owner.js";
 import type { DatabaseHandle } from "./database/connection.js";
 import { SecretBox } from "./database/secret-box.js";
 import { RetentionSweep } from "./database/retention-sweep.js";
-import { sealStoredSecrets } from "./database/stored-secrets.js";
+import { SealedValues, sealStoredSecrets } from "./database/stored-secrets.js";
 import { DecisionQueue } from "./decisions/decision-queue.js";
 import { DecisionService } from "./decisions/decision-service.js";
 import { HomeAssistantClient } from "./home-assistant/home-assistant-client.js";
@@ -142,6 +149,8 @@ export interface ControlPlaneServices {
   notificationDeliveries: DeliveryService;
   topology: TopologyService;
   policyRehearsal: PolicyRehearsalService;
+  // Whether work may be handed to hosts: held while the record of Autoheal's last update cannot be read.
+  dispatchHold: DispatchHold;
   ownerCheck: OwnerCheck;
   diagnostics: DiagnosticsService;
   maintenance: MaintenanceService;
@@ -223,6 +232,7 @@ export interface ControlPlaneServices {
   replayService: ReplayService;
   runbookSuggestions: RunbookSuggestions;
   backupService: BackupService;
+  sealedValues: SealedValues;
   restoreService: RestoreService;
   tasksService: TasksService;
   boardService: BoardService;
@@ -298,9 +308,16 @@ export function createControlPlaneServices(
   // Whatever an older version kept in plain text is sealed before any service reads it.
   const secretBox = SecretBox.fromPassphrase(backups.backupPassphrase);
   const widgetKeysService = tracked(new WidgetKeysService(databaseHandle, auditLog, clock));
-  const { sealed, unreadable } = sealStoredSecrets(databaseHandle.sqlite, secretBox);
+  const { sealed } = sealStoredSecrets(databaseHandle.sqlite, secretBox);
   if (sealed > 0) log(SECRET_BOX_MESSAGES.sealed(sealed));
-  if (unreadable > 0) log(SECRET_BOX_MESSAGES.unreadable(unreadable));
+  const sealedValues = new SealedValues(() => databaseHandle.sqlite, secretBox, backups.backupPassphrase);
+  // Application backups' keys cost a scrypt each: counted after start, and shown in Settings whenever looked at.
+  void sealedValues
+    .unreadable()
+    .then((unreadable) => {
+      if (unreadable.length > 0) log(SECRET_BOX_MESSAGES.unreadable(unreadable));
+    })
+    .catch(() => undefined);
   const settingsStore = tracked(new SettingsStore(databaseHandle, clock));
   const integrationsService = tracked(
     new IntegrationsService(
@@ -386,6 +403,8 @@ export function createControlPlaneServices(
   const hostsService = tracked(
     new HostsService(databaseHandle, auditLog, settingsStore, joinSettings, clock, (hostId) => {
       metricsStore.remove(hostId);
+      services.jobsService.endForRevokedHost(hostId);
+      services.approvalsService.endForRevokedHost(hostId);
       void embeddedRunners.close(hostId);
       localHostRunner.tick();
       // Nothing more passes between it and the dashboard: its shells end, what waits on its runner is refused, and a
@@ -510,7 +529,7 @@ export function createControlPlaneServices(
       inventoryService,
       live,
       clock,
-      (hostId, name) => maintenance.held(hostId, name),
+      (hostId, name, action) => maintenance.held(hostId, name, action),
       ownerCheck,
     ),
   );
@@ -603,6 +622,8 @@ export function createControlPlaneServices(
         const host = hostRowOf(hostId);
         return host === undefined ? null : power.lastSeenOf(host);
       },
+      live,
+      notices: notifier,
       clock,
     }),
   );
@@ -612,6 +633,7 @@ export function createControlPlaneServices(
       audit: auditLog,
       owner: ownerCheck,
       hostPackages,
+      withdrawJob: (jobId, outcome) => jobsService.withdraw(jobId, outcome),
       power,
       probes,
       rebootRequired: (hostId) => {
@@ -626,7 +648,12 @@ export function createControlPlaneServices(
     }),
   );
   // A plan's reboot is asked about once more as its host collects it: what let it be queued may no longer hold.
-  jobsService.deliveryProblem = (jobId) => rebootPlans.deliveryProblem(jobId);
+  jobsService.deliveryProblem = (jobId, hostId, action, neededOnBoot, despiteHalfInstalled) => {
+    if (!despiteHalfInstalled && hostPackages.unsafe(hostId, action)) return HOST_PACKAGE_OUTCOMES.packagesUnsafe;
+    // A reminder's reboot is only for the need it was asked about: gone, or unknown, it is not handed out.
+    const noLongerNeeded = neededOnBoot === null ? null : hostPackages.neededRebootProblem(hostId, neededOnBoot);
+    return noLongerNeeded ?? rebootPlans.deliveryProblem(jobId);
+  };
   const availabilityGroups: AvailabilityGroupsService = tracked(
     new AvailabilityGroupsService({
       databaseHandle,
@@ -763,6 +790,7 @@ export function createControlPlaneServices(
     ownerCheck,
     diagnostics,
     maintenance,
+    dispatchHold: new DispatchHold(),
     resultReceipts: tracked(new ResultReceipts(databaseHandle, clock)),
     retentionSweep: tracked(new RetentionSweep(databaseHandle, auditLog, clock)),
     databaseHandle,
@@ -849,6 +877,7 @@ export function createControlPlaneServices(
       new RunbookSuggestions({ databaseHandle, runbooks: runbooksService, replays: replayService, clock }),
     ),
     backupService,
+    sealedValues: tracked(sealedValues),
     restoreService: tracked(
       new RestoreService(databaseHandle, auditLog, backupService, backups.backupPassphrase, secretBox, clock),
       ["confirm"],

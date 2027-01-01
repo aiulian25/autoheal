@@ -4,6 +4,7 @@ import { OllamaClient } from "../ollama/ollama-client.js";
 import type { IncidentSubmission, Outcome } from "../shared/protocol.js";
 import { ControlPlaneClient, ControlPlaneError } from "./control-plane-client.js";
 import { Decider } from "./decider.js";
+import { ResultJournal, ResultJournalFull } from "./result-journal.js";
 
 const submissionFor = (containerName: string): IncidentSubmission => ({
   detectedAt: 1,
@@ -90,4 +91,30 @@ it("retries a known incident outcome after delivery fails", async () => {
   );
   await decider.flushOutbox();
   expect(attempts).toBe(2);
+});
+
+// FIX-255: a full journal refuses the reservation before any action, said as its own kind of refusal.
+it("says how many results fit, and refuses a reservation as full once none does, until room is made", async () => {
+  const results = new ResultJournal(null, 2);
+  const decider = new Decider(null, () => null, undefined, results);
+  const decided = (name: string) => ({
+    incidentId: null,
+    decision: { action: "restart" as const, target: name, diagnosis: "Crashed." },
+    decidedBy: "agent_fallback" as const,
+  });
+
+  expect(decider.resultsLeft()).toBe(2);
+  for (const name of ["alder", "birch"]) {
+    const outcome = decided(name);
+    await decider.prepareOutcome(submissionFor(name), outcome);
+    await decider.recordOutcome(submissionFor(name), outcome, result);
+  }
+  expect(decider.resultsLeft()).toBe(0);
+
+  const refused = decider.prepareOutcome(submissionFor("cedar"), decided("cedar"));
+  await expect(refused).rejects.toBeInstanceOf(ResultJournalFull);
+  await expect(refused).rejects.toMatchObject({ capacity: 2 });
+
+  await results.forget(results.finished());
+  await expect(decider.prepareOutcome(submissionFor("cedar"), decided("cedar"))).resolves.toBeUndefined();
 });

@@ -29,7 +29,7 @@ export class ContainerTimeline {
     // Each part brings its own newest `limit`, so the newest `limit` of them all are among these.
     const entries: ContainerTimelineEntry[] = [
       ...this.incidents
-        .list({ hostId, containerName, limit }, limit)
+        .list({ hostId, containerName, limit, byDetection: true }, limit)
         .map((incident) => ({ kind: TIMELINE_ENTRY.incident, at: incident.detectedAt, incident })),
       ...jobViews(this.databaseHandle, asked, limit, JOB_ENDED_OR_ASKED).map((job) => ({
         kind: TIMELINE_ENTRY.job,

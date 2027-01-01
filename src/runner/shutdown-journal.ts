@@ -33,6 +33,26 @@ type Store = Pick<DockerClient, "volumes" | "createVolume" | "removeVolume"> & P
 const UNTOUCHED_OPERATION = /^job:[^:]+:(start|stop|restart|pause|unpause|update)$/;
 
 /** What turns a runner away as it starts: operations interrupted part-way, each one for a person to look at first. */
+/** A record as it was shown to the person who clears it: exactly what their clearing may let go of. */
+export type ShownRecord = Pick<ShutdownRecord, "id" | "operation" | "target" | "step">;
+
+/** What was shown is not what holds the runner back now: nothing is cleared. */
+export class ShownRecordsChanged extends Error {
+  constructor() {
+    super(RUNNER_MESSAGES.recoveryChanged);
+  }
+}
+
+/** Clearing that stopped part-way: what it did let go of, for the audit, and why it stopped. */
+export class ClearingIncomplete extends Error {
+  constructor(
+    readonly cleared: readonly ShutdownRecord[],
+    cause: unknown,
+  ) {
+    super(RUNNER_MESSAGES.recoveryClearStopped(cleared.length, describeError(cause)));
+  }
+}
+
 export class RecoveryNeeded extends Error {
   constructor(
     readonly records: readonly ShutdownRecord[],
@@ -144,19 +164,38 @@ export class ShutdownJournal {
   }
 
   /**
-   * Give up on what was interrupted, because a person has looked and said so: each record is dropped and the
-   * runner may start. Nothing is undone or re-applied — the record is a note that something was in flight, so
-   * dropping it only says "I have checked". Returns what it let go of.
+   * Give up on what was interrupted, because a person has looked and said so: exactly the records they were shown,
+   * and only as they were shown. One that has moved on since, or gone, or a shown list that is no longer what blocks,
+   * clears nothing: they look again. Nothing is undone or re-applied; the record is a note that something was in
+   * flight, so dropping it only says "I have checked". Each is let go as an action that ends is: its end written down
+   * first, then what came before it removed, so one cut off part-way still reads as done and never as admitted.
+   * Returns what it let go of.
    */
-  async clearBlocking(): Promise<ShutdownRecord[]> {
-    const pending = await this.blocking();
-    for (const record of pending) {
-      const volumes = (await this.store.volumes(LABEL)).filter((volume) =>
-        volume.Name.startsWith(`autoheal-shutdown-${record.id}-`),
-      );
-      for (const volume of volumes) await this.store.removeVolume(volume.Name);
+  async clearBlocking(shown: readonly ShownRecord[]): Promise<ShutdownRecord[]> {
+    const now = new Map((await this.blocking()).map((record) => [record.id, record]));
+    const asShown = shown.map((seen) => {
+      const record = now.get(seen.id);
+      const same =
+        record !== undefined &&
+        record.step === seen.step &&
+        record.operation === seen.operation &&
+        record.target === seen.target;
+      return same ? record : null;
+    });
+    if (asShown.includes(null)) throw new ShownRecordsChanged();
+    const cleared: ShutdownRecord[] = [];
+    for (const record of asShown as ShutdownRecord[]) {
+      try {
+        await this.finish(record);
+      } catch (error) {
+        // Written down as done, its leftovers aside: let go all the same. Not written down: still there.
+        const done = !(await this.pending()).some(({ id }) => id === record.id);
+        if (done) cleared.push(record);
+        throw new ClearingIncomplete(cleared, error);
+      }
+      cleared.push(record);
     }
-    return pending;
+    return cleared;
   }
 
   async run<Result>(
@@ -191,6 +230,12 @@ export class ShutdownJournal {
   /** systemd now owns this host job; it must be followed, never launched again after restart. */
   delegate(jobId: string) {
     return this.phase("delegated", jobId);
+  }
+
+  /** The host jobs handed to systemd whose end is not on record yet: the only ones a restart may still act for. */
+  async handedOver(): Promise<ReadonlySet<string>> {
+    const records = (await this.pending()).filter(isHandedOver);
+    return new Set(records.flatMap(({ reference }) => (reference === null ? [] : [reference])));
   }
 
   async hostLaunchesSettled() {

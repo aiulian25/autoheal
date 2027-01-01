@@ -95,6 +95,7 @@ export interface ContainerJobsDependencies {
     | "containerSummaries"
     | "images"
     | "removeImage"
+    | "inspectImage"
     | "pruneBuildCache"
     | "networks"
     | "createNetwork"
@@ -104,8 +105,7 @@ export interface ContainerJobsDependencies {
     | "volumeSizes"
     | "createVolume"
     | "removeVolume"
-  > &
-    Partial<Pick<DockerClient, "inspectImage">>;
+  >;
   updater: Pick<
     ContainerUpdater,
     "update" | "rollBack" | "edit" | "editRefusal" | "recreate" | "dependentsOf" | "retainedGroupOf"
@@ -209,9 +209,15 @@ function unconfirmedReason(
 
 // How one image's removal went: gone now, gone before its turn, refused by Docker, or failed otherwise.
 const IMAGE_WENT = { removed: "removed", absent: "absent", refused: "refused", failed: "failed" } as const;
+// `moved`: its names that point to another image by now, left on it.
 type ImageWent =
-  | { how: typeof IMAGE_WENT.removed | typeof IMAGE_WENT.absent; steps: ImageRemovalSteps }
-  | { how: typeof IMAGE_WENT.refused | typeof IMAGE_WENT.failed; reason: string; steps: ImageRemovalSteps };
+  | { how: typeof IMAGE_WENT.removed | typeof IMAGE_WENT.absent; steps: ImageRemovalSteps; moved: string[] }
+  | {
+      how: typeof IMAGE_WENT.refused | typeof IMAGE_WENT.failed;
+      reason: string;
+      steps: ImageRemovalSteps;
+      moved: string[];
+    };
 interface ImageRemovals {
   // Docker took the request and the image is no longer on the host: the only ones counted as removed.
   removed: ImageSummary[];
@@ -221,6 +227,8 @@ interface ImageRemovals {
   failed: string[];
   // Docker took the request, yet the image is still listed, or the list could not be read to tell.
   unconfirmed: string[];
+  // Names that came to point to another image before their turn: that image's, left on it.
+  moved: string[];
   // What Docker said it did, added up: names taken off, images and layers deleted.
   docker: { untagged: number; deleted: number };
 }
@@ -240,6 +248,7 @@ const countsOf = (
   refused: removal.refused.length,
   failed: removal.failed.length,
   unconfirmed: removal.unconfirmed.length,
+  moved: removal.moved,
   docker: removal.docker,
   cache,
 });
@@ -556,6 +565,8 @@ export class ContainerJobs {
         // Asked again now that nothing else may change its successor: that may have been started while this waited.
         const besideSuccessor = isParkedContainer(name) ? await this.keptAsideRefusal(name, action) : null;
         if (besideSuccessor !== null) return asJobResult({ succeeded: false, outcome: besideSuccessor });
+        const besideKeptAside = await this.besideKeptAsideRefusal(canonical, action);
+        if (besideKeptAside !== null) return asJobResult({ succeeded: false, outcome: besideKeptAside });
         if (recovery !== null && (action !== JOB_ACTION.rollBack || name !== recovery.owner)) {
           return asJobResult({ succeeded: false, outcome: JOB_OUTCOMES.rollbackPending(recovery.owner) });
         }
@@ -653,6 +664,15 @@ export class ContainerJobs {
     return running ? JOB_OUTCOMES.refusedBesideSuccessor(name, successor) : null;
   }
 
+  // The other way round: a container whose update kept its old one aside is not set running while that old one
+  // runs. Both would write the same data, whichever of the two was started first.
+  private async besideKeptAsideRefusal(name: string, action: ChangingAction): Promise<string | null> {
+    if (isParkedContainer(name) || !KEPT_ASIDE_RUNNING_ACTIONS.has(action)) return null;
+    const keptAside = `${name}${OLD_CONTAINER_SUFFIX}`;
+    const running = (await this.dependencies.docker.inspect(keptAside))?.State.Running === true;
+    return running ? JOB_OUTCOMES.refusedBesideKeptAside(name, keptAside) : null;
+  }
+
   private async affected(name: string, action: ChangingAction) {
     const { docker, updater } = this.dependencies;
     const root = await docker.inspect(name);
@@ -675,6 +695,11 @@ export class ContainerJobs {
           }
         }
       }
+    }
+    // Setting a container running holds the one its update kept aside too, so that neither starts under the other.
+    if (KEPT_ASIDE_RUNNING_ACTIONS.has(action) && !isParkedContainer(canonical)) {
+      const keptAside = `${canonical}${OLD_CONTAINER_SUFFIX}`;
+      identities.push({ name: keptAside, details: await docker.inspect(keptAside) });
     }
     const members = await Promise.all(
       [...group].map(async (member) => ({ name: member, details: await docker.inspect(member) })),
@@ -842,6 +867,7 @@ export class ContainerJobs {
       refused: [],
       failed: [],
       unconfirmed: [],
+      moved: [],
       docker: { untagged: 0, deleted: 0 },
     };
     const taken: { image: ImageSummary; steps: ImageRemovalSteps }[] = [];
@@ -849,6 +875,7 @@ export class ContainerJobs {
       const went = await this.removeImage(image);
       removal.docker.untagged += went.steps.untagged.length;
       removal.docker.deleted += went.steps.deleted.length;
+      removal.moved.push(...went.moved);
       if (went.how === IMAGE_WENT.removed) taken.push({ image, steps: went.steps });
       if (went.how === IMAGE_WENT.absent) removal.absent += 1;
       if (went.how === IMAGE_WENT.refused) removal.refused.push(went.reason);
@@ -874,27 +901,51 @@ export class ContainerJobs {
     }
   }
 
-  // By each of its names, as Docker refuses one with several by its id; one without a name goes by its id. A name
-  // Docker no longer knows is no failure: only an image none of whose names it knew was gone already.
+  /**
+   * By each of its names, as Docker refuses one with several by its id. Docker removes whatever a name points to when
+   * asked, so each name is read first: one that now points to another image (pulled since the list was read) is that
+   * image's, and is left and said. An image with no name of its own left, as when it had none or each moved, goes by
+   * its id. A name Docker no longer knows is no failure: only an image none of whose names it knew was gone already.
+   */
   private async removeImage(image: ImageSummary): Promise<ImageWent> {
     const names = namesOf(image);
-    const references = names.length > 0 ? names : [image.Id];
-    let removedAny = false;
     const steps = noSteps();
-    for (const reference of references) {
+    const moved: string[] = [];
+    let removedAny = false;
+    const remove = async (reference: string): Promise<ImageWent | null> => {
       try {
         const did = await this.dependencies.docker.removeImage(reference);
         steps.untagged.push(...did.untagged);
         steps.deleted.push(...did.deleted);
         removedAny = true;
+        return null;
       } catch (error) {
         const status = error instanceof DockerError ? error.status : null;
-        if (status === HTTP_STATUS.notFound) continue;
+        if (status === HTTP_STATUS.notFound) return null;
         const how = status === HTTP_STATUS.conflict ? IMAGE_WENT.refused : IMAGE_WENT.failed;
-        return { how, reason: `${how} ${reference}: ${errorText(error)}`, steps };
+        return { how, reason: `${how} ${reference}: ${errorText(error)}`, steps, moved };
       }
+    };
+    for (const name of names) {
+      let pointsTo: string | null;
+      try {
+        pointsTo = (await this.dependencies.docker.inspectImage(name))?.Id ?? null;
+      } catch (error) {
+        return { how: IMAGE_WENT.failed, reason: `${IMAGE_WENT.failed} ${name}: ${errorText(error)}`, steps, moved };
+      }
+      if (pointsTo === null) continue;
+      if (pointsTo !== image.Id) {
+        moved.push(name);
+        continue;
+      }
+      const failure = await remove(name);
+      if (failure !== null) return failure;
     }
-    return { how: removedAny ? IMAGE_WENT.removed : IMAGE_WENT.absent, steps };
+    if (moved.length === names.length) {
+      const failure = await remove(image.Id);
+      if (failure !== null) return failure;
+    }
+    return { how: removedAny ? IMAGE_WENT.removed : IMAGE_WENT.absent, steps, moved };
   }
 
   /** Its containers are put on it one by one: one that cannot join does not undo the network. */

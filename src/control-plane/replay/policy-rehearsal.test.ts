@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { API_ROUTES, apiPath, type EnrolledHostView, type HostControlView } from "../../shared/api.js";
+import { MAX_RESTARTS_PER_WINDOW, REPORT_LIMITS } from "../../shared/constants.js";
 import { RUNNER_ROUTES } from "../../shared/protocol.js";
 import type { PolicyRehearsalContext, PolicyRehearsalResult } from "../../shared/recovery-policy-simulator.js";
 import { incidents, jobs, workItems, containerControls, hosts } from "../database/schema.js";
@@ -122,6 +123,82 @@ describe("deterministic recovery policy rehearsal API", () => {
     expect(result.evidence.assumptions.join(" ")).toContain("not an authoritative reconstruction");
     expect((await admin.get(controlPath())).json<HostControlView>().restartDefault).toBe("ask");
   });
+  // FIX-233: a host may protect, and count restarts for, as many containers as it may report.
+  describe("on a host that reports as many names as a host may", () => {
+    const MOST = REPORT_LIMITS.containers;
+    const namesTo = (count: number) => Array.from({ length: count }, (_, index) => `other-${index + 1}`);
+    let enrolled: EnrolledHostView;
+    beforeEach(async () => {
+      enrolled = (await admin.post(API_ROUTES.hosts, { label: "Rehearsal-large" })).json<EnrolledHostView>();
+      hostId = enrolled.host.id;
+    });
+    const reported = (overrides: object) => {
+      return plane.runnerApp.inject({
+        method: "POST",
+        url: RUNNER_ROUTES.heartbeat,
+        headers: { authorization: `Bearer ${runnerTokenOf(enrolled)}` },
+        payload: {
+          ...heartbeatWith({ dryRun: false, containers: [containerSnapshot({ name: "app" })], ...overrides }),
+          maintenanceGeneration: 0,
+        },
+      });
+    };
+    const failureOf = (name: string) => ({ events: [{ kind: "failure", at: plane.clock.now, name }] });
+    const proposedReasons = async (source: "synthetic" | "history", extra = {}) => {
+      const response = await run(source, extra);
+      expect(response.statusCode, response.body).toBe(200);
+      return response.json<PolicyRehearsalResult>().proposed.decisions.map(({ reason }) => reason);
+    };
+    const incidentFor = (containerName: string) =>
+      plane.services.databaseHandle.database
+        .insert(incidents)
+        .values({
+          id: randomUUID(),
+          hostId,
+          containerName,
+          image: "example:1",
+          triggerEvent: "die" as const,
+          status: "resolved" as const,
+          detectedAt: plane.clock.now,
+          createdAt: plane.clock.now,
+          updatedAt: plane.clock.now,
+        })
+        .run();
+
+    it.each([513, MOST])("rehearses with %i protected names, the last of them still protected", async (count) => {
+      const protectedContainers = namesTo(count);
+      expect((await reported({ protectedContainers })).statusCode).toBe(200);
+
+      expect(await proposedReasons("synthetic")).toEqual(["allowed"]);
+      expect(await proposedReasons("synthetic", failureOf(protectedContainers.at(-1)!))).toEqual(["protected"]);
+    });
+
+    it.each([513, MOST])("rehearses with %i restart counters, the last of them still used up", async (count) => {
+      const names = namesTo(count);
+      const restartBudget = Object.fromEntries(names.map((name) => [name, 0]));
+      restartBudget[names.at(-1)!] = MAX_RESTARTS_PER_WINDOW;
+      expect((await reported({ restartBudget })).statusCode).toBe(200);
+
+      expect(await proposedReasons("synthetic")).toEqual(["allowed"]);
+      expect(await proposedReasons("synthetic", failureOf(names.at(-1)!))).toEqual(["restart-budget"]);
+      expect(await proposedReasons("synthetic", failureOf(names[0]!))).toEqual(["allowed"]);
+    });
+
+    it("rehearses past incidents with every protected name too", async () => {
+      const protectedContainers = namesTo(MOST);
+      expect((await reported({ protectedContainers })).statusCode).toBe(200);
+      incidentFor(protectedContainers.at(-1)!);
+
+      expect(await proposedReasons("history")).toEqual(["protected"]);
+    });
+
+    it("takes no report of one name more: there is nothing longer to rehearse", async () => {
+      expect((await reported({ protectedContainers: namesTo(MOST + 1) })).statusCode).toBe(400);
+      const restartBudget = Object.fromEntries(namesTo(MOST + 1).map((name) => [name, 0]));
+      expect((await reported({ restartBudget })).statusCode).toBe(400);
+    });
+  });
+
   it("preserves configured protections and explicit rules for names absent from current inventory", async () => {
     plane.services.databaseHandle.database
       .update(hosts)

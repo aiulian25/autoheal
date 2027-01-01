@@ -5,6 +5,7 @@ import {
   DISTRIBUTION_ORIGINS,
   DNF_DISTRIBUTION_REPOSITORIES,
   HELD_PACKAGE_KINDS,
+  HALF_INSTALLED_TEXT,
   HOST_PACKAGES,
   KERNEL_PACKAGE_PREFIXES,
   ORIGIN_LABEL_SEPARATOR,
@@ -35,6 +36,7 @@ export interface PackagePlan {
   // What nothing needs any more; removing it is always a person's call.
   removable: PackageCheck["removable"];
   // dnf's word that a reboot is needed; apt hosts say so in their own files.
+  repair?: string | null;
   rebootRequired: boolean;
   // Security fixes nothing holds back: Autoheal installs them in the host's window.
   automatic: string[];
@@ -130,12 +132,21 @@ export function assess(update: PackageUpdate, keepsData: (name: string) => boole
  * ponytail: dnf-automatic set to install everything still shows the rest as waiting for a person, as the guide and
  * the host's page say; read its upgrade_type if that is ever to be told apart.
  */
+/** Of the half-installed packages, those of the kernel the next boot starts: each carries its release in its name. */
+export function bootKernelPackages(affected: readonly string[], bootKernel: string | null): string[] {
+  if (bootKernel === null || bootKernel === "") return [];
+  return affected.filter((name) => name.includes(bootKernel));
+}
+
+// `bootKernel`: the kernel the next boot starts, the newest installed: the one waiting, else the one running.
 export function planFor(
   check: PackageCheck,
   facts: PackageFacts | null,
   securityInWindow: boolean,
   keepsData: (name: string) => boolean,
+  bootKernel: string | null = facts?.kernelWaiting ?? null,
 ): PackagePlan {
+  const affected = check.affectedPackages ?? [];
   const packages = check.upgradable.map((update) => assess(update, keepsData));
   const unattendedOn = facts?.unattendedUpgrades === true;
   const mayInstall = facts?.setting === HOST_PACKAGES.apply && securityInWindow && !unattendedOn;
@@ -150,8 +161,15 @@ export function planFor(
   const handled = new Set([...unattended, ...automatic]);
   return {
     packages,
-    keptBack: check.keptBack.map((update) => assess(update, keepsData)),
+    // Not offered by the package manager, for whatever reason: what only a full upgrade would install, and what it
+    // lists as newer though neither would. Seen beside the rest, never installed from here.
+    keptBack: [...check.keptBack, ...(check.listedOnly ?? [])].map((update) => assess(update, keepsData)),
     removable: check.removable,
+    ...(check.auditUnknown
+      ? { repair: null }
+      : check.needsRepair
+        ? { repair: HALF_INSTALLED_TEXT.task(affected, bootKernelPackages(affected, bootKernel), bootKernel) }
+        : {}),
     rebootRequired: check.rebootRequired === true,
     automatic,
     unattended,

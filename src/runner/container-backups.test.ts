@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
+  STACK_OUTCOMES,
   COMPOSE_DEPENDS_ON_LABEL,
   COMPOSE_PROJECT_LABEL,
   COMPOSE_SERVICE_LABEL,
@@ -17,7 +18,7 @@ import {
   type BackupJobDetails,
   type BackupManifest,
 } from "../shared/container-backups.js";
-import type { Readable, Writable } from "node:stream";
+import { Writable, type Readable } from "node:stream";
 import { manifestSeal } from "./backup-manifest-seal.js";
 import { ContainerBackups, type ContainerBackupsDependencies } from "./container-backups.js";
 import { OperationCoordinator } from "./operation-coordinator.js";
@@ -54,8 +55,11 @@ function setup(
     answers = {},
     dryRun = false,
     faults = {},
+    stacks = null,
   }: {
     sizes?: (number | null)[];
+    // What reads a stack's Compose files; none, as on a runner from before, unless a test gives one.
+    stacks?: { answer: (request: { project: string }) => Promise<unknown> } | null;
     free?: number;
     answers?: Record<string, Handler>;
     dryRun?: boolean;
@@ -220,7 +224,7 @@ function setup(
   const told: string[] = [];
   const backups = new ContainerBackups({
     docker,
-    stacks: null,
+    stacks,
     guard,
     settings: { protectedContainers: new Set(["guarded"]), selfContainerName: "autoheal", dryRun },
     helperImage: async () => "sha256:self",
@@ -534,7 +538,11 @@ describe("backing up", () => {
         mounts: [{ type: "bind", source: "/srv/pg", target: "/data" }],
       },
     });
-    const { succeeded } = await backUp(context, { target: { container: null, stack: "wiki" } });
+    // This stand-in has no reader of Compose files: its data alone, as a person may choose.
+    const { succeeded } = await backUp(context, {
+      target: { container: null, stack: "wiki" },
+      withoutComposeFiles: true,
+    });
     expect(succeeded).toBe(true);
     const order = (event: string) => context.events.indexOf(event);
     expect(order("stop web")).toBeLessThan(order("dump db"));
@@ -547,10 +555,152 @@ describe("backing up", () => {
       web: { project: "s", service: "web", dependsOn: "cache", mounts: [FOLDER] },
       cache: { project: "s", service: "cache", mounts: [{ type: "bind", source: "/srv/cache", target: "/c" }] },
     });
-    await backUp(context, { target: { container: null, stack: "s" } });
+    await backUp(context, { target: { container: null, stack: "s" }, withoutComposeFiles: true });
     const order = (event: string) => context.events.indexOf(event);
     expect(order("stop web")).toBeLessThan(order("stop cache"));
     expect(order("start cache")).toBeLessThan(order("start web"));
+  });
+});
+
+// FIX-239: what the dialog says a backup saves of its Compose files is what it saves, or the person says otherwise.
+describe("a stack's Compose file and .env", () => {
+  const WIKI = {
+    web: { project: "wiki", service: "web", mounts: [FOLDER] },
+  };
+  const COMPOSE = { path: "/srv/wiki/docker-compose.yml", kind: "compose", text: "services: {}\n" };
+  const ENV = { path: "/srv/wiki/.env", kind: "env", text: "TOKEN=x\n" };
+  const reading = (answer: () => Promise<unknown>) => ({ answer: () => answer() });
+  const readable = reading(async () => ({ error: null, files: { files: [COMPOSE, ENV] } }));
+  const filesOff = reading(async () => ({ error: STACK_OUTCOMES.filesOff, files: null }));
+  const throwing = reading(async () => Promise.reject(new Error("the host's session dropped")));
+  const partial = reading(async () => ({ error: null, files: { files: [{ ...COMPOSE, text: null }, ENV] } }));
+  const noEnv = reading(async () => ({ error: null, files: { files: [COMPOSE, { ...ENV, text: null }] } }));
+  const target = { container: null, stack: "wiki" };
+  const previewOf = async (stacks: ReturnType<typeof reading>) =>
+    (
+      await setup(WIKI, { stacks }).backups.answer({
+        id: "1",
+        kind: "preview",
+        target,
+        directory: job().directory,
+        hostId: HOST,
+      })
+    ).preview!;
+
+  it("are promised in the preview where they can all be read", async () => {
+    expect(await previewOf(readable)).toMatchObject({ savesSettings: true, settingsUnavailable: null });
+  });
+
+  it.each([
+    ["files are off on this host", filesOff, STACK_OUTCOMES.filesOff],
+    ["reading them fails", throwing, "the host's session dropped"],
+    ["its Compose file cannot be read", partial, BACKUP_TEXT.composeIncomplete("wiki")],
+  ])("are not promised where %s, and the preview says why", async (_when, stacks, why) => {
+    const preview = await previewOf(stacks);
+    expect(preview.savesSettings).toBe(false);
+    expect(preview.settingsUnavailable).toContain(why);
+  });
+
+  it("are promised and saved where the stack has no .env, as many have none", async () => {
+    expect(await previewOf(noEnv)).toMatchObject({ savesSettings: true, settingsUnavailable: null });
+    const context = setup(WIKI, { stacks: noEnv });
+    expect((await backUp(context, { target })).succeeded).toBe(true);
+    expect(context.events).toContain("store");
+  });
+
+  it("are saved, both of them, where they can be read", async () => {
+    const context = setup(WIKI, { stacks: readable });
+    const { succeeded } = await backUp(context, { target });
+    expect(succeeded).toBe(true);
+    expect(context.events.filter((event) => event === "store")).toHaveLength(1);
+  });
+
+  it.each([
+    ["files are off on this host", filesOff],
+    ["reading them fails", throwing],
+    ["its Compose file cannot be read", partial],
+  ])("refuse a backup before anything stops where %s, though the preview said otherwise", async (_when, stacks) => {
+    const context = setup(WIKI, { stacks });
+    const { succeeded, outcome } = await backUp(context, { target });
+    expect(succeeded).toBe(false);
+    expect(outcome).toContain("Its Compose file and .env cannot be saved");
+    expect(context.events.some((event) => event.startsWith("stop "))).toBe(false);
+    expect(context.events).not.toContain("capture");
+  });
+
+  it("let its data alone be saved where a person said so, the backup then saying it has none", async () => {
+    const context = setup(WIKI, { stacks: filesOff });
+    const { succeeded } = await backUp(context, { target, withoutComposeFiles: true });
+    expect(succeeded).toBe(true);
+    expect(context.events).toContain("capture");
+    expect(context.events).not.toContain("store");
+  });
+});
+
+// FIX-241: Docker's stream hands the helper's answer over in pieces, which may fall inside a character.
+describe("the helper's answer, in whatever pieces it arrives", () => {
+  const LEFT_OUT = "/srv/café";
+  // Its answer, cut in two at `at`, with a line of progress first or not, and its last newline or not.
+  const listedWith = async (at: (bytes: Buffer) => number, { progress = false, newline = true } = {}) => {
+    const context = setup(
+      { app: APP },
+      {
+        answers: {
+          [COPY_COMMAND.list]: () => ({
+            manifests: [{ manifest: { ...manifest(), leftOut: [LEFT_OUT] }, sizeBytes: 1 }],
+          }),
+        },
+      },
+    );
+    const plain = context.docker.streamCommand;
+    context.docker.streamCommand = async (
+      reference: string,
+      command: readonly string[],
+      options: { output: Writable },
+    ) => {
+      const whole: Buffer[] = [];
+      const collecting = new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          whole.push(chunk);
+          done();
+        },
+      });
+      const result = await plain(reference, command, { ...options, output: collecting });
+      let bytes = Buffer.concat(whole);
+      if (progress) bytes = Buffer.concat([Buffer.from(`${JSON.stringify({ copied: 1 })}\n`), bytes]);
+      if (!newline) bytes = bytes.subarray(0, bytes.length - 1);
+      const cut = Math.min(at(bytes), bytes.length);
+      options.output.write(bytes.subarray(0, cut));
+      options.output.end(bytes.subarray(cut));
+      return result;
+    };
+    const answer = await context.backups.answer({
+      id: "r",
+      kind: "list",
+      target: { container: "app", stack: null },
+      directory: "/var/backups/autoheal",
+      hostId: HOST,
+    });
+    return answer.backups?.[0]?.leftOut;
+  };
+
+  it("reads the same answer wherever it is cut, inside the last character of a path too", async () => {
+    const whole = Buffer.byteLength(
+      `${JSON.stringify({ ok: true, manifests: [{ manifest: { ...manifest(), leftOut: [LEFT_OUT] }, sizeBytes: 1 }] })}\n`,
+    );
+    for (let at = 1; at < whole; at += 1) {
+      expect(await listedWith(() => at), `cut at byte ${at}`).toEqual([LEFT_OUT]);
+    }
+  });
+
+  it.each([
+    ["after a line of progress", { progress: true }],
+    ["with no newline at its end", { newline: false }],
+    ["both", { progress: true, newline: false }],
+  ])("reads it %s, cut inside its last character", async (_how, shape) => {
+    // Between the two bytes of its é.
+    const insideE = (bytes: Buffer) => bytes.indexOf(Buffer.from("é")) + 1;
+    expect(await listedWith(insideE, shape)).toEqual([LEFT_OUT]);
   });
 });
 
@@ -2378,6 +2528,136 @@ describe("after a crash", () => {
       expect(startsOf(context)).toEqual([]);
       expect(context.backups.isBlocked("app")).toBe(true);
       expect([...context.volumes.keys()].sort()).toEqual(["one", "other"]);
+    });
+
+    // FIX-075: a record that says nothing of what it held may hold anything a backup stopped.
+    const UNREADABLE = { [CONTAINER_BACKUP.journalLabel]: "1", [CONTAINER_BACKUP.journalRecord]: "{ cut short" };
+    const backupOfApp = record({ id: "backup", kind: "backup", phase: "stopped" });
+
+    it.each(orders)(
+      "starts nothing beside an unreadable record with no earlier revision, then once it is gone, found %s",
+      async (order) => {
+        const context = setup({ app: { ...APP, running: false } });
+        leftBehind(context, order, [
+          [volumeOf("restore", 5), UNREADABLE],
+          [volumeOf("backup", 0), backupOfApp],
+        ]);
+
+        await context.backups.recover();
+
+        expect(startsOf(context)).toEqual([]);
+        expect(context.backups.isBlocked("app")).toBe(true);
+        expect(journalVolumes(context)).toEqual([volumeOf("backup", 0), volumeOf("restore", 5)]);
+
+        // A person looked, and removed the record nothing could be read from.
+        context.volumes.delete(volumeOf("restore", 5));
+        const runner = startedAgain(context);
+        await runner.recover();
+
+        expect(startsOf(context)).toEqual(["start app"]);
+        expect(runner.isBlocked("app")).toBe(false);
+        expect(journalVolumes(context)).toEqual([]);
+      },
+    );
+
+    it.each(orders)("starts nothing beside a record whose volume no name explains, found %s", async (order) => {
+      const context = setup({ app: { ...APP, running: false } });
+      leftBehind(context, order, [
+        ["a-volume-with-the-label-and-no-record", UNREADABLE],
+        [volumeOf("backup", 0), backupOfApp],
+      ]);
+
+      await context.backups.recover();
+
+      expect(startsOf(context)).toEqual([]);
+      expect(context.backups.isBlocked("app")).toBe(true);
+      expect(context.volumes.has(volumeOf("backup", 0))).toBe(true);
+      expect(context.volumes.has("a-volume-with-the-label-and-no-record")).toBe(true);
+    });
+
+    it.each(orders)(
+      "still starts what an independent record stopped beside two that disagree, found %s",
+      async (order) => {
+        const context = setup({ app: { ...APP, running: false }, idle: { ...APP, running: false } });
+        leftBehind(context, order, [
+          ["one", record({ revision: 1 })],
+          ["other", record({ revision: 1, phase: "writing" })],
+          [
+            volumeOf("backup", 0),
+            record({ id: "backup", kind: "backup", stopped: [{ id: "id-idle", name: "idle", policy: null }] }),
+          ],
+        ]);
+
+        await context.backups.recover();
+
+        expect(startsOf(context)).toEqual(["start idle"]);
+        expect(context.backups.isBlocked("app")).toBe(true);
+        expect(context.volumes.has("one")).toBe(true);
+        expect(context.volumes.has("other")).toBe(true);
+      },
+    );
+
+    describe("a restore of less than an interrupted one held", () => {
+      const OTHER_FOLDER = { type: "bind" as const, source: "/srv/b", target: "/config" };
+      const BOTH = { app: { ...APP, running: false }, b: { mounts: [OTHER_FOLDER], running: false } };
+      const interrupted = (over: Record<string, unknown> = {}) =>
+        record({
+          id: "old",
+          phase: "writing",
+          stopped: [...APP_STOPPED, { id: "id-b", name: "b", policy: null }],
+          held: ["app", "b"],
+          ...over,
+        });
+
+      it("is refused, starts nothing and keeps the hold through another start", async () => {
+        const context = setup(BOTH, { answers: readable() });
+        context.volumes.set(volumeOf("old", 0), interrupted());
+        await context.backups.recover();
+
+        const { succeeded, outcome } = await restore(context);
+
+        expect(succeeded).toBe(false);
+        expect(outcome).toContain("also holds b");
+        expect(startsOf(context)).toEqual([]);
+        expect(journalVolumes(context)).toEqual([volumeOf("old", 0)]);
+        const runner = startedAgain(context);
+        await runner.recover();
+        expect(runner.isBlocked("app")).toBe(true);
+        expect(runner.isBlocked("b")).toBe(true);
+        expect(startsOf(context)).toEqual([]);
+      });
+
+      it("is refused where the interrupted one wrote somewhere this one does not", async () => {
+        const context = setup({ app: { ...APP, running: false } }, { answers: readable() });
+        context.volumes.set(
+          volumeOf("old", 0),
+          interrupted({ stopped: APP_STOPPED, held: ["app"], mounts: ["/srv/app", "/srv/elsewhere"] }),
+        );
+        await context.backups.recover();
+
+        const { succeeded, outcome } = await restore(context);
+
+        expect(succeeded).toBe(false);
+        expect(outcome).toContain("also holds app");
+        expect(startsOf(context)).toEqual([]);
+        expect(journalVolumes(context)).toEqual([volumeOf("old", 0)]);
+      });
+
+      it("goes ahead where it puts back all the interrupted one held, and starts each once", async () => {
+        const context = setup({ app: { ...APP, running: false } }, { answers: readable() });
+        context.volumes.set(
+          volumeOf("old", 0),
+          interrupted({ stopped: APP_STOPPED, held: ["app"], mounts: ["/srv/app"] }),
+        );
+        await context.backups.recover();
+
+        const { succeeded } = await restore(context);
+
+        expect(succeeded).toBe(true);
+        expect(startsOf(context)).toEqual(["start app"]);
+        expect(context.backups.isBlocked("app")).toBe(false);
+        expect(journalVolumes(context)).toEqual([]);
+      });
     });
 
     it("fails rather than start with its records unread", async () => {

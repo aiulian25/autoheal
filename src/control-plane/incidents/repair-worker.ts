@@ -329,15 +329,20 @@ export class RepairWorker {
     if (report === null) {
       return { plan: null, reason: REPAIR_TEXT.noReport };
     }
-    const { systemPrompt } = composeSystemPrompt(runbooks.instructionsFor(report), REPAIR_SYSTEM_PROMPT);
+    const instructions = runbooks.instructionsFor(report);
     const tried = incidents.find(incident.id).outcome ?? "";
-    const sections = [...incidents.evidenceOf(incident.id), REPAIR_TEXT.tried(tried), REPAIR_TEXT.offered(offered)];
+    const evidence = incidents.evidenceOf(incident.id);
+    // What was tried and what may be done now: without them the answer cannot be a plan, so they are never what is
+    // left out to make room.
+    const essential = [REPAIR_TEXT.tried(tried), REPAIR_TEXT.offered(offered)];
     try {
       const { content, thinking } = await models.askFor(
         incident.hostId,
         PRIORITY_LIVE,
         (server, signal) => {
-          const { userPrompt } = buildPrompt(report, server.client.contextTokens, systemPrompt, sections);
+          const { contextTokens } = server.client;
+          const { systemPrompt } = composeSystemPrompt(instructions, REPAIR_SYSTEM_PROMPT, contextTokens);
+          const { userPrompt } = buildPrompt(report, contextTokens, systemPrompt, evidence, essential);
           return server.client.chat(systemPrompt, userPrompt, signal, REPAIR_JSON_SCHEMA);
         },
         (from, reason) => incidents.addEvent(incident.id, TRACE.serverFellBack, { from, reason }),

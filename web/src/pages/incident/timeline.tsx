@@ -8,6 +8,7 @@ import {
   INCIDENT_STATUS,
   VERDICT_DRY_RUN,
   VERDICT_FIXED,
+  MILLISECONDS_PER_DAY,
   MILLISECONDS_PER_SECOND,
   TRACE,
   TRIGGER_DIE,
@@ -21,6 +22,7 @@ import { duration } from "../../format.js";
 import { REPAIR_STATE, repairOf, type RepairState, type RepairView } from "../../incident-steps.js";
 import { api } from "../../api-client.js";
 import {
+  DELIVERY_RETENTION_MILLISECONDS,
   DELIVERY_STATUSES,
   type DeliveryStatus,
   type NotificationInbox,
@@ -274,10 +276,14 @@ function RepairStep({ incident }: { incident: IncidentDetailView }) {
   );
 }
 
+const DELIVERY_RETENTION_DAYS = DELIVERY_RETENTION_MILLISECONDS / MILLISECONDS_PER_DAY;
+
 // What became of an incident's alerts, a line for each outcome its records hold, the channels by name.
-function alertLines(inbox: NotificationInbox): string[] {
+function alertLines(inbox: NotificationInbox, detectedAt: number): string[] {
   const deliveries = inbox.events.flatMap((event) => event.deliveries);
-  if (deliveries.length === 0) return [text.alerts.none];
+  const outlivedItsRecords = Date.now() - detectedAt > DELIVERY_RETENTION_MILLISECONDS;
+  if (deliveries.length === 0 && outlivedItsRecords) return [text.alerts.recordsGone(DELIVERY_RETENTION_DAYS)];
+  if (deliveries.length === 0) return [text.alerts.noRecord];
   const channelsWith = (status: DeliveryStatus) => [
     ...new Set(deliveries.filter((delivery) => delivery.status === status).map(({ channel }) => channel)),
   ];
@@ -297,8 +303,8 @@ function alertLines(inbox: NotificationInbox): string[] {
 }
 
 // Nothing while its records are read; that they could not be, when so.
-function alertsSaid(inbox: NotificationInbox | undefined, error: unknown): string[] {
-  if (inbox !== undefined) return alertLines(inbox);
+function alertsSaid(inbox: NotificationInbox | undefined, error: unknown, detectedAt: number): string[] {
+  if (inbox !== undefined) return alertLines(inbox, detectedAt);
   return error === null ? [] : [text.alerts.unknown];
 }
 
@@ -328,7 +334,7 @@ function PersonStep({ incident }: { incident: IncidentDetailView }) {
     return null;
   }
   const waited = duration((Date.now() - incident.detectedAt) / MILLISECONDS_PER_SECOND);
-  const lines = alertsSaid(alerts.data, alerts.error);
+  const lines = alertsSaid(alerts.data, alerts.error, incident.detectedAt);
   return (
     <Step marker="warning" title={text.waitingFor(waited)}>
       {lines.map((line) => (

@@ -147,6 +147,43 @@ describe("where a check may reach", () => {
   });
 });
 
+// FIX-263: a name with addresses in two reaches is checked by those in the reach chosen, and only those.
+describe("a name with a private IPv4 and a global IPv6 address", () => {
+  const BOTH = [
+    { address: "192.168.10.5", family: 4 },
+    { address: "2001:db8::10", family: 6 },
+  ];
+  const allowed = (scope: ProbeBody["scope"]) =>
+    destinationAllowed(bodyWith(web("http://nas.example.test/"), { scope }));
+
+  it.each([
+    [PROBE_SCOPE.localNetwork, true],
+    [PROBE_SCOPE.internet, true],
+    [PROBE_SCOPE.thisMachine, false],
+  ])("is kept for %s: %s", async (scope, kept) => {
+    lookups.answer = BOTH;
+    expect(await allowed(scope)).toBe(kept);
+  });
+
+  it("is still refused with an address no check may reach among them, under every reach", async () => {
+    lookups.answer = [...BOTH, { address: "169.254.169.254", family: 4 }];
+    for (const scope of Object.values(PROBE_SCOPE)) expect(await allowed(scope)).toBe(false);
+  });
+
+  it("connects to the address within the chosen reach, not the other", async () => {
+    const port = await listening(createServer((_request, response) => response.writeHead(200).end()));
+    lookups.answer = [
+      { address: "2001:db8::10", family: 6 },
+      { address: "127.0.0.1", family: 4 },
+    ];
+    const result = await runCheck(
+      bodyWith(web(`http://nas.example.test:${port}/`), { scope: PROBE_SCOPE.thisMachine }),
+      never,
+    );
+    expect(result).toMatchObject({ ok: true, problem: null });
+  });
+});
+
 describe("one check of a local service", () => {
   it("passes on the status asked for, and measures it", async () => {
     const { port } = await webServer(204);

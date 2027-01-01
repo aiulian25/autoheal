@@ -110,13 +110,24 @@ export const POWER_TEXT = {
   cancel: "Cancel",
   confirm: {
     rebootTitle: (label: string) => `Reboot ${label} now?`,
-    rebootMeans: (containers: number) =>
-      `Its ${containers} containers stop and start again with it. Autoheal follows it back.`,
+    rebootMeans: (containers: number) => `Its ${containers} containers stop. Some may need help restarting.`,
     shutdownTitle: (label: string) => `Shut ${label} down?`,
     shutdownMeans: "It stays off until someone powers it on.",
     // The machine the dashboard itself runs on.
-    dashboardToo: "The dashboard goes down with it, and is back when it is.",
+    dashboardToo: "The dashboard will go offline. Confirm independent access in case it cannot restart.",
     go: { reboot: "Reboot now", shutdown: "Shut down" },
+  },
+  // The reboot refused over the host's packages, offered again once what that risks is said.
+  anyway: {
+    title: (label: string) => `${label}'s packages are not in order. Reboot anyway?`,
+    halfInstalled: (packages: readonly string[]) =>
+      packages.length > 0 ? `Half-installed: ${packages.join(", ")}.` : "dpkg says packages are half-installed.",
+    unverified: "Its packages changed since they were last checked, and are not verified.",
+    kernel: (packages: readonly string[], kernel: string) =>
+      `${packages.join(", ")} ${packages.length === 1 ? "belongs" : "belong"} to kernel ${kernel}, which this reboot starts: it may come up without ${packages.length === 1 ? "it" : "them"}, a driver perhaps, and what needs it may not start.`,
+    terminal:
+      "Repair cannot install what is missing: if it fails, install what its error names from a terminal on the host first. A reboot still waits while dpkg is at work.",
+    go: "Reboot anyway",
   },
   title: {
     reboot: (label: string) => `Rebooting ${label}`,

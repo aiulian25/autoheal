@@ -19,27 +19,26 @@ import { Installing } from "./add-container/installing.js";
 
 const text = TEXT.addContainer;
 
-// A spec, whole: checks are of one spec as it stands, and of no other.
-const keyOf = (spec: InstallSpec) => JSON.stringify(spec);
-
 /** Puts a new app on a host: one box, then one screen with everything already filled in. */
 export function AddContainer({ host }: { host: HostView }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<InstallDraft | null>(null);
   const [checks, setChecks] = useState<InstallCheck[]>([]);
-  // The spec last sent to be checked, or last drafted: an answer for any other came too late and is not taken.
-  const asked = useRef<string | null>(null);
-  const answered = (spec: InstallSpec, answer: InstallCheck[]) => {
-    if (keyOf(spec) === asked.current) setChecks(answer);
+  // Which asking the checks on the screen must be of: counted up at every draft, edit and close. An answer to an
+  // earlier one came too late and is not taken, though it is for the very same spec: a choice made, undone and made
+  // again is three askings, and only the last one's answer says whether it may be installed.
+  const asking = useRef(0);
+  const answered = (askedAs: number, answer: InstallCheck[]) => {
+    if (askedAs === asking.current) setChecks(answer);
   };
   // Which opening of the dialog this is. An answer asked for in an earlier one is late: it is not shown in this one.
   const opening = useRef(0);
   const drafted = (answer: InstallAnswer, askedIn: number) => {
     if (answer.draft === null || askedIn !== opening.current) return;
-    asked.current = keyOf(answer.draft.spec);
+    asking.current += 1;
     setDraft(answer.draft);
-    answered(answer.draft.spec, answer.checks);
+    answered(asking.current, answer.checks);
   };
   // An install the host has accepted, with the draft it was asked from: kept together, so its progress is never
   // shown beside another draft, or beside none.
@@ -54,7 +53,7 @@ export function AddContainer({ host }: { host: HostView }) {
     setOpen(false);
     setDraft(null);
     setChecks([]);
-    asked.current = null;
+    asking.current += 1;
     setInstalling(null);
     setOwn(null);
   };
@@ -69,11 +68,11 @@ export function AddContainer({ host }: { host: HostView }) {
     },
   });
   const check = useMutation({
-    mutationFn: (spec: InstallSpec) =>
+    mutationFn: ({ spec }: { spec: InstallSpec; askedAs: number }) =>
       api<InstallAnswer>("POST", apiPath(API_ROUTES.hostInstallCheck, { hostId: host.id }), { spec }),
-    onSuccess: (answer, spec) => answered(spec, answer.checks),
+    onSuccess: (answer, { askedAs }) => answered(askedAs, answer.checks),
     // Not checked is not checked: what was shown before is for an earlier edit.
-    onError: (_error, spec) => answered(spec, []),
+    onError: (_error, { askedAs }) => answered(askedAs, []),
   });
   // An install accepted after the dialog was closed is still running on the host: it is kept, with its own draft,
   // and the next opening shows its progress. Asking again would install it twice.
@@ -95,9 +94,11 @@ export function AddContainer({ host }: { host: HostView }) {
   });
   const changed = (spec: InstallSpec) => {
     if (draft === null) return;
-    asked.current = keyOf(spec);
+    asking.current += 1;
     setDraft({ ...draft, spec });
-    check.mutate(spec);
+    // What was shown is of the spec before this edit: gone until this one is answered.
+    setChecks([]);
+    check.mutate({ spec, askedAs: asking.current });
   };
   // Fixed for what this render shows: a search left behind by a closed opening still answers with that opening's.
   const askedIn = opening.current;

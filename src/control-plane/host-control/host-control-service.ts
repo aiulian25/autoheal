@@ -45,7 +45,7 @@ import type { DatabaseHandle } from "../database/connection.js";
 import { checkpointExceptions, containerControls, hosts, ignoredVersions, jobs } from "../database/schema.js";
 import { DomainError } from "../domain-error.js";
 import type { HostRow } from "../hosts/hosts-service.js";
-import { insideWindow } from "../host-packages/host-packages-service.js";
+import { insideWindow, windowReadsOpenFrom } from "../host-packages/host-packages-service.js";
 import type { InventoryService } from "../inventory/inventory-service.js";
 import { jobViews } from "../jobs/job-views.js";
 import type { JobsService } from "../jobs/jobs-service.js";
@@ -280,9 +280,11 @@ export class HostControlService {
     const doneAt = this.lastScheduledDoneAt(hostId);
     const window = cleanupWindowAt(cleanup, doneAt, timeZone, settings, now);
     if (window === null) return null;
-    if (window.opensAt > now) return window.opensAt;
-    const attemptAt = this.nextAttemptAt(hostId, window, now);
-    if (attemptAt !== null) return attemptAt;
+    const attemptAt = window.opensAt > now ? window.opensAt : this.nextAttemptAt(hostId, window, now);
+    // What the scheduler waits for too: the host's clock reading inside the window. Where a clock change repeats part
+    // of the window, a try due between its two readings waits for the second one's opening.
+    const eligibleAt = attemptAt === null ? null : windowReadsOpenFrom(settings, timeZone, attemptAt, window.closesAt);
+    if (eligibleAt !== null) return eligibleAt;
     return cleanupWindowAt(cleanup, doneAt, timeZone, settings, window.closesAt)?.opensAt ?? null;
   }
 
