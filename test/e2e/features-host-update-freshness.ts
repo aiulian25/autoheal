@@ -21,10 +21,12 @@ const changesHost = (action: JobAction) => isChangingPackageAction(action) || ac
 
 /**
  * A newer version of a package already offered, put in the fixture host's own offline Debian repository without
- * touching what is installed: a new candidate, as a mirror would publish it.
+ * touching what is installed: a new candidate, as a mirror would publish it. A docker exec can run with umask 000,
+ * and dpkg-deb refuses a package folder anyone may write to.
  */
 const PUBLISH_ROUTINE_1_2 = [
   "set -eu",
+  "umask 022",
   "tree=/tmp/fresh/autoheal-routine-1.2",
   'mkdir -p "$tree/DEBIAN" "$tree/usr/share/autoheal-routine"',
   'echo 1.2 > "$tree/usr/share/autoheal-routine/version"',

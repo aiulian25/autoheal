@@ -10,7 +10,15 @@ import { engineSocket } from "../support/engine-socket.js";
 import { ShutdownJournal } from "../../src/runner/shutdown-journal.js";
 import { totpStep } from "../../src/control-plane/auth/totp.js";
 import { API_ROUTES, TASK_FILTERS, TASK_QUERY, type HostPackagesView, type HostView } from "../../src/shared/api.js";
-import { BRAND_ASSETS, HOST_STATE, HTTP_STATUS, OLD_CONTAINER_SUFFIX, REGISTRY } from "../../src/shared/constants.js";
+import {
+  BRAND_ASSETS,
+  HOST_STATE,
+  HTTP_STATUS,
+  JOB_ACTION,
+  OLD_CONTAINER_SUFFIX,
+  REGISTRY,
+  type JobAction,
+} from "../../src/shared/constants.js";
 import type { FeatureUIContext } from "./feature-context.js";
 import { completeFirstSignIn, freshCode, signIn, usedSteps } from "./sign-in.js";
 import { sidewaysOverflow } from "./layout.js";
@@ -51,6 +59,8 @@ const FEDORA_RUNNER = "autoheal-e2e-fedora-runner";
 const BACKUPS_FILE = "/etc/autoheal-fake-backups.json";
 const FAKE_PVESH = `printf '#!/bin/sh\\ncat ${BACKUPS_FILE}\\n' > /usr/local/bin/pvesh && chmod 755 /usr/local/bin/pvesh`;
 const SLOW = 150_000;
+// The wait before asking again what was refused for coming too fast: a refusal lasts a minute at most, within SLOW.
+const REFUSED_RETRY_MILLISECONDS = 15_000;
 const DIAGNOSIS = "It keeps failing on a missing setting; check its configuration.";
 // The home's menu entry is followed by a count when something needs you.
 const ATTENTION_LINK = /^Attention/;
@@ -264,18 +274,22 @@ test.describe("Autoheal, end to end on the real image", () => {
     await expect(admin.getByRole("heading", { name: label, exact: true, level: 1 })).toBeVisible();
   };
 
-  async function settleFixtureRunner(label: string, runnerName: string) {
+  /**
+   * `stillOut` is the one action its host may still owe an answer to: a reboot stays out until its host reports from
+   * a new boot, which a fixture host never does, its boot being this machine's.
+   */
+  async function settleFixtureRunner(label: string, runnerName: string, stillOut: JobAction | null = null) {
     const hosts = (await (await admin.request.get(API_ROUTES.hosts)).json()) as HostView[];
     const host = hosts.find((value) => value.label === label)!;
     await expect
       .poll(
         async () => {
           const response = await admin.request.get(API_ROUTES.hostPackages.replace(":hostId", host.id));
-          return ((await response.json()) as HostPackagesView).running;
+          return ((await response.json()) as HostPackagesView).running?.action ?? null;
         },
         { timeout: SLOW },
       )
-      .toBeNull();
+      .toBe(stillOut);
     const journal = new ShutdownJournal(new DockerClient(engineSocket()));
     const pendingHostJobs = async () =>
       (await journal.pending()).filter((record) => record.operation.startsWith("host:")).length;
@@ -1042,16 +1056,21 @@ test.describe("Autoheal, end to end on the real image", () => {
           timeout: SLOW,
         })
         .toBe("1.1");
-      // Its run ends, and the host's next check no longer offers it.
+      // Its run ends, and the host's next check no longer offers it. A read refused for too many requests is asked
+      // again: expect.poll gives up at the first throw.
       await expect
         .poll(
           () =>
             admin.evaluate(
               async ({ hosts, packages }) => {
-                const host = ((await (await fetch(hosts)).json()) as HostView[]).find(
+                const hostsResponse = await fetch(hosts);
+                if (!hostsResponse.ok) return false;
+                const host = ((await hostsResponse.json()) as HostView[]).find(
                   (candidate) => candidate.label === "fixture-host",
                 )!;
-                const view = (await (await fetch(packages.replace(":hostId", host.id))).json()) as HostPackagesView;
+                const packagesResponse = await fetch(packages.replace(":hostId", host.id));
+                if (!packagesResponse.ok) return false;
+                const view = (await packagesResponse.json()) as HostPackagesView;
                 return view.running === null && view.packages.every(({ name }) => name !== "autoheal-vendor");
               },
               { hosts: API_ROUTES.hosts, packages: API_ROUTES.hostPackages },
@@ -1106,11 +1125,15 @@ test.describe("Autoheal, end to end on the real image", () => {
         docker("exec", FIXTURE_HOST, "sh", "-c", `printf '%s' '${answer}' > ${BACKUPS_FILE}`);
       docker("exec", FIXTURE_HOST, "sh", "-c", FAKE_PVESH);
       backups('[{"type":"vzdump","id":"101","status":"running"}]');
-      // Asked in the warning itself; until then its one Reboot now is the button that asks.
-      const rebootNow = async () => {
-        await warning.getByRole("button", { name: "Reboot now", exact: true }).click();
-        await confirmInBand(warning, "Reboot fixture-host now?", "Reboot now");
-      };
+      // Asked in the warning itself; until then its one Reboot now is the button that asks. A dashboard asked too fast
+      // refuses for some seconds and offers the button again: asked again then, as a person would.
+      const rebootNow = () =>
+        expect(async () => {
+          await warning.getByRole("button", { name: "Reboot now", exact: true }).click();
+          const answered = admin.waitForResponse((response) => response.request().method() === "POST");
+          await confirmInBand(warning, "Reboot fixture-host now?", "Reboot now");
+          expect((await answered).status()).not.toBe(HTTP_STATUS.tooManyRequests);
+        }).toPass({ timeout: SLOW, intervals: [REFUSED_RETRY_MILLISECONDS] });
       await rebootNow();
       await expect(warning).toContainText("Not rebooting: a Proxmox backup is running on this node.", {
         timeout: SLOW,
@@ -1118,12 +1141,16 @@ test.describe("Autoheal, end to end on the real image", () => {
       expect(docker("inspect", "-f", "{{.State.Running}}", FIXTURE_HOST)).toBe("true");
       backups("[]");
       await rebootNow();
-      await expect(warning).toContainText("Rebooting the host now.", { timeout: SLOW });
+      // The host going down is not yet the reboot done: until it reports from a new boot the reboot stays on its
+      // way, and the warning offers no second one.
+      await expect(warning).toContainText("Waiting for host check", { timeout: SLOW });
+      await expect(warning).toContainText("On its way to the host, or running there…");
+      await expect(warning.getByRole("button", { name: "Reboot now", exact: true })).toHaveCount(0);
       await expect
         .poll(() => docker("inspect", "-f", "{{.State.Running}}", FIXTURE_HOST), { timeout: 60_000 })
         .toBe("false");
       expect(await cspViolations(admin)).toEqual([]);
-      await settleFixtureRunner("fixture-host", PACKAGE_RUNNER);
+      await settleFixtureRunner("fixture-host", PACKAGE_RUNNER, JOB_ACTION.reboot);
       removeFixtureFiles(fixture);
     });
 
