@@ -13,6 +13,7 @@ import {
 import { JOB_ACTION, PACKAGE_NOTICES, isChangingPackageAction, type JobAction } from "../../src/shared/constants.js";
 import type { DeliveryContext, NotificationInbox } from "../../src/shared/notification-deliveries.js";
 import type { FeatureUIContext } from "./feature-context.js";
+import { askedAgain } from "./refused.js";
 
 const SLOW = 150_000;
 const NOTICE_KIND: DeliveryContext["kind"] = "package_notice";
@@ -39,17 +40,19 @@ const PUBLISH_ROUTINE_1_2 = [
 ].join("\n");
 
 async function json<Value>(page: Page, path: string): Promise<Value> {
-  const response = await page.request.get(path);
+  const response = await askedAgain(() => page.request.get(path));
   expect(response.ok(), `${path}: ${response.status()}`).toBe(true);
   return response.json() as Promise<Value>;
 }
 
 async function put(page: Page, path: string, body: unknown) {
   const session = await json<SessionView>(page, API_ROUTES.session);
-  const response = await page.request.put(path, {
-    data: body,
-    headers: { [CSRF_HEADER]: session.csrfToken, origin: new URL(page.url()).origin },
-  });
+  const response = await askedAgain(() =>
+    page.request.put(path, {
+      data: body,
+      headers: { [CSRF_HEADER]: session.csrfToken, origin: new URL(page.url()).origin },
+    }),
+  );
   expect(response.ok(), `${path}: ${response.status()}`).toBe(true);
 }
 

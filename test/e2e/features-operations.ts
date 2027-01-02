@@ -12,6 +12,7 @@ import type { NotificationInbox, NotificationRoutingView } from "../../src/share
 import type { PolicyRehearsalResult } from "../../src/shared/recovery-policy-simulator.js";
 import { E2E_IMAGE, E2E_LABEL, E2E_NETWORK, VICTIM } from "./global-setup.js";
 import type { FeatureUIContext } from "./feature-context.js";
+import { askedAgain } from "./refused.js";
 
 const LONG = 150_000;
 // How long one press of the search shortcut is given to take.
@@ -19,24 +20,26 @@ const SHORTCUT_WAIT = 1_000;
 const PROVIDER = "autoheal-e2e-notification-provider";
 const REHEARSAL = "autoheal-e2e-rehearsal";
 async function hostOf(page: Page) {
-  const response = await page.request.get(API_ROUTES.hosts);
+  const response = await askedAgain(() => page.request.get(API_ROUTES.hosts));
   expect(response.ok()).toBe(true);
   const host = ((await response.json()) as HostView[]).find((value) => value.label === "e2e-host");
   expect(host).toBeTruthy();
   return host!;
 }
 async function json<Value>(page: Page, path: string): Promise<Value> {
-  const response = await page.request.get(path);
+  const response = await askedAgain(() => page.request.get(path));
   expect(response.ok(), `${path}: ${response.status()}`).toBe(true);
   return response.json() as Promise<Value>;
 }
 /** Real authenticated cleanup, never interception: keep unrelated acceptance scenarios on their original policy. */
 async function put(page: Page, path: string, body: unknown) {
   const session = await json<SessionView>(page, API_ROUTES.session);
-  const response = await page.request.put(path, {
-    data: body,
-    headers: { [CSRF_HEADER]: session.csrfToken, origin: new URL(page.url()).origin },
-  });
+  const response = await askedAgain(() =>
+    page.request.put(path, {
+      data: body,
+      headers: { [CSRF_HEADER]: session.csrfToken, origin: new URL(page.url()).origin },
+    }),
+  );
   expect(response.ok(), `${path}: ${response.status()}`).toBe(true);
 }
 async function openDetails(page: Page, title: string) {

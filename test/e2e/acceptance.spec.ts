@@ -22,6 +22,7 @@ import {
 import type { FeatureUIContext } from "./feature-context.js";
 import { completeFirstSignIn, freshCode, signIn, usedSteps } from "./sign-in.js";
 import { sidewaysOverflow } from "./layout.js";
+import { askChangesAgain, askedAgain } from "./refused.js";
 import { cspViolations, recordCspViolations } from "../support/csp-violations.js";
 import { verifyMaintenance, verifyDiagnostics, verifyTopology } from "./features-observability.js";
 import { verifyNotifications, verifySearch, verifyRehearsal } from "./features-operations.js";
@@ -59,8 +60,6 @@ const FEDORA_RUNNER = "autoheal-e2e-fedora-runner";
 const BACKUPS_FILE = "/etc/autoheal-fake-backups.json";
 const FAKE_PVESH = `printf '#!/bin/sh\\ncat ${BACKUPS_FILE}\\n' > /usr/local/bin/pvesh && chmod 755 /usr/local/bin/pvesh`;
 const SLOW = 150_000;
-// The wait before asking again what was refused for coming too fast: a refusal lasts a minute at most, within SLOW.
-const REFUSED_RETRY_MILLISECONDS = 15_000;
 const DIAGNOSIS = "It keeps failing on a missing setting; check its configuration.";
 // The home's menu entry is followed by a count when something needs you.
 const ATTENTION_LINK = /^Attention/;
@@ -101,6 +100,7 @@ async function newTrackedPage(
     }
   });
   await recordCspViolations(context);
+  await askChangesAgain(context);
   return { context, page: await context.newPage() };
 }
 
@@ -279,12 +279,14 @@ test.describe("Autoheal, end to end on the real image", () => {
    * a new boot, which a fixture host never does, its boot being this machine's.
    */
   async function settleFixtureRunner(label: string, runnerName: string, stillOut: JobAction | null = null) {
-    const hosts = (await (await admin.request.get(API_ROUTES.hosts)).json()) as HostView[];
+    const hosts = (await (await askedAgain(() => admin.request.get(API_ROUTES.hosts))).json()) as HostView[];
     const host = hosts.find((value) => value.label === label)!;
     await expect
       .poll(
         async () => {
-          const response = await admin.request.get(API_ROUTES.hostPackages.replace(":hostId", host.id));
+          const response = await askedAgain(() =>
+            admin.request.get(API_ROUTES.hostPackages.replace(":hostId", host.id)),
+          );
           return ((await response.json()) as HostPackagesView).running?.action ?? null;
         },
         { timeout: SLOW },
@@ -301,7 +303,7 @@ test.describe("Autoheal, end to end on the real image", () => {
     // test after this one expects.
     docker("start", RUNNER);
     const firstHostState = async () =>
-      ((await (await admin.request.get(API_ROUTES.hosts)).json()) as HostView[]).find(
+      ((await (await askedAgain(() => admin.request.get(API_ROUTES.hosts))).json()) as HostView[]).find(
         (value) => value.label === FIRST_HOST,
       )?.state;
     await expect.poll(firstHostState, { timeout: SLOW }).toBe(HOST_STATE.online);
@@ -1125,15 +1127,11 @@ test.describe("Autoheal, end to end on the real image", () => {
         docker("exec", FIXTURE_HOST, "sh", "-c", `printf '%s' '${answer}' > ${BACKUPS_FILE}`);
       docker("exec", FIXTURE_HOST, "sh", "-c", FAKE_PVESH);
       backups('[{"type":"vzdump","id":"101","status":"running"}]');
-      // Asked in the warning itself; until then its one Reboot now is the button that asks. A dashboard asked too fast
-      // refuses for some seconds and offers the button again: asked again then, as a person would.
-      const rebootNow = () =>
-        expect(async () => {
-          await warning.getByRole("button", { name: "Reboot now", exact: true }).click();
-          const answered = admin.waitForResponse((response) => response.request().method() === "POST");
-          await confirmInBand(warning, "Reboot fixture-host now?", "Reboot now");
-          expect((await answered).status()).not.toBe(HTTP_STATUS.tooManyRequests);
-        }).toPass({ timeout: SLOW, intervals: [REFUSED_RETRY_MILLISECONDS] });
+      // Asked in the warning itself; until then its one Reboot now is the button that asks.
+      const rebootNow = async () => {
+        await warning.getByRole("button", { name: "Reboot now", exact: true }).click();
+        await confirmInBand(warning, "Reboot fixture-host now?", "Reboot now");
+      };
       await rebootNow();
       await expect(warning).toContainText("Not rebooting: a Proxmox backup is running on this node.", {
         timeout: SLOW,
@@ -1221,7 +1219,7 @@ test.describe("Autoheal, end to end on the real image", () => {
       await expect(admin.getByRole("link", { name: "Manage people" })).toHaveCount(0);
       await admin.goto("/users");
       await expect(admin.getByText("This page does not exist.")).toBeVisible();
-      expect((await admin.request.get("/api/users")).status()).toBe(404);
+      expect((await askedAgain(() => admin.request.get("/api/users"))).status()).toBe(404);
     });
 
     test("a draft runbook is replayed against past incidents and against one from its own page, then published", async () => {
@@ -1285,7 +1283,8 @@ test.describe("Autoheal, end to end on the real image", () => {
       await admin.getByRole("button", { name: "Make a backup now" }).click();
       const download = admin.getByRole("link", { name: "Download" }).first();
       await expect(download).toBeVisible();
-      const response = await admin.request.get((await download.getAttribute("href"))!);
+      const href = (await download.getAttribute("href"))!;
+      const response = await askedAgain(() => admin.request.get(href));
       expect(response.status()).toBe(200);
       const copy = test.info().outputPath("copy.sqlite.age");
       const forged = test.info().outputPath("forged.sqlite.age");
