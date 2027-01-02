@@ -1,4 +1,5 @@
 import { expect } from "@playwright/test";
+import { TREND } from "../../src/shared/metric-trends.js";
 import type { FeatureUIContext } from "./feature-context.js";
 import {
   CONTROL_PLANE_CONTAINER,
@@ -12,6 +13,9 @@ const HOST = "e2e-host";
 const WAIT = 150_000;
 // How long the trend seeding waits before it tries again.
 const SEED_AGAIN = 10_000;
+// The detector passes over a host for the rest of a five-minute bucket in which a maintenance window was open on it,
+// as FEATURE-001 leaves one, and the next bucket reaches the record at the flush after its mark.
+const SEED_WAIT = TREND.interval + TREND.flush;
 const node = (context: FeatureUIContext, container: string, program: string, ...args: string[]) =>
   context.docker("exec", container, "/nodejs/bin/node", "-e", program, ...args);
 const safely = (context: FeatureUIContext, ...args: string[]) => {
@@ -305,7 +309,7 @@ export async function verifyTrends(context: FeatureUIContext) {
   await expect(async () => {
     seeded = JSON.parse(seed()) as typeof seeded;
     expect(seeded.found).toBeGreaterThan(0);
-  }).toPass({ timeout: WAIT, intervals: [SEED_AGAIN] });
+  }).toPass({ timeout: SEED_WAIT, intervals: [SEED_AGAIN] });
   await context.openHost(HOST);
   await page.reload();
   await openStatsHistory(page);
